@@ -27,7 +27,12 @@ st.caption("与飞书 AI 投研助理实时共用同一份 ops.db：在这里修
 ops = OpsDB()
 ensure_seed_memories(ops)
 
-tab_wl, tab_mem, tab_ops = st.tabs(["⭐ 双轨自选池（短线 / 长线底仓）", "🧠 AI 三层记忆治理", "📦 数仓缺日补齐与对话审计"])
+tab_wl, tab_mem, tab_pred, tab_ops = st.tabs([
+    "⭐ 双轨自选池（短线 / 长线底仓）",
+    "🧠 AI 三层记忆治理",
+    "📈 AI 预测战绩与历史盲测",
+    "📦 数仓缺日补齐与对话审计",
+])
 
 # --- Tab 1: Watchlist ---
 with tab_wl:
@@ -110,7 +115,64 @@ with tab_mem:
                     ops.set_memory_status(mid, "deleted")
                     st.rerun()
 
-# --- Tab 3: Warehouse Gap-Healing & Audit ---
+# --- Tab 3: Live AI Predictions & Calibration ---
+with tab_pred:
+    from src.bot.prediction_tracker import grade_pending_predictions
+
+    pc1, pc2 = st.columns([3, 1.5])
+    pc1.subheader("📈 AI 实盘前瞻预测自动对账榜（T+1 / T+3 / T+5）")
+    if pc2.button("🔄 立即核对历史预测涨跌幅", use_container_width=True):
+        gres = grade_pending_predictions(ops=ops)
+        st.success(f"核对完成：本次更新 `{gres['graded']}` 条，尚待 T+5 收盘 `{gres['pending']}` 条。")
+        st.rerun()
+
+    pred_df = ops.query_df("SELECT * FROM bot_predictions ORDER BY pred_date DESC, pred_id DESC LIMIT 100")
+    if pred_df.empty:
+        st.info("暂无实盘登记的 AI 个股裁决。下周开始在飞书群里问个股时，系统将自动提取 🟢/🟡/❌ 裁决并在每日 15:35 盘后自动对账。")
+    else:
+        g3 = pred_df[pred_df["ret_t3"].notna()]
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("累计登记裁决", len(pred_df))
+        m2.metric("已满 T+3 对账", len(g3))
+        bull_g = g3[(g3["verdict"] == "BULL") & (g3["t1_buyable"] == 1)]
+        avoid_g = g3[g3["verdict"] == "AVOID"]
+        m3.metric("🟢 看多可买 T+3 均值", f"{bull_g['ret_t3'].mean():+.2f}%" if not bull_g.empty else "待样本")
+        m4.metric(
+            "❌ 排雷 T+3 躲跌率",
+            f"{(avoid_g['close_ret_t3'] < 0).mean()*100:.0f}%" if (not avoid_g.empty and avoid_g["close_ret_t3"].notna().any()) else "待样本",
+        )
+        show_p = pred_df[["pred_date", "code", "name", "verdict", "base_price", "t1_buyable", "ret_t1", "ret_t3", "ret_t5", "rationale"]].rename(
+            columns={
+                "pred_date": "研判日",
+                "code": "代码",
+                "name": "名称",
+                "verdict": "裁决",
+                "base_price": "基准价",
+                "t1_buyable": "T+1可买",
+                "ret_t1": "T+1(%)",
+                "ret_t3": "T+3(%)",
+                "ret_t5": "T+5(%)",
+                "rationale": "核心逻辑",
+            }
+        )
+        st.dataframe(show_p, use_container_width=True, hide_index=True)
+
+    # Also display latest PIT Time-Machine Blind Test summary if available!
+    import json
+
+    tm_path = REPO_ROOT / "warehouse" / "eval_pit_time_machine_latest.json"
+    if tm_path.exists():
+        st.divider()
+        tm = json.loads(tm_path.read_text(encoding="utf-8"))
+        st.subheader(f"🕰️ 最近一次 PIT 历史时间机器盲测基线（{tm.get('created_at', '')[:16]} · 模型 `{tm.get('model', '')}`）")
+        sm = tm.get("summary") or {}
+        tc1, tc2, tc3, tc4 = st.columns(4)
+        tc1.metric("盲测样本（切面×股）", f"{sm.get('n_dates', 0)} 天 / {sm.get('n_stocks', 0)} 股")
+        tc2.metric("🟢 vs ❌ T+3 区分度", f"{sm.get('spread_close_t3_pct', 0):+.2f}%")
+        tc3.metric("❌ 排雷 T+3 下跌命中率", f"{sm.get('avoid_dodge_t3_pct', 0):.1f}%")
+        tc4.metric("🟢 可买 T+3 均收益", f"{sm.get('bull_exec_t3_pct', 0):+.2f}%")
+
+# --- Tab 4: Warehouse Gap-Healing & Audit ---
 with tab_ops:
     st.subheader("🔄 本地主板数仓完整性自检与缺日一键补齐")
     gap = detect_missing_trade_dates(lookback_days=12, refresh_index=False)

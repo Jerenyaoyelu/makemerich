@@ -156,3 +156,29 @@ def test_fast_auction_check_and_catchup_and_guardian_window():
     gap = detect_missing_trade_dates(lookback_days=5, refresh_index=False)
     assert gap["latest_index_date"] != ""
     assert gap["latest_bars_date"] != ""
+
+
+def test_prediction_auto_grading_and_time_machine_sampling(tmp_path: Path):
+    from src.bot.prediction_tracker import format_prediction_scorecard_markdown, grade_pending_predictions
+    from src.eval.pit_time_machine import select_stratified_eval_dates
+
+    # Test auto-grading against a known historical trade_date in local daily_bars
+    db = OpsDB(db_path=tmp_path / "pred_ops.db")
+    db.execute(
+        """
+        INSERT INTO bot_predictions (chat_id, pred_date, code, name, verdict, confidence, base_price, rationale, model, created_at)
+        VALUES ('c1', '2026-10-15', '000063', '中兴通讯', 'BULL', 0.8, 30.0, '测试样本', 'test', '2026-10-15 16:00:00')
+        """
+    )
+    res = grade_pending_predictions(ops=db)
+    assert res["graded"] == 1
+    row = db.query_df("SELECT * FROM bot_predictions WHERE code = '000063'").iloc[0]
+    assert row["t1_buyable"] in (0, 1)
+    assert row["ret_t3"] is not None and row["ret_t5"] is not None
+    md = format_prediction_scorecard_markdown(ops=db)
+    assert "000063" in md and "看多关注" in md
+
+    # Test stratified historical date selection
+    dates = select_stratified_eval_dates(n_dates=12, seed=42)
+    assert len(dates) == 12
+    assert len({d["trade_date"] for d in dates}) == 12

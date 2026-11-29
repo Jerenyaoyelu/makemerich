@@ -272,6 +272,28 @@ CREATE TABLE IF NOT EXISTS bot_watchlist (
     target_buy_px REAL DEFAULT NULL,
     added_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS bot_predictions (
+    pred_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL DEFAULT '',
+    pred_date TEXT NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    verdict TEXT NOT NULL,
+    confidence REAL DEFAULT 0.65,
+    base_price REAL DEFAULT 0.0,
+    rationale TEXT DEFAULT '',
+    model TEXT DEFAULT '',
+    t1_buyable INTEGER DEFAULT NULL,
+    ret_t1 REAL DEFAULT NULL,
+    ret_t3 REAL DEFAULT NULL,
+    ret_t5 REAL DEFAULT NULL,
+    close_ret_t3 REAL DEFAULT NULL,
+    close_ret_t5 REAL DEFAULT NULL,
+    graded_at TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_pred_date ON bot_predictions(pred_date DESC, code);
 """
 
 

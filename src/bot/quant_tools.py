@@ -307,8 +307,22 @@ def get_stock_xray_context(code: str) -> str:
             c_prev = last["close_raw"] * last["adj_factor"]
             c_60 = rp.iloc[0]["close_raw"] * rp.iloc[0]["adj_factor"]
             gain60 = (c_prev / c_60 - 1.0) * 100.0 if c_60 > 0 else 0.0
+            # Same-day Main-Board industry limit-up resonance (proven high-alpha filter in PIT A/B eval!)
+            ind_res_str = ""
+            try:
+                ind_lu = wh.query(
+                    "SELECT COUNT(DISTINCT code) AS cnt, MAX(streak_days) AS mb FROM daily_bars WHERE trade_date = ? AND industry = ? AND is_st = 0 AND is_limit_up = 1 AND board IN ('sh_main', 'sz_main')",
+                    [str(last["trade_date"]), str(last["industry"])],
+                )
+                if not ind_lu.empty:
+                    icnt = int(ind_lu["cnt"].iloc[0] or 0)
+                    imb = int(ind_lu["mb"].iloc[0] or 0)
+                    rtag = "🔥主线强共振" if icnt >= 3 else "⚠️孤立单点/无板块梯队"
+                    ind_res_str = f"｜同行业当日主板涨停={icnt}家(最高{imb}板·{rtag})"
+            except Exception:
+                pass
             parts.append(
-                f"【历史量价与监管异动 ({last['trade_date']})】申万行业={last['industry']}｜最新连板={int(last['streak_days'])}板｜"
+                f"【历史量价与监管异动 ({last['trade_date']})】申万行业={last['industry']}{ind_res_str}｜最新连板={int(last['streak_days'])}板｜"
                 f"近60日涨幅={gain60:+.1f}%｜流通市值={float(last['mktcap_float_yi']):.1f}亿｜"
                 f"监管异动状态={last['reg_status']}（10日偏离={float(last['dev_10d'] or 0)*100:+.1f}%，距10日+100%红线剩 {last['boards_left']} 板，"
                 f"10日内普通异动={int(last['normal_anom_10d'])}次，卸包袱窗口={bool(last['window_release_flag'])}）"

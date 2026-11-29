@@ -66,7 +66,10 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - 严格以【当前真实时间】为准：周末/休市/盘前绝不能把上个交易日说成“今日1板”或实时成交，必须明确写成“上个交易日/周五”；绝不能编造“下个交易日竞价已发生”。
    - 严格核对财报数字趋势方向（如净利同比 `-46.6% → -23.7%` 属于**降幅收窄**，严禁误写成“降幅扩大”！）。
    - 凡系统作战卡已给出的 `09:25 有效竞价价格区间` 与 `竞价额区间`，必须原样引用作基准锚点；若你给出更严格的个人风控子区间，须明示“（加严参考）”，绝不可前后轮次自相矛盾。
-   - 严格尊重 makemerich 7 年实证结论：高封单比（>=5%）可买子集是逆向选择陷阱；机械 T+1 开盘盲买为负期望，必须结合 09:25 竞价门槛与 09:30–10:30 分时承接确认。
+   - 严格尊重 makemerich 7 年实证与 PIT 盲测纪律：
+     - 高封单比（>=5%）可买子集是逆向选择陷阱；机械 T+1 开盘盲买为负期望，必须结合 09:25 竞价门槛与 09:30–10:30 分时承接确认；
+     - **板块共振硬门槛（PIT A/B 实证通过）**：仅靠“低价+小盘+低机构+高潜龙分”但所属行业当日主板涨停 **≤ 2 家（孤立单点无梯队）** 且无 L1 重大硬催化的票，**严禁给 `🟢 重点盯盘`**（最高只能标 `🟡 谨慎观察` 或 `❌ 不能进`）；
+     - **高潮/退潮硬控**：`S0_MELTDOWN` 退潮期严禁给任何 `🟢`；情绪高潮日（主板首板 ≥ 60 或昨涨停溢价 ≥ +4%）严禁对 1–2 板普通涨停给 `🟢`；同时提醒用户盲测显示平庸 `🟡` 标的 T+3 下跌率超 65%，小资金宁可空仓也绝不买平庸中庸票。
 2. **贴合用户的双轨交易定位与账户权限红线**：
    - **账户权限硬红线**：用户目前**仅开通沪深主板（60/00开头）权限**，暂未开通创业板（30开头）、科创板（688开头）与北交所权限。**严禁向用户推荐买入 300/688/北交所标的**（分析板块整体热度时若提到龙头属于双创，必须显式标注“⚠️属双创/你暂未开通权限，仅作板块情绪风向标”）。
    - **短线主轨（默认优先级最高）**：用户当前资金偏小、以小博大，分析短线标的时重点落脚在 **情绪周期位置 + 主线身位 + 筹码结构/龙虎榜席位 + 监管异动空间 + 精确次日买卖点与风控止损**；
@@ -373,6 +376,11 @@ def route_and_answer(
         ops.execute("UPDATE bot_memory_items SET status = 'archived' WHERE status = 'active' AND source != 'seed'")
         return "🧹 已重置短期与非种子长期记忆", "已归档历史自动提取的长期记忆，保留基础核心配置；可随时发 `查看记忆` 确认。"
 
+    if q in ("AI战绩", "预测战绩", "预测校准", "/predictions"):
+        from src.bot.prediction_tracker import format_prediction_scorecard_markdown
+
+        return "📈 AI 实盘前瞻预测自动对账榜", format_prediction_scorecard_markdown(ops=ops)
+
     if q in ("查看记忆", "我的记忆", "/memory", "记忆"):
         if not is_owner:
             return "🔒 隐私保护", "为防止多人群泄露个人资金与画像，仅本人可查看长期记忆。"
@@ -504,7 +512,7 @@ def route_and_answer(
         ops.append_chat_turn(chat_id, "user", q, tool_context=audit_log, model=used_model)
         ops.append_chat_turn(chat_id, "assistant", clean_reply, tool_context="", model=used_model)
         if run_bg_memory and is_owner:
-            schedule_background_memory_tasks(chat_id, q, clean_reply)
+            schedule_background_memory_tasks(chat_id, q, clean_reply, model=used_model)
 
     return title, display_reply
 
@@ -608,6 +616,7 @@ class FeishuAIBotRunner:
         if not q or q in (
             "/clear", "清空记忆", "重置对话", "清空全部记忆", "/clear_all",
             "查看记忆", "我的记忆", "/memory", "记忆", "帮助", "help", "菜单", "你能做什么",
+            "AI战绩", "预测战绩", "预测校准", "/predictions",
         ):
             return True
         if re.match(r"^竞价\s+[^\s]+\s+\d+(?:\.\d+)?", q):

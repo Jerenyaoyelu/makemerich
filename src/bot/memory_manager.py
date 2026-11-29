@@ -430,8 +430,13 @@ def govern_memory_turn(
         return stats
 
 
-def schedule_background_memory_tasks(chat_id: str | None, user_text: str, assistant_reply: str) -> None:
-    """Run L1 summary compression + L3 write-gate serially in a dedicated single-thread queue (0ms latency, zero races)."""
+def schedule_background_memory_tasks(
+    chat_id: str | None,
+    user_text: str,
+    assistant_reply: str,
+    model: str = "",
+) -> None:
+    """Run L1 summary compression + L3 write-gate + live prediction extraction serially in background."""
     if not chat_id:
         return
 
@@ -440,8 +445,11 @@ def schedule_background_memory_tasks(chat_id: str | None, user_text: str, assist
             ops = OpsDB()
             maybe_compress_session_summary(chat_id, ops=ops)
             govern_memory_turn(chat_id, user_text, assistant_reply, ops=ops)
+            from src.bot.prediction_tracker import record_predictions_from_turn
+
+            record_predictions_from_turn(chat_id, user_text, assistant_reply, model=model, ops=ops)
         except Exception as exc:
-            log.warning("Background memory worker error: %s", exc)
+            log.warning("Background memory/prediction worker error: %s", exc)
 
     _MEM_BG_EXECUTOR.submit(_worker)
 

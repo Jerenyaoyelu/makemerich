@@ -331,6 +331,16 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
         ),
     )
     log.info("Post-close %s done: regime=%s, limit_ups=%d, action_card=%d", td, today_reg["state"], len(cand), len(action_card))
+
+    # Auto-grade live AI stock predictions (T+1 / T+3 / T+5 real returns!)
+    try:
+        from src.bot.prediction_tracker import grade_pending_predictions
+
+        g_res = grade_pending_predictions(ops=ops)
+        log.info("Live AI prediction grading: %s", g_res)
+    except Exception as exc:
+        log.warning("Live AI prediction grading skipped: %s", exc)
+
     return {"trade_date": td, "regime": today_reg["state"], "candidates": len(action_card), "card": action_card}
 
 
