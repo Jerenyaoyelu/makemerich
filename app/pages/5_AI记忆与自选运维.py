@@ -141,7 +141,11 @@ with tab_pred:
             "❌ 排雷 T+3 躲跌率",
             f"{(avoid_g['close_ret_t3'] < 0).mean()*100:.0f}%" if (not avoid_g.empty and avoid_g["close_ret_t3"].notna().any()) else "待样本",
         )
-        show_p = pred_df[["pred_date", "code", "name", "verdict", "base_price", "t1_buyable", "ret_t1", "ret_t3", "ret_t5", "rationale"]].rename(
+        show_p = pred_df[["pred_date", "code", "name", "verdict", "base_price", "t1_buyable", "ret_t1", "ret_t3", "ret_t5", "rationale"]].copy()
+        show_p["t1_buyable"] = show_p["t1_buyable"].map(lambda x: "✅可买" if x == 1 else ("🔒一字" if x == 0 else "待对账"))
+        for col in ("ret_t1", "ret_t3", "ret_t5"):
+            show_p[col] = show_p[col].map(lambda x: f"{float(x):+.2f}%" if pd.notna(x) else "待对账")
+        show_p = show_p.rename(
             columns={
                 "pred_date": "研判日",
                 "code": "代码",

@@ -43,7 +43,7 @@ with btn_col1:
 
 dates_df = ops.query_df("SELECT DISTINCT trade_date FROM auction_decisions ORDER BY trade_date DESC LIMIT 20")
 if dates_df.empty:
-    st.info("暂无历史 09:25 竞价定盘记录（待下个交易日 09:25 自动生成，或勾选上方预览按钮手动体验）。")
+    st.info("暂无历史 09:25 竞价定盘记录（待下个交易日 09:25 自动生成，或点击上方拉取按钮手动体验）。")
     st.stop()
 
 sel_date = st.selectbox("选择回看交易日", dates_df["trade_date"].tolist())

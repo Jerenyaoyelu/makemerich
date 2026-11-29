@@ -41,6 +41,8 @@ def fetch_ths_limit_up_pool(trade_date: str) -> pd.DataFrame:
             "limit": limit,
             "field": THS_FIELDS,
             "filter": "HS,GEM2STAR",
+            "order_field": "330324",
+            "order_type": "0",
             "date": ymd,
         }
         resp = request_with_retry(s, THS_POOL_URL, params=params, timeout=10)
@@ -53,7 +55,7 @@ def fetch_ths_limit_up_pool(trade_date: str) -> pd.DataFrame:
         pg = data.get("page") or {}
         total_raw = pg.get("total") or pg.get("count")
         total_cnt = int(total_raw) if total_raw else 0
-        if not info or len(info) < limit or (total_cnt > 0 and len(all_info) >= total_cnt) or page >= 10:
+        if not info or len(info) < limit or (total_cnt > 0 and len(all_info) >= total_cnt) or page >= 15:
             break
         page += 1
 

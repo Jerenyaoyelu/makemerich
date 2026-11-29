@@ -7,10 +7,14 @@ import uuid
 import numpy as np
 import pandas as pd
 
-from src.collectors.em_announcements import fetch_announcements_for_codes
+from src.collectors.em_announcements import (
+    SERIOUS_NEG_PATTERN,
+    classify_announcement_title,
+    fetch_announcements_for_codes,
+)
 from src.collectors.em_kline import compute_limit_and_streak_cols, fetch_benchmark_indices
 from src.collectors.em_market import fetch_full_market_snapshot
-from src.collectors.ths_pool import fetch_limit_up_pool_safe
+from src.collectors.ths_pool import fetch_em_zt_fallback, fetch_limit_up_pool_safe
 from src.features.capital_score import compute_pure_pit_capital_score
 from src.features.market_regime import check_personal_cooldown, compute_market_regime_history
 from src.features.reg_pressure import compute_reg_pressure_series
@@ -117,11 +121,26 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
             write_partitioned_by_year(valid_snap[keep_cols], "daily_bars", date_col="trade_date", dedup_keys=["trade_date", "code"])
             log.info("Appended %d incremental daily_bars for %s into Parquet warehouse", len(valid_snap), td)
 
-        # Fetch today's limit-up pool (THS -> EM fallback)
+        # Fetch today's limit-up pool (THS + EM coverage top-up if THS drops >5% of Main-Board limit-ups!)
         pool_df, pool_deg = fetch_limit_up_pool_safe(td)
         degraded = degraded or pool_deg
+        try:
+            mb_lu_cnt = int((valid_snap["is_st"] == 0).sum() and ((valid_snap["is_st"] == 0) & (valid_snap["is_limit_up"] == 1)).sum())
+            ths_mb_codes = set(pool_df[pool_df["board"].isin(["sh_main", "sz_main"])]["code"].astype(str)) if not pool_df.empty else set()
+            if mb_lu_cnt > 0 and len(ths_mb_codes) < mb_lu_cnt * 0.95:
+                em_df = fetch_em_zt_fallback(td)
+                if not em_df.empty:
+                    missing_em = em_df[~em_df["code"].isin(set(pool_df["code"].astype(str)) if not pool_df.empty else set())]
+                    if not missing_em.empty:
+                        pool_df = pd.concat([pool_df, missing_em], ignore_index=True).drop_duplicates(subset=["code"], keep="first")
+                        log.info("Topped up %d THS-missing limit-up stocks via EM fallback (total pool=%d)", len(missing_em), len(pool_df))
+        except Exception as exc:
+            log.warning("EM limit-up pool coverage top-up skipped: %s", exc)
         if not pool_df.empty:
             write_partitioned_by_year(pool_df, "limit_up_pool", date_col="trade_date", dedup_keys=["trade_date", "code"])
+            # Reload merged full-day pool from Parquet so memory & disk stay 100% consistent!
+            if wh.has_table("limit_up_pool"):
+                pool_df = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [td])
     else:
         full_mkt_amt_tril = None
         idx_df = wh.query("SELECT * FROM index_bars")
@@ -243,10 +262,21 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
 
     cand = pd.DataFrame(feat_rows).merge(h_pit, on="code", how="left")
 
-    # Merge THS pool & run ThemeClusterEngine
+    # Compute true PIT free float FIRST (deducting strategic locked shares!) BEFORE theme clustering!
+    locked_s = cand["free_float_locked_pct"].fillna(35.0).clip(0.0, 85.0) if "free_float_locked_pct" in cand.columns else pd.Series(35.0, index=cand.index)
+    cand["pit_free_yi"] = (cand["mktcap_float_yi"].fillna(0.0) * (1.0 - locked_s / 100.0)).clip(lower=0.0)
+
+    # Merge THS/EM pool & run ThemeClusterEngine using TRUE pit_free_yi (never gross float!)
     if not pool_df.empty:
-        float_map = cand.set_index("code")["mktcap_float_yi"].to_dict()
-        clustered, _ = cluster_daily_themes(pool_df, float_map=float_map)
+        pit_free_map = cand.set_index("code")["pit_free_yi"].to_dict()
+        # Sync exact streak_days from daily_bars into pool_df where available so boards are accurate
+        streak_map = cand.set_index("code")["boards"].to_dict()
+        pool_work = pool_df.copy()
+        pool_work["high_days"] = pool_work.apply(
+            lambda x: f"{streak_map[x['code']]}连板" if x["code"] in streak_map and streak_map[x["code"]] >= 2 else x.get("high_days", "首板"),
+            axis=1,
+        )
+        clustered, _ = cluster_daily_themes(pool_work, float_map=pit_free_map)
         cand = cand.merge(
             clustered[["code", "order_amount", "open_num", "first_time", "main_theme", "theme_cnt", "theme_tier", "role"]],
             on="code",
@@ -283,12 +313,21 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
     cat_map: dict[str, str] = {}
     neg_map: dict[str, int] = {}
     if not ann_df.empty:
-        # Look back 30 calendar days for positive catalysts, 3 calendar days for negative veto
+        # Always re-classify titles dynamically so historical dirty tags never leak into live screening!
+        recls = ann_df["title"].map(classify_announcement_title)
+        ann_df = ann_df.copy()
+        ann_df["catalyst_type"] = [x[0] for x in recls]
+        ann_df["is_neg_veto"] = [x[2] for x in recls]
+        ann_df["is_serious_neg"] = ann_df["title"].astype(str).map(lambda t: int(bool(SERIOUS_NEG_PATTERN.search(t))))
+
         td_dt = pd.to_datetime(td)
         ann_df["pub_dt"] = pd.to_datetime(ann_df["publish_ts"].str[:10], errors="coerce")
-        rec30 = ann_df[(ann_df["pub_dt"] <= td_dt) & (ann_df["pub_dt"] >= td_dt - pd.Timedelta(days=30))]
-        rec3 = ann_df[(ann_df["pub_dt"] <= td_dt) & (ann_df["pub_dt"] >= td_dt - pd.Timedelta(days=3))]
-        for c, g in rec30.groupby("code"):
+        # Tight 7-day window for fresh positive catalysts; 5d general / 60d serious red-card negative veto!
+        rec7 = ann_df[(ann_df["pub_dt"] <= td_dt) & (ann_df["pub_dt"] >= td_dt - pd.Timedelta(days=7))]
+        rec5 = ann_df[(ann_df["pub_dt"] <= td_dt) & (ann_df["pub_dt"] >= td_dt - pd.Timedelta(days=5))]
+        rec60 = ann_df[(ann_df["pub_dt"] <= td_dt) & (ann_df["pub_dt"] >= td_dt - pd.Timedelta(days=60))]
+
+        for c, g in rec7.groupby("code"):
             cats = [x for x in g["catalyst_type"].unique() if x != "NONE"]
             if "L1_CONTROL_CHANGE" in cats:
                 cat_map[c] = "L1_CONTROL_CHANGE"
@@ -296,8 +335,11 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
                 cat_map[c] = "L1_RESTRUCTURE"
             elif "L2_EQUITY_TRANSFER" in cats:
                 cat_map[c] = "L2_EQUITY_TRANSFER"
-        for c, g in rec3.groupby("code"):
+        for c, g in rec5.groupby("code"):
             if (g["is_neg_veto"] == 1).any():
+                neg_map[c] = 1
+        for c, g in rec60.groupby("code"):
+            if (g["is_serious_neg"] == 1).any():
                 neg_map[c] = 1
 
     cand["catalyst_tag"] = cand["code"].map(cat_map).fillna("NONE")

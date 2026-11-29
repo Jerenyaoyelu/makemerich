@@ -305,7 +305,8 @@ def get_stock_xray_context(code: str) -> str:
             rp = compute_reg_pressure_series(bars, idx_maps)
             last = rp.iloc[-1]
             c_prev = last["close_raw"] * last["adj_factor"]
-            c_60 = rp.iloc[0]["close_raw"] * rp.iloc[0]["adj_factor"]
+            c_60_row = rp.iloc[-min(len(rp), 61)]
+            c_60 = c_60_row["close_raw"] * c_60_row["adj_factor"]
             gain60 = (c_prev / c_60 - 1.0) * 100.0 if c_60 > 0 else 0.0
             # Same-day Main-Board industry limit-up resonance (proven high-alpha filter in PIT A/B eval!)
             ind_res_str = ""
@@ -447,7 +448,15 @@ def get_positions_context() -> str:
                     cur_af = float(b["adj_factor"].iloc[0]) or 1.0
                     ma5 = float((b["close_raw"] * b["adj_factor"]).mean() / cur_af)
         adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5)
-        lines.append(f"- {p['code']} {p['name']} ({p['track']}) 成本{p['entry_price']} 仓位{float(p['pos_pct'])*100:.0f}% → 指令 `{adv.action}`：{adv.reason}")
+        acc = str(p.get("account_type") or p["track"])
+        sh = int(p.get("shares") or 0)
+        sh_s = f"｜{sh}股" if sh > 0 else ""
+        rnote = str(p.get("review_note") or "").strip()
+        rn_s = f"｜备注：{rnote[:120]}" if rnote else ""
+        lines.append(
+            f"- #{int(p['pos_id'])} {p['code']} {p['name']} (账户:{acc} / 轨道:{p['track']}) "
+            f"成本{float(p['entry_price']):.2f}{sh_s} 仓位{float(p['pos_pct'])*100:.0f}%{rn_s} → 指令 `{adv.action}`：{adv.reason}"
+        )
     return "\n".join(lines)
 
 
@@ -586,7 +595,8 @@ def compare_stocks_context(stocks: list[str]) -> str:
                 last = rp.iloc[-1]
                 streak_s = f"{int(last['streak_days'])}板"
                 reg_s = f"{last['reg_status']}(剩{last['boards_left']}板)"
-                c0 = rp.iloc[0]["close_raw"] * rp.iloc[0]["adj_factor"]
+                c0_row = rp.iloc[-min(len(rp), 61)]
+                c0 = c0_row["close_raw"] * c0_row["adj_factor"]
                 c1 = last["close_raw"] * last["adj_factor"]
                 if c0 > 0:
                     gain60_s = f"{(c1/c0 - 1)*100:+.1f}%"
@@ -742,7 +752,11 @@ def fast_premarket_auction_check(stock: str, open_px: float, auc_amt_yi: float |
 
     ops = OpsDB()
     wh = DuckDBWarehouse()
-    sig = ops.query_df("SELECT * FROM daily_signals WHERE code = ? ORDER BY trade_date DESC LIMIT 1", (c,))
+    # Strictly match ONLY the latest Action Card date (never match weeks-old historical cards!)
+    sig = ops.query_df(
+        "SELECT * FROM daily_signals WHERE code = ? AND trade_date = (SELECT MAX(trade_date) FROM daily_signals) LIMIT 1",
+        (c,),
+    )
     pre_close = 0.0
     prev_amt_yi = 0.0
     if wh.has_table("daily_bars"):
@@ -758,35 +772,53 @@ def fast_premarket_auction_check(stock: str, open_px: float, auc_amt_yi: float |
     ratio = (auc_amt_yi / prev_amt_yi) if (auc_amt_yi is not None and prev_amt_yi > 0) else None
     verdict = "🟡 观察承接"
     reason = "不在最新作战卡名单内，请结合主线梯队与分时均价线谨慎确认"
+    extra_warn = ""
+    is_blocked = False
 
-    if not sig.empty:
+    if open_pct > 10.2 and c.startswith(("00", "60")):
+        verdict = "❌ 价格异常（超过主板 +10% 涨停上限）"
+        reason = f"输入价格 {open_px:.2f} 相对昨收 {pre_close:.2f} 涨幅 {open_pct:+.2f}% 超出主板涨停板，请核对输入价"
+        is_blocked = True
+    elif not sig.empty:
         sr = sig.iloc[0]
         omin, omax = float(sr["open_min_px"]), float(sr["open_max_px"])
         amin, amax = float(sr["auc_amt_min_yi"]), float(sr["auc_amt_max_yi"])
+        role_s = str(sr.get("role") or "")
+        theme_s = str(sr.get("main_theme") or "")
+        if role_s == "SOLO" or "独立" in theme_s:
+            extra_warn = " ⚠️[孤立无主线警告]"
         if int(sr["neg_flag"]) == 1:
-            verdict, reason = "❌ 红牌禁买", "已触发晚间负面公告一票否决，严禁下单！"
+            verdict, reason, is_blocked = "❌ 红牌禁买", "已触发晚间负面公告一票否决，严禁下单！", True
         elif open_px < omin:
-            verdict, reason = "❌ PASS（低开不及预期）", f"开盘 {open_px:.2f} 低于门槛 {omin:.2f} 元，弱势放弃"
+            verdict, reason, is_blocked = "❌ PASS（低开不及预期）", f"开盘 {open_px:.2f} 低于门槛 {omin:.2f} 元，弱势放弃", True
         elif open_px > omax:
-            verdict, reason = "❌ PASS（高开超限透支）", f"开盘 {open_px:.2f} 高于上限 {omax:.2f} 元，盈亏比失衡放弃"
+            verdict, reason, is_blocked = "❌ PASS（高开超限透支）", f"开盘 {open_px:.2f} 高于上限 {omax:.2f} 元，盈亏比失衡放弃", True
         elif auc_amt_yi is not None and auc_amt_yi < amin:
-            verdict, reason = "❌ PASS（竞价缩量不足）", f"竞价额 {auc_amt_yi:.2f}亿 < 下限 {amin:.2f}亿，缺乏承接"
+            verdict, reason, is_blocked = "❌ PASS（竞价缩量不足）", f"竞价额 {auc_amt_yi:.2f}亿 < 下限 {amin:.2f}亿，缺乏承接", True
         elif auc_amt_yi is not None and auc_amt_yi > amax:
-            verdict, reason = "❌ PASS（爆量抢跑分歧）", f"竞价额 {auc_amt_yi:.2f}亿 > 上限 {amax:.2f}亿，谨防高开砸盘"
+            verdict, reason, is_blocked = "❌ PASS（爆量抢跑分歧）", f"竞价额 {auc_amt_yi:.2f}亿 > 上限 {amax:.2f}亿，谨防高开砸盘", True
         else:
-            verdict = "✅ GO（进入 09:30–10:30 承接观察）"
-            reason = f"完全落在作战卡有效区 {omin:.2f}~{omax:.2f}元（额 {amin:.2f}~{amax:.2f}亿），等开盘回踩不破均线确认"
+            verdict = f"✅ GO（进入 09:30–10:30 承接观察）{extra_warn}"
+            reason = f"落在作战卡有效区 {omin:.2f}~{omax:.2f}元（额 {amin:.2f}~{amax:.2f}亿｜角色 {role_s}｜题材 {theme_s}），等开盘回踩不破均线确认"
 
     ratio_s = f"｜占昨额 `{ratio*100:.1f}%`" if ratio is not None else ""
     amt_s = f"｜竞价额 `{auc_amt_yi:.2f}亿`" if auc_amt_yi is not None else ""
-    stop_px = round(open_px * 0.95, 2)
-    md = (
-        f"- **裁决**：**{verdict}**\n"
-        f"- **盘口定位**：`{c} {nm}` 开 **`{open_px:.2f}` 元**（`{open_pct:+.2f}%`｜昨收 `{pre_close:.2f}`{amt_s}{ratio_s}）\n"
-        f"- **判定依据**：{reason}\n"
-        f"- **风控红线**：开盘 15 分钟跌破分时均线且翻绿直接放弃；若介入则参考止损 **`{stop_px:.2f}` 元**（约 -5%）\n"
-        f"- **仓位纪律**：小资金短线单票 **≤10%–12%**，10:30 未确认买点强制关闸"
-    )
+    if is_blocked:
+        md = (
+            f"- **裁决**：**{verdict}**\n"
+            f"- **盘口定位**：`{c} {nm}` 开 **`{open_px:.2f}` 元**（`{open_pct:+.2f}%`｜昨收 `{pre_close:.2f}`{amt_s}{ratio_s}）\n"
+            f"- **否决依据**：{reason}\n"
+            f"- **执行纪律**：**一票否决直接放弃，不设买点与仓位，管住手空仓等待下一机会！**"
+        )
+    else:
+        stop_px = round(open_px * 0.95, 2)
+        md = (
+            f"- **裁决**：**{verdict}**\n"
+            f"- **盘口定位**：`{c} {nm}` 开 **`{open_px:.2f}` 元**（`{open_pct:+.2f}%`｜昨收 `{pre_close:.2f}`{amt_s}{ratio_s}）\n"
+            f"- **判定依据**：{reason}\n"
+            f"- **风控红线**：开盘 15 分钟跌破分时均线且翻绿直接放弃；若介入则参考止损 **`{stop_px:.2f}` 元**（约 -5%，注意 A 股 T+1 锁仓风险）\n"
+            f"- **仓位纪律**：小资金短线单票 **≤10%–12%**（按 100 股整数手），10:30 未确认买点强制关闸"
+        )
     return f"⚡ 极速竞价体检 · {c} {nm}", md
 
 
@@ -794,11 +826,11 @@ def manage_portfolio_and_watchlist_context(
     action: str,
     stock: str = "",
     bucket: str = "SHORT",
-    track: str = "TRACK1_SIM",
+    track: str = "",
     account_type: str = "",
     price: float = 0.0,
     shares: int = 0,
-    pos_pct: float = 0.10,
+    pos_pct: float = 0.0,
     target_buy_px: float = 0.0,
     note: str = "",
 ) -> str:
@@ -843,18 +875,68 @@ def manage_portfolio_and_watchlist_context(
     if act == "open_position":
         if price <= 0:
             return f"建仓记录失败：请提供有效的买入价格（当前 price={price}）。"
-        tr = track or "TRACK1_SIM"
-        acc = account_type or ("LONG_CORE" if tr == "LONG_CORE" else ("LIVE_SHORT" if tr == "TRACK1_RELAY" else "SIM_SHORT"))
+        tr = (track or "").strip() or "TRACK1_SIM"
+        acc = (account_type or "").strip() or (
+            "LONG_CORE" if tr == "LONG_CORE" else ("LIVE_SHORT" if tr == "TRACK1_RELAY" else "SIM_SHORT")
+        )
+        raw_pct = float(pos_pct) if pos_pct and float(pos_pct) > 0 else 0.10
+        norm_pct = raw_pct / 100.0 if raw_pct > 1.0 else raw_pct
+        norm_note = (note or "").strip()
         reg_df = ops.query_df("SELECT state FROM regime_history ORDER BY trade_date DESC LIMIT 1")
         cur_reg = str(reg_df["state"].iloc[0]) if not reg_df.empty else ""
         ops.execute(
             """
-            INSERT INTO positions (code, name, track, account_type, entry_regime, entry_date, entry_price, shares, pos_pct, status, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,'OPEN',?)
+            INSERT INTO positions (code, name, track, account_type, entry_regime, entry_date, entry_price, shares, pos_pct, review_note, status, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,'OPEN',?)
             """,
-            (c, nm, tr, acc, cur_reg, today, float(price), int(shares), float(pos_pct or 0.10), now_s),
+            (c, nm, tr, acc, cur_reg, today, float(price), int(shares), norm_pct, norm_note, now_s),
         )
-        return f"✅ 已记录开仓：`{c} {nm}`｜账户 `{acc}`｜轨道 `{tr}`｜情绪 `{cur_reg}`｜成本 `{price:.2f}` 元｜股数 `{int(shares)}`｜仓位 `{float(pos_pct or 0.10)*100:.0f}%`。"
+        note_str = f"｜备注：{norm_note}" if norm_note else ""
+        return f"✅ 已记录开仓：`{c} {nm}`｜账户 `{acc}`｜轨道 `{tr}`｜情绪 `{cur_reg}`｜成本 `{price:.2f}` 元｜股数 `{int(shares)}`｜仓位 `{norm_pct*100:.0f}%`{note_str}。"
+
+    if act == "update_position":
+        open_pos = ops.query_df(
+            "SELECT * FROM positions WHERE code = ? AND status = 'OPEN' ORDER BY pos_id DESC LIMIT 1",
+            (c,),
+        )
+        if open_pos.empty:
+            return f"修改失败：未找到 `{c} {nm}` 的 OPEN 持仓记录。"
+        row = open_pos.iloc[0]
+        pid = int(row["pos_id"])
+        tr_in = (track or "").strip()
+        acc_in = (account_type or "").strip()
+        new_tr = tr_in if tr_in else str(row["track"])
+        if acc_in:
+            new_acc = acc_in
+        elif tr_in:
+            new_acc = "LONG_CORE" if new_tr == "LONG_CORE" else ("LIVE_SHORT" if new_tr == "TRACK1_RELAY" else "SIM_SHORT")
+        else:
+            new_acc = str(row.get("account_type") or "SIM_SHORT")
+        new_px = float(price) if price and float(price) > 0 else float(row["entry_price"])
+        new_sh = int(shares) if shares and int(shares) > 0 else int(row.get("shares") or 0)
+        raw_pct = float(pos_pct) if pos_pct and float(pos_pct) > 0 else 0.0
+        new_pct = (raw_pct / 100.0 if raw_pct > 1.0 else raw_pct) if raw_pct > 0 else float(row.get("pos_pct") or 0.10)
+        new_note = note.strip() if note and note.strip() else str(row.get("review_note") or "")
+        ops.execute(
+            """
+            UPDATE positions
+            SET track = ?, account_type = ?, entry_price = ?, shares = ?, pos_pct = ?, review_note = ?, updated_at = ?
+            WHERE pos_id = ?
+            """,
+            (new_tr, new_acc, new_px, new_sh, new_pct, new_note, now_s, pid),
+        )
+        return f"✅ 已更新持仓 `#{pid}` `{c} {nm}`｜账户 `{new_acc}`｜轨道 `{new_tr}`｜成本 `{new_px:.2f}` 元｜股数 `{new_sh}`｜仓位 `{new_pct*100:.0f}%`。"
+
+    if act == "delete_position":
+        open_pos = ops.query_df(
+            "SELECT pos_id, track, shares, entry_price FROM positions WHERE code = ? AND status = 'OPEN' ORDER BY pos_id DESC",
+            (c,),
+        )
+        if open_pos.empty:
+            return f"删除失败：未找到 `{c} {nm}` 的 OPEN 持仓记录。"
+        pid = int(open_pos["pos_id"].iloc[0])
+        ops.execute("DELETE FROM positions WHERE pos_id = ?", (pid,))
+        return f"🗑️ 已删除错记/重复持仓 `#{pid}`（`{c} {nm}` 原轨道 `{open_pos['track'].iloc[0]}`）。"
 
     if act == "close_position":
         if price <= 0:
@@ -995,21 +1077,31 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_portfolio_and_watchlist",
-            "description": "查询或记录用户的实盘/模拟盘持仓（含MA5退出纪律检查）、查询60笔模拟盘胜率复盘统计，以及管理短线/长线自选池（支持设置长线目标低吸价）。仅当用户明确要求查持仓、模拟盘统计、查自选、加自选、删自选、记录买入或卖出时调用。",
+            "description": "查询或记录用户的实盘/模拟盘持仓（含开仓/修改轨道仓位股数/删除错记/平仓及MA5退出纪律检查）、查询60笔模拟盘胜率复盘统计，以及管理短线/长线自选池（支持设置长线目标低吸价）。修改已有持仓的轨道、仓位或股数时，必须用 update_position（不要重复 open_position！且只需传入要改的字段，未传字段会自动保留原值）。纯增删改持仓或自选操作完成后直接简洁确认即可，不要顺手额外调用 get_stock_xray / get_stock_fundamentals / get_capital_flow_and_lhb。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list_positions", "sim_stats", "list_watchlist", "add_watchlist", "remove_watchlist", "open_position", "close_position"],
+                        "enum": [
+                            "list_positions",
+                            "sim_stats",
+                            "list_watchlist",
+                            "add_watchlist",
+                            "remove_watchlist",
+                            "open_position",
+                            "update_position",
+                            "delete_position",
+                            "close_position",
+                        ],
                     },
                     "stock": {"type": "string", "description": "股票代码或简称（写操作必填）"},
                     "bucket": {"type": "string", "enum": ["SHORT", "LONG"], "description": "自选池分类：SHORT(短线情绪) 或 LONG(长线底仓)"},
-                    "track": {"type": "string", "description": "持仓轨道：TRACK1_SIM(短线模拟盘) / TRACK1_RELAY(短线实盘) / LONG_CORE(长线底仓)"},
-                    "account_type": {"type": "string", "description": "账户类型：SIM_SHORT / LIVE_SHORT / LONG_CORE"},
+                    "track": {"type": "string", "description": "持仓轨道：TRACK1_SIM(短线模拟盘) / TRACK1_RELAY(短线实盘) / LONG_CORE(长线底仓)；update_position 若不修改可留空"},
+                    "account_type": {"type": "string", "description": "账户类型：SIM_SHORT / LIVE_SHORT / LONG_CORE；update_position 若不修改可留空"},
                     "price": {"type": "number", "description": "买入或卖出成交价"},
                     "shares": {"type": "integer", "description": "买入股数"},
-                    "pos_pct": {"type": "number", "description": "仓位占比(0-1)，默认0.10"},
+                    "pos_pct": {"type": "number", "description": "仓位占比(0-1)，如 0.44 表示 44%；update_position 若不修改可留空"},
                     "target_buy_px": {"type": "number", "description": "可选，加自选时设置的目标低吸提醒价（元）"},
                     "note": {"type": "string", "description": "备注或买卖/复盘理由"},
                 },
@@ -1060,15 +1152,18 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
         elif name == "search_financial_news":
             res = search_financial_news_context(str(args.get("keyword") or ""), int(args.get("limit") or 12))
         elif name == "manage_portfolio_and_watchlist":
+            act = str(args.get("action") or "list_positions")
+            raw_track = str(args.get("track") or "").strip()
+            raw_pct = float(args.get("pos_pct") or 0.0)
             res = manage_portfolio_and_watchlist_context(
-                action=str(args.get("action") or "list_positions"),
+                action=act,
                 stock=str(args.get("stock") or ""),
                 bucket=str(args.get("bucket") or "SHORT"),
-                track=str(args.get("track") or "TRACK1_SIM"),
+                track=raw_track,
                 account_type=str(args.get("account_type") or ""),
                 price=float(args.get("price") or 0.0),
                 shares=int(args.get("shares") or 0),
-                pos_pct=float(args.get("pos_pct") or 0.10),
+                pos_pct=raw_pct,
                 target_buy_px=float(args.get("target_buy_px") or 0.0),
                 note=str(args.get("note") or ""),
             )

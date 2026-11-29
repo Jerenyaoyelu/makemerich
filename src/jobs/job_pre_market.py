@@ -112,7 +112,32 @@ def run_pre_market(next_trade_date: str | None = None) -> dict:
 
         pool = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [prev_td])
         if not pool.empty:
-            clustered, _ = cluster_daily_themes(pool)
+            # Pass true PIT free float & prioritize SPACE_LEADER > CAPACITY_CORE > boards before truncating to 80!
+            float_map = {}
+            if wh.has_table("daily_bars"):
+                fb = wh.query("SELECT code, mktcap_float_yi FROM daily_bars WHERE trade_date = ?", [prev_td])
+                if not fb.empty:
+                    if wh.has_table("holders_pit"):
+                        hp = wh.query(
+                            """
+                            SELECT code, free_float_locked_pct FROM (
+                                SELECT code, free_float_locked_pct,
+                                       ROW_NUMBER() OVER (PARTITION BY code ORDER BY effective_date DESC) AS rn
+                                FROM holders_pit WHERE effective_date <= ?
+                            ) WHERE rn = 1
+                            """,
+                            [prev_td],
+                        )
+                        fb = fb.merge(hp, on="code", how="left")
+                    locked = fb["free_float_locked_pct"].fillna(35.0).clip(0.0, 85.0) if "free_float_locked_pct" in fb.columns else 35.0
+                    fb["pit_free_yi"] = fb["mktcap_float_yi"].fillna(0.0) * (1.0 - locked / 100.0)
+                    float_map = fb.set_index("code")["pit_free_yi"].to_dict()
+
+            clustered, _ = cluster_daily_themes(pool, float_map=float_map)
+            role_ord = {"SPACE_LEADER": 0, "CAPACITY_CORE": 1, "ELASTIC_20CM": 2, "MID_ACTIVE": 3, "SOLO": 4, "TAIL_FOLLOWER": 5}
+            clustered["_rord"] = clustered["role"].map(role_ord).fillna(4)
+            clustered = clustered.sort_values(["_rord", "boards", "order_amount"], ascending=[True, False, False])
+
             for _, r in clustered.head(int(cfg["watchlist_max_size"]) - len(wl_rows)).iterrows():
                 if r["code"] in seen:
                     continue
@@ -127,7 +152,7 @@ def run_pre_market(next_trade_date: str | None = None) -> dict:
                         "track": "PEER_MONITOR",
                         "prev_close": float(b.get("close_raw", 0.0)),
                         "prev_amount": float(b.get("amount", 0.0)),
-                        "pit_free_yi": 0.0,
+                        "pit_free_yi": float(float_map.get(r["code"], 0.0)),
                         "main_theme": str(r.get("main_theme", "独立/无主线")),
                         "is_yizi_prev": int(b.get("is_yizi_up", 0)),
                         "open_min_pct": -10.0,

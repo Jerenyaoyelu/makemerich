@@ -133,18 +133,31 @@ def test_lhb_classifier_and_knowledge_base_and_tool_schemas():
     assert adv_long.action == "HOLD_LONG"
 
 
-def test_fast_auction_check_and_catchup_and_guardian_window():
+def test_fast_auction_check_and_catchup_and_guardian_window(tmp_path: Path, monkeypatch):
     from datetime import datetime as dt
 
+    from src.bot import quant_tools as qt
     from src.bot.live_guardian import _in_guardian_window
     from src.bot.quant_tools import fast_premarket_auction_check
     from src.jobs.catchup_sync import detect_missing_trade_dates
 
-    # Fast deterministic pre-market auction check (<100ms)
-    t_go, m_go = fast_premarket_auction_check("002331", 6.72, 0.14)
-    assert "002331" in t_go and "GO" in m_go
-    t_pass, m_pass = fast_premarket_auction_check("002331", 7.05, 0.14)
-    assert "PASS" in m_pass
+    # Fast deterministic pre-market auction check (<100ms) using isolated OpsDB signal
+    sig_db = OpsDB(db_path=tmp_path / "sig_ops.db")
+    sig_db.execute(
+        """
+        INSERT INTO daily_signals (
+            trade_date, code, name, track, role, stage, main_theme, capital_score, price_raw,
+            open_min_px, open_max_px, auc_amt_min_yi, auc_amt_max_yi, created_at
+        ) VALUES ('2026-11-27', '002651', '利君股份', 'TRACK1_RELAY', 'SPACE_LEADER', '4板(换手)', '军工航空', 6.5, 6.45, 6.60, 6.85, 0.12, 0.60, '2026-11-27 16:00:00')
+        """
+    )
+    monkeypatch.setattr(qt, "OpsDB", lambda: sig_db)
+    t_go, m_go = fast_premarket_auction_check("002651", 6.72, 0.14)
+    assert "002651" in t_go and "GO" in m_go
+    t_pass, m_pass = fast_premarket_auction_check("002651", 7.05, 0.14)
+    assert "PASS" in m_pass and "买入止损" not in m_pass
+    t_bad, m_bad = fast_premarket_auction_check("002651", 15.00, 0.14)
+    assert "异常" in m_bad or "核对" in m_bad or "涨停板" in m_bad
 
     # Guardian window check
     assert _in_guardian_window(dt(2026, 11, 30, 9, 45))[0] is True  # Monday 09:45
@@ -189,6 +202,146 @@ def test_prediction_auto_grading_and_time_machine_sampling(tmp_path: Path):
     assert _is_postclose_command("立刻跑盘后") is True
     assert _is_postclose_command("重新跑一下潜龙股筛选") is True
     assert _is_postclose_command("帮我重跑一下潜龙") is True
+    assert _is_postclose_command("请帮我重跑一下潜龙") is True
     assert _is_postclose_command("盘后更新了没有？") is False
     assert _is_postclose_command("为什么重跑潜龙筛选没变") is False
     assert _is_postclose_command("可以重新跑一下潜龙吗") is False
+
+
+def test_audit_regressions_bot_and_funnel(tmp_path: Path, monkeypatch):
+    """Regression suite for P0/P1 findings from the 3-agent stress audit."""
+    import pandas as pd
+
+    from src.bot import quant_tools as qt
+    from src.bot.feishu_ai_bot import (
+        FeishuAIBotRunner,
+        _DSML_LEAK_RE,
+        _FAST_AUCTION_RE,
+        _choose_card_title,
+    )
+    from src.collectors.em_announcements import classify_announcement_title
+    from src.features.theme_cluster import cluster_daily_themes
+    from src.strategy.funnel import build_daily_action_card
+
+    # 1) P0-1: Double-bar DSML tag detection
+    assert _DSML_LEAK_RE.search("<｜｜DSML｜｜ calls> foo") is not None
+    assert _DSML_LEAK_RE.search("<｜DSML｜invoke name='get_stock_xray'>") is not None
+    assert _DSML_LEAK_RE.search("正常中文分析结论") is None
+
+    # 2) P0-2: Partial update_position via execute_tool_call MUST preserve track/account_type/pos_pct!
+    test_db = OpsDB(db_path=tmp_path / "port_ops.db")
+    monkeypatch.setattr(qt, "OpsDB", lambda: test_db)
+    monkeypatch.setattr(qt, "_resolve_single_stock", lambda s: ("000063", "中兴通讯", False))
+
+    r_open = qt.execute_tool_call(
+        "manage_portfolio_and_watchlist",
+        {
+            "action": "open_position",
+            "stock": "000063",
+            "track": "LONG_CORE",
+            "price": 28.64,
+            "shares": 400,
+            "pos_pct": 44,  # integer percent auto-normalized to 0.44
+            "note": "长线底仓初始建仓",
+        },
+    )
+    assert "LONG_CORE" in r_open and "44%" in r_open
+    row0 = test_db.query_df("SELECT * FROM positions WHERE code = '000063'").iloc[0]
+    assert row0["track"] == "LONG_CORE"
+    assert row0["account_type"] == "LONG_CORE"
+    assert abs(float(row0["pos_pct"]) - 0.44) < 1e-6
+    assert row0["review_note"] == "长线底仓初始建仓"
+
+    # Partial update: ONLY shares provided -> must NOT clobber track/account_type/pos_pct!
+    r_upd = qt.execute_tool_call(
+        "manage_portfolio_and_watchlist",
+        {"action": "update_position", "stock": "000063", "shares": 500},
+    )
+    assert "LONG_CORE" in r_upd and "500" in r_upd and "44%" in r_upd
+    row1 = test_db.query_df("SELECT * FROM positions WHERE code = '000063'").iloc[0]
+    assert row1["track"] == "LONG_CORE"
+    assert row1["account_type"] == "LONG_CORE"
+    assert int(row1["shares"]) == 500
+    assert abs(float(row1["pos_pct"]) - 0.44) < 1e-6
+
+    # 3) Fast auction regex supports 万 / 万元 and shares fast-path detection
+    m = _FAST_AUCTION_RE.match("竞价 002331 6.72 1400万")
+    assert m is not None and m.group(1) == "002331" and m.group(4) == "万"
+    assert FeishuAIBotRunner._is_instant_local_command(None, "竞价 002331 6.72 1400万") is True
+
+    # Card title prioritizes stock diagnosis over portfolio keywords
+    assert "诊断" in _choose_card_title(["manage_portfolio_and_watchlist", "get_stock_xray"], "中兴通讯400股现在值得加仓吗")
+
+    # 4) Announcement noise exclusion & serious negative veto
+    from src.collectors.em_announcements import SERIOUS_NEG_PATTERN
+
+    pos_lvl, is_noise, is_neg = classify_announcement_title("关于收购报告书之2026年第三季度持续督导意见")
+    assert pos_lvl == "NONE" and is_noise == 1 and is_neg == 0
+    pos_lvl2, is_noise2, is_neg2 = classify_announcement_title("关于筹划公司控制权拟发生变更的停牌公告")
+    assert pos_lvl2 == "L1_CONTROL_CHANGE" and is_noise2 == 0 and is_neg2 == 0
+    _, _, is_neg3 = classify_announcement_title("关于收到中国证监会立案告知书暨退市风险提示公告")
+    assert is_neg3 == 1 and SERIOUS_NEG_PATTERN.search("关于收到中国证监会立案告知书暨退市风险提示公告") is not None
+
+    # 5) Theme clustering: no fake 1-board SPACE_LEADER; isolated theme_cnt <= 2 becomes SOLO
+    pool = pd.DataFrame(
+        [
+            {"code": "002651", "name": "利君股份", "board": "main", "raw_reason": "航空航天+工业母机", "high_days": "4天4板", "order_amount": 3e8, "first_time": "09:30:00", "amount": 5e8},
+            {"code": "002001", "name": "航天甲", "board": "main", "raw_reason": "航空航天", "high_days": "2天2板", "order_amount": 1e8, "first_time": "09:35:00", "amount": 3e8},
+            {"code": "002002", "name": "航天乙", "board": "main", "raw_reason": "航空航天", "high_days": "首板", "order_amount": 1e8, "first_time": "09:40:00", "amount": 3e8},
+            {"code": "002003", "name": "航天丙", "board": "main", "raw_reason": "航空航天", "high_days": "首板", "order_amount": 1e8, "first_time": "09:45:00", "amount": 3e8},
+            {"code": "600999", "name": "孤狼股", "board": "main", "raw_reason": "三季报增长+冷门小众", "high_days": "首板", "order_amount": 1e8, "first_time": "10:00:00", "amount": 2e8},
+        ]
+    )
+    clustered, _ = cluster_daily_themes(pool, float_map={"002651": 60.0, "600999": 15.0})
+    r_dragon = clustered[clustered["code"] == "002651"].iloc[0]
+    r_solo = clustered[clustered["code"] == "600999"].iloc[0]
+    assert r_dragon["role"] == "SPACE_LEADER" and int(r_dragon["theme_cnt"]) >= 4
+    assert r_solo["role"] == "SOLO"
+
+    # 6) Funnel hard-vetoes isolated 1-board SOLO and selects true mainline SPACE_LEADER
+    cands_df = pd.DataFrame(
+        [
+            {
+                "code": "600999",
+                "name": "孤狼股",
+                "track": "TRACK1_RELAY",
+                "role": "SOLO",
+                "boards": 1,
+                "theme_cnt": 1,
+                "theme_tier": "SOLO",
+                "capital_score": 8.0,
+                "pit_free_yi": 15.0,
+                "neg_flag": 0,
+                "reg_status": "GREEN",
+                "boards_left": 5.0,
+                "close_raw": 10.0,
+                "amount": 2e8,
+                "catalyst_tag": "NONE",
+                "main_theme": "冷门小众",
+            },
+            {
+                "code": "002651",
+                "name": "利君股份",
+                "track": "TRACK1_RELAY",
+                "role": "SPACE_LEADER",
+                "boards": 4,
+                "theme_cnt": 5,
+                "theme_tier": "MAINLINE",
+                "capital_score": 4.0,
+                "pit_free_yi": 60.0,
+                "neg_flag": 0,
+                "reg_status": "GREEN",
+                "boards_left": 4.0,
+                "close_raw": 12.0,
+                "amount": 6e8,
+                "catalyst_tag": "NONE",
+                "main_theme": "军工航空",
+            },
+        ]
+    )
+    card_df = build_daily_action_card(
+        "2026-11-27",
+        cands_df,
+        {"state": "S2_ACCELERATE", "track1_cap": 0.30, "track2_cap": 0.30},
+    )
+    assert list(card_df["code"]) == ["002651"]

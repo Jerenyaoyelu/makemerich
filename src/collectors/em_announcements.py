@@ -15,17 +15,28 @@ log = get_logger("collectors.em_announcements")
 EM_ANN_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
 
 # Positive hard-catalyst patterns (3-layer filter)
-POS_L1_CONTROL = re.compile(r"控制权变更|控股权变更|实际控制人变更|实控人变更|收购报告书|要约收购")
+POS_L1_CONTROL = re.compile(
+    r"(?:控制权|控股权|实际控制人|实控人).{0,4}(?:拟|将|可能)?(?:发生)?变更|要约收购报告书|收购报告书"
+)
 POS_L1_RESTRUCTURE = re.compile(r"重大资产重组|发行股份购买资产|借壳|重组预案|资产置换")
 POS_L2_TRANSFER = re.compile(r"协议转让|股权转让|股份转让|权益变动报告书")
 
-# Noise exclusions for positive catalysts
-POS_NOISE_EXCLUDE = re.compile(r"进展|终止|取消|不构成|完成过户|实施完毕|核查|问询函|回复|法律意见书|核查意见")
+# Noise exclusions for positive catalysts (strictly blocks routine quarterly supervision/revisions!)
+POS_NOISE_EXCLUDE = re.compile(
+    r"进展|终止|取消|不构成|完成过户|过户完成|实施完毕|核查|问询函|回复|法律意见书|核查意见|"
+    r"持续督导|督导意见|主办人|保荐代表人|修订稿|修订说明|财务顾问|简式权益变动|低于5%|"
+    r"股东会|董事会.*说明|前十大股东|批复|注册稿"
+)
 
 # Hard negative veto (red-card block for next-day buying!)
 NEG_VETO_PATTERN = re.compile(
-    r"减持|澄清公告|不涉及|问询函|关注函|立案调查|业绩预亏|预亏|退市风险|强赎|"
+    r"减持|澄清公告|不涉及|问询函|关注函|立案调查|立案告知书|业绩预亏|预亏|退市风险|终止上市|面值退市|低于1元|强赎|"
     r"严重异常波动|停牌核查|重点监控|违规担保|资金占用|风险提示.*终止"
+)
+
+# Severe regulatory/delisting red cards looked back 60 calendar days
+SERIOUS_NEG_PATTERN = re.compile(
+    r"立案调查|立案告知书|退市风险|终止上市|面值退市|违规担保|资金占用"
 )
 
 

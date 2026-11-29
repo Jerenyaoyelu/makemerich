@@ -106,7 +106,11 @@ EXACT_POSTCLOSE_CMDS = {
 EXACT_CATCHUP_CMDS = {"/catchup", "补齐数据", "补齐缺日数据"}
 
 _QUESTION_GUARD_RE = re.compile(r"[?？]|吗|没有|怎么|为什么|啥|什么|是不是|能否|可以|要不要|有没有")
-_IMPERATIVE_POSTCLOSE_RE = re.compile(r"^(?:请|帮我|给我)?(?:立刻|立即|马上|重新|重|手动|再)(?:去|给)?(?:跑|刷|算|更新|筛选|执行).{0,10}(?:盘后|潜龙|作战卡|选股)")
+_IMPERATIVE_POSTCLOSE_RE = re.compile(r"^(?:请)?(?:帮我|给我)?(?:立刻|立即|马上|重新|重|手动|再)(?:去|给)?(?:跑|刷|算|更新|筛选|执行).{0,10}(?:盘后|潜龙|作战卡|选股)")
+_FAST_AUCTION_RE = re.compile(
+    r"^竞价\s+([^\s]+)\s+(\d+(?:\.\d+)?)(?:\s*元)?(?:\s+(\d+(?:\.\d+)?)\s*(万|万元|亿|亿元)?)?$"
+)
+_DSML_LEAK_RE = re.compile(r"<[｜|]+\s*DSML\s*[｜|]+|<[｜|]+\s*function_calls\s*[｜|]+|<[｜|]+\s*invoke\b")
 
 
 def _is_postclose_command(q: str) -> bool:
@@ -161,6 +165,9 @@ def _choose_card_title(called_tools: list[str], user_query: str) -> str:
         return "🛡️ 持仓与自选管家"
     if "compare_stocks" in s or ("对比" in q and ("和" in q or "与" in q or "还是" in q)):
         return "⚖️ 多股横向深度对比"
+    if ("诊断" in q or "分析" in q) and ("get_stock_xray" in s or "get_capital_flow_and_lhb" in s) and not any(k in q for k in ("作战卡", "潜龙", "筛选", "候选")):
+        c, inv = resolve_stock_code_from_text(user_query)
+        return f"🔍 个股深度诊断 · {c}" if (c and not inv) else "🔍 个股深度诊断"
     if "get_action_card" in s:
         return "🎯 筛选标的研判与进场条件"
     if "get_stock_fundamentals" in s and "get_stock_xray" not in s:
@@ -269,10 +276,17 @@ def call_agent_with_tools(
                     "max_tokens": 4096,
                     "messages": messages,
                 }
-                # Allow tool calls during first max_tool_rounds; force final synthesis on last round
+                # Allow tool calls during first max_tool_rounds; proactively instruct final synthesis on last round
                 if round_idx < max_tool_rounds:
                     payload["tools"] = TOOL_SCHEMAS
                     payload["tool_choice"] = "auto"
+                else:
+                    payload["messages"] = messages + [
+                        {
+                            "role": "user",
+                            "content": "（系统提示：数据已检索完毕，禁止再调用任何工具或输出DSML/XML标签，请直接用精炼中文给出最终结论。）",
+                        }
+                    ]
 
                 resp = s.post(url, json=payload, timeout=60)
                 if resp.status_code in (400, 422) and round_idx == 0:
@@ -341,6 +355,27 @@ def call_agent_with_tools(
                 if finish_reason == "length":
                     log.warning("Agent output hit max_tokens limit (model=%s, usage=%s)", model, j.get("usage"))
                 content = str(msg.get("content") or "").replace("\ufffd", "").strip()
+                # Guard against DeepSeek raw <｜｜DSML｜｜...> (single OR double bars!) leaking on final round!
+                if _DSML_LEAK_RE.search(content):
+                    log.warning("Detected leaked DSML tool markup in final round; forcing clean text synthesis...")
+                    clean_before = _DSML_LEAK_RE.split(content)[0].strip()
+                    if len(clean_before) >= 60:
+                        content = clean_before
+                    else:
+                        synth_msgs = messages + [
+                            {
+                                "role": "user",
+                                "content": "（系统提示：本轮工具调用次数已满，绝对禁止再输出任何工具调用、XML或DSML标签；请直接用清晰精炼的中文向用户汇总上方已完成的操作与分析结论。）",
+                            }
+                        ]
+                        r2 = s.post(
+                            url,
+                            json={"model": model, "temperature": 0.25, "max_tokens": 2048, "messages": synth_msgs},
+                            timeout=45,
+                        )
+                        r2.raise_for_status()
+                        content = str(r2.json()["choices"][0]["message"].get("content") or "").replace("\ufffd", "").strip()
+                        content = _DSML_LEAK_RE.split(content)[0].strip()
                 if finish_reason == "length":
                     content += "\n\n*(提示：回答较长已触及单次输出上限，可追问继续展开)*"
                 return content, model, called_tools, "\n\n".join(audit_chunks)
@@ -368,14 +403,15 @@ def route_and_answer(
     q = re.sub(r"@_user_\d+", "", user_text).strip()
     ops = OpsDB()
 
-    # --- Ultra-fast 09:20-09:25 pre-market deterministic auction check (<100ms!) ---
-    m_fast_auc = re.match(
-        r"^竞价\s+([^\s]+)\s+(\d+(?:\.\d+)?)(?:\s*元)?(?:\s+(\d+(?:\.\d+)?)\s*(?:亿|亿元)?)?$",
-        q,
-    )
+    # --- Ultra-fast 09:20-09:25 pre-market deterministic auction check (<100ms, supports 万 & 亿!) ---
+    m_fast_auc = _FAST_AUCTION_RE.match(q)
     if m_fast_auc:
-        stk, px_s, amt_s = m_fast_auc.group(1), m_fast_auc.group(2), m_fast_auc.group(3)
-        return fast_premarket_auction_check(stk, float(px_s), float(amt_s) if amt_s else None)
+        stk, px_s, amt_s, unit_s = m_fast_auc.group(1), m_fast_auc.group(2), m_fast_auc.group(3), m_fast_auc.group(4)
+        amt_yi = None
+        if amt_s:
+            amt_val = float(amt_s)
+            amt_yi = round(amt_val / 10000.0, 4) if unit_s in ("万", "万元") else amt_val
+        return fast_premarket_auction_check(stk, float(px_s), amt_yi)
 
     is_owner = _is_private_memory_allowed(sender_open_id)
 
@@ -491,13 +527,14 @@ def route_and_answer(
         finally:
             _JOB_EXEC_LOCK.release()
 
-    # Fast check for obviously invalid 6-digit stock code (skip round money like 100000/500000 & dates 202611)
+    # Fast check for obviously invalid 6-digit stock code (skip money amounts like 100000/125000 & dates 202611)
     m_code = re.search(r"(?<![\d.])(\d{6})(?!\d|\s*(?:元|块|股|万|亿))", q)
     if m_code:
         raw6 = m_code.group(1)
         is_round_money = raw6.endswith("0000") and raw6[0] in "123456789"
         is_yyyymm = raw6.startswith(("202", "201")) and 1 <= int(raw6[4:6]) <= 12
-        if not is_round_money and not is_yyyymm:
+        is_money_ctx = bool(re.search(r"本金|资金|资产|预算|怎么配|分配|仓位|总资产", q))
+        if not is_round_money and not is_yyyymm and not is_money_ctx:
             code_chk, is_inv = resolve_stock_code_from_text(raw6)
             if is_inv and code_chk:
                 return (
@@ -641,7 +678,7 @@ class FeishuAIBotRunner:
             "AI战绩", "预测战绩", "预测校准", "/predictions",
         ):
             return True
-        if re.match(r"^竞价\s+[^\s]+\s+\d+(?:\.\d+)?", q):
+        if _FAST_AUCTION_RE.match(q):
             return True
         return bool(re.match(r"^(请)?(帮我)?(记住|忘掉|忘记|删除记忆)[：:\s#]+", q))
 

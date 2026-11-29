@@ -8,6 +8,7 @@ import pandas as pd
 from src.infra.config import load_concept_stopwords, load_concept_synonyms
 
 SPLIT_RE = re.compile(r"[+、;；：:,，/\s]+")
+STOPWORD_REGEX = re.compile(r"(?:国资$|字辈$|三季报|中报增长|年报增长|业绩预|回购|增持|复牌|摘帽|扭亏)")
 
 
 def parse_high_days_to_boards(hd: str) -> tuple[int, int]:
@@ -34,11 +35,11 @@ def extract_atomic_concepts(raw_reason: str) -> tuple[list[str], list[str]]:
     themes: list[str] = []
     aux: list[str] = []
     for tok in tokens:
-        if tok in stopwords:
+        if tok in stopwords or STOPWORD_REGEX.search(tok):
             aux.append(tok)
             continue
         canon = synonyms.get(tok, tok)
-        if canon in stopwords:
+        if canon in stopwords or STOPWORD_REGEX.search(canon):
             aux.append(canon)
         elif canon not in themes:
             themes.append(canon)
@@ -150,16 +151,23 @@ def cluster_daily_themes(
     roles = ["MID_ACTIVE"] * len(df)
     df = df.reset_index(drop=True)
     for th, grp in df.groupby("main_theme"):
-        if th == "独立/无主线":
+        # Explicitly label isolated single/pair stocks outside mainline as SOLO (never fake MID_ACTIVE!)
+        if th == "独立/无主线" or (th not in mainline_set and theme_cnt_map.get(th, 1) <= 2):
             for idx in grp.index:
                 roles[idx] = "SOLO"
             continue
         top_b = grp["boards"].max()
+        global_top_b = max_board_map.get(th, top_b)
         # Rank within theme by (boards DESC, first_time ASC, order_amount DESC)
         ranked = grp.sort_values(
             ["boards", "first_time_clean", "order_amount"], ascending=[False, True, False]
         )
-        leader_idxs = set(ranked[ranked["boards"] == top_b].head(2).index)
+        # SPACE_LEADER must be >= 2 boards and near the theme's true height (eliminates fake 1-board leaders!)
+        leader_idxs = (
+            set(ranked[ranked["boards"] == top_b].head(2).index)
+            if (top_b >= 2 and top_b >= global_top_b - 1)
+            else set()
+        )
         cap_ranked = grp[
             (grp["pit_free_yi"] >= 35.0) & (grp["first_time_clean"] <= "13:30:00")
         ].sort_values("pit_free_yi", ascending=False)
@@ -175,7 +183,7 @@ def cluster_daily_themes(
                 roles[idx] = "SPACE_LEADER"
             elif idx in cap_idxs and th in mainline_set:
                 roles[idx] = "CAPACITY_CORE"
-            elif idx in gem_idxs:
+            elif idx in gem_idxs and th in mainline_set:
                 roles[idx] = "ELASTIC_20CM"
             elif (top_b - row["boards"] >= 2) and row["first_time_clean"] >= "14:00:00":
                 roles[idx] = "TAIL_FOLLOWER"
