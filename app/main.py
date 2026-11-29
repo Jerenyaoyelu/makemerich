@@ -92,6 +92,16 @@ def _render_sidebar_model_switcher() -> None:
             ops.set_setting("llm_model", chosen)
             st.success(f"已切换为 `{chosen}`")
         st.caption(f"当前生效：`{chosen}`")
+        try:
+            from src.jobs.catchup_sync import check_data_freshness
+
+            ok, warn = check_data_freshness(ops=ops)
+            if not ok and warn:
+                st.error(warn)
+            else:
+                st.caption("🟢 本地主板数仓已同步至最新收盘日")
+        except Exception:
+            pass
 
 
 _require_password_if_configured()
@@ -100,8 +110,9 @@ _render_sidebar_model_switcher()
 pages = [
     st.Page("pages/1_今日作战卡.py", title="今日作战卡 (盘后15分)", icon="🎯", default=True),
     st.Page("pages/2_竞价确认台_0925.py", title="09:25 竞价确认台", icon="⚡"),
-    st.Page("pages/3_持仓与退出纪律.py", title="持仓与退出纪律", icon="🛡️"),
+    st.Page("pages/3_持仓与退出纪律.py", title="持仓与60笔模拟盘", icon="🛡️"),
     st.Page("pages/4_七年回测与复盘.py", title="7年回测与准入审计", icon="📊"),
+    st.Page("pages/5_AI记忆与自选运维.py", title="AI记忆·自选·运维台", icon="🧠"),
 ]
 
 nav = st.navigation(pages)

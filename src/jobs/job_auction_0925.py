@@ -15,7 +15,7 @@ from src.strategy.auction_rules import evaluate_auction_0925
 log = get_logger("jobs.auction_0925")
 
 
-def run_auction_0925(trade_date: str | None = None) -> dict:
+def run_auction_0925(trade_date: str | None = None, push_feishu: bool = True) -> dict:
     """09:25:10 Ultra-fast (<2s) static auction decision job."""
     t0 = time.time()
     ops = OpsDB()
@@ -68,9 +68,10 @@ def run_auction_0925(trade_date: str | None = None) -> dict:
             lines.append(f"{icon} {r['code']} {r['name']} ({r['track']}): {r['reason']}")
         print("\n".join(lines))
 
-    dash_url = os.getenv("MAKEMERICH_DASHBOARD_URL", "").strip()
-    title, color, md = format_auction_card_markdown(trade_date, decisions, elapsed, dashboard_url=dash_url)
-    send_feishu_card(title, md, header_color=color)
+    if push_feishu:
+        dash_url = os.getenv("MAKEMERICH_DASHBOARD_URL", "").strip()
+        title, color, md = format_auction_card_markdown(trade_date, decisions, elapsed, dashboard_url=dash_url)
+        send_feishu_card(title, md, header_color=color)
     return {"trade_date": trade_date, "go": go_cnt, "pass": pass_cnt, "elapsed": elapsed, "decisions": decisions}
 
 

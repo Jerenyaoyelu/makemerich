@@ -22,10 +22,11 @@ def test_memory_ephemeral_filter_and_decay_and_ttl(tmp_path: Path):
     db = OpsDB(db_path=tmp_path / "test_ops.db")
     ensure_seed_memories(db)
 
-    # Seed profile must exist and never decay
+    # Seed profile must exist and never decay (includes both style & Main-Board permission rule)
     prefs = db.list_active_memories(category="USER_PREF")
-    assert len(prefs) == 1
-    assert "短线" in prefs["content"].iloc[0] and "长线" in prefs["content"].iloc[0]
+    assert len(prefs) == 2
+    joined = " ".join(prefs["content"].tolist())
+    assert "短线" in joined and "长线" in joined and "沪深主板" in joined
 
     # Ephemeral market snapshots MUST be blocked
     assert is_ephemeral_market_fact("今天皖通科技3连板涨停") is True
@@ -130,3 +131,28 @@ def test_lhb_classifier_and_knowledge_base_and_tool_schemas():
         ma5=26.50,
     )
     assert adv_long.action == "HOLD_LONG"
+
+
+def test_fast_auction_check_and_catchup_and_guardian_window():
+    from datetime import datetime as dt
+
+    from src.bot.live_guardian import _in_guardian_window
+    from src.bot.quant_tools import fast_premarket_auction_check
+    from src.jobs.catchup_sync import detect_missing_trade_dates
+
+    # Fast deterministic pre-market auction check (<100ms)
+    t_go, m_go = fast_premarket_auction_check("002331", 6.72, 0.14)
+    assert "002331" in t_go and "GO" in m_go
+    t_pass, m_pass = fast_premarket_auction_check("002331", 7.05, 0.14)
+    assert "PASS" in m_pass
+
+    # Guardian window check
+    assert _in_guardian_window(dt(2026, 11, 30, 9, 45))[0] is True  # Monday 09:45
+    assert _in_guardian_window(dt(2026, 11, 30, 11, 15))[0] is False  # Monday 11:15
+    assert _in_guardian_window(dt(2026, 11, 30, 14, 48))[0] is True  # Monday 14:48
+    assert _in_guardian_window(dt(2026, 11, 29, 9, 45))[0] is False  # Sunday
+
+    # Gap detection works cleanly on local warehouse
+    gap = detect_missing_trade_dates(lookback_days=5, refresh_index=False)
+    assert gap["latest_index_date"] != ""
+    assert gap["latest_bars_date"] != ""

@@ -36,14 +36,20 @@ def run_pre_market(next_trade_date: str | None = None) -> dict:
     sigs = ops.query_df("SELECT * FROM daily_signals WHERE trade_date = ? AND neg_flag = 0", (prev_td,))
     pos = ops.query_df("SELECT code, name, track FROM positions WHERE status = 'OPEN'")
 
-    # Re-check overnight negative announcements for candidates
-    if not sigs.empty:
-        ann = fetch_announcements_for_codes(sigs["code"].tolist(), workers=4, page_size=10)
+    # Re-check overnight negative announcements for candidates + user's watchlist
+    wl_user = ops.list_watchlist()
+    scan_codes = list(set((sigs["code"].tolist() if not sigs.empty else []) + (wl_user["code"].astype(str).tolist() if not wl_user.empty else [])))
+    if scan_codes:
+        ann = fetch_announcements_for_codes(scan_codes, workers=4, page_size=10)
         if not ann.empty:
             fresh_neg = ann[(ann["publish_ts"].str[:10] >= prev_td) & (ann["is_neg_veto"] == 1)]["code"].unique()
             for c in fresh_neg:
-                ops.execute("UPDATE daily_signals SET neg_flag = 1 WHERE trade_date = ? AND code = ?", (prev_td, c))
-            sigs = sigs[~sigs["code"].isin(fresh_neg)].copy()
+                ops.execute(
+                    "UPDATE daily_signals SET neg_flag = 1, action_note = '🚨 早盘前补漏负面公告否决 | ' || action_note WHERE trade_date = ? AND code = ? AND neg_flag = 0",
+                    (prev_td, c),
+                )
+            if not sigs.empty:
+                sigs = sigs[~sigs["code"].isin(fresh_neg)].copy()
 
     # Load prev_amount & is_yizi from daily_bars
     bars = wh.query("SELECT code, close_raw, amount, is_yizi_up FROM daily_bars WHERE trade_date = ?", [prev_td]) if wh.has_table("daily_bars") else pd.DataFrame()

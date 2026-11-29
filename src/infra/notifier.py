@@ -150,6 +150,8 @@ def format_evening_card_markdown(
     lhb_cnt: int,
     vetoed_cnt: int,
     dashboard_url: str = "",
+    open_pos_lines: list[str] | None = None,
+    watchlist_veto_lines: list[str] | None = None,
 ) -> tuple[str, str, str]:
     """Build (title, header_color, markdown) for 18:15 daily post-close Feishu push."""
     state = str(regime_row.get("state", "S1_NORMAL"))
@@ -168,6 +170,16 @@ def format_evening_card_markdown(
         f"**晚间排雷**：龙虎榜入库 `{lhb_cnt}` 只，晚间负面公告一票否决 `{vetoed_cnt}` 只",
         "---",
     ]
+
+    if open_pos_lines:
+        lines.append("**🛡️ 现有持仓明日操作纪律（优先处理）：**")
+        lines.extend(open_pos_lines)
+        lines.append("---")
+
+    if watchlist_veto_lines:
+        lines.append("**🚨 自选池晚间负面公告预警：**")
+        lines.extend(watchlist_veto_lines)
+        lines.append("---")
 
     if state == "S0_MELTDOWN":
         lines.append("🔴 **S0 退潮熔断锁死**：明日轨一仓位上限 `0%`，空仓管住手！")

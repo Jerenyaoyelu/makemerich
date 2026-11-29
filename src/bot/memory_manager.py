@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
 import math
@@ -7,6 +8,8 @@ import os
 import re
 import threading
 from typing import Any
+
+import pandas as pd
 
 from src.infra.http_client import build_session
 from src.infra.logger import get_logger
@@ -17,10 +20,14 @@ log = get_logger("bot.memory_manager")
 MEMORY_ECONOMY_MODEL = "deepseek-v4-1-flash-economy-261017"
 VALID_CATEGORIES = ("USER_PREF", "TRADE_LESSON", "STOCK_THESIS")
 
-# Default seed profile reflecting user's stated dual-track small-capital strategy
+# Default seed profiles reflecting user's stated small-capital dual-track strategy & Main-Board-only account permission
 DEFAULT_SEED_PREF = (
     "交易风格与仓位规划：当前资金体量偏小、目标以小博大，主仓聚焦短线情绪周期与筹码博弈；"
     "同时预留小部分仓位做长线底仓，待后期盈利筹码变多后逐步加大长线仓位比例。"
+)
+DEFAULT_SEED_PERMISSION = (
+    "账户交易权限红线：目前仅开通沪深主板（60/00开头）权限，暂未开通创业板（30开头）、科创板（688开头）与北交所权限；"
+    "严禁推荐买入无法交易的 300/688/北交所标的（仅可在分析板块整体热度时顺带提及）。"
 )
 
 # Regex detecting pure ephemeral market snapshots that MUST NEVER enter long-term memory
@@ -29,6 +36,7 @@ _EPHEMERAL_RE = re.compile(
 )
 
 _MEM_WRITE_LOCK = threading.Lock()
+_MEM_BG_EXECUTOR = ThreadPoolExecutor(max_workers=1)
 
 
 def get_memory_model() -> str:
@@ -90,10 +98,11 @@ def _parse_json_block(raw: str) -> Any:
 
 
 def ensure_seed_memories(ops: OpsDB | None = None) -> None:
-    """Seed user's core trading style profile once if USER_PREF is completely empty."""
+    """Seed user's core trading style & Main-Board permission profile idempotently."""
     ops = ops or OpsDB()
-    existing = ops.query_df("SELECT COUNT(*) AS cnt FROM bot_memory_items WHERE category = 'USER_PREF'")
-    if existing.empty or int(existing["cnt"].iloc[0]) == 0:
+    existing = ops.query_df("SELECT content FROM bot_memory_items WHERE category = 'USER_PREF'")
+    all_texts = " ".join(existing["content"].astype(str).tolist()) if not existing.empty else ""
+    if "交易风格与仓位规划" not in all_texts and existing.empty:
         ops.add_memory_item(
             category="USER_PREF",
             content=DEFAULT_SEED_PREF,
@@ -104,6 +113,17 @@ def ensure_seed_memories(ops: OpsDB | None = None) -> None:
             chat_id="global",
         )
         log.info("Seeded default USER_PREF core profile into ops.db")
+    if "账户交易权限红线" not in all_texts and "暂未开通创业板" not in all_texts:
+        ops.add_memory_item(
+            category="USER_PREF",
+            content=DEFAULT_SEED_PERMISSION,
+            entity_code="",
+            salience=0.96,
+            valid_until="",
+            source="seed",
+            chat_id="global",
+        )
+        log.info("Seeded Main-Board-only account permission rule into ops.db")
 
 
 def compute_effective_score(
@@ -212,7 +232,7 @@ def build_memory_prompt_block(
 
     prefs: list[tuple[float, int, str]] = []
     lessons: list[tuple[float, int, str]] = []
-    theses: list[tuple[float, int, str]] = []
+    theses: list[tuple[float, int, str, bool]] = []
 
     for _, r in df.iterrows():
         valid_until = str(r.get("valid_until") or "").strip()
@@ -246,7 +266,7 @@ def build_memory_prompt_block(
             if score + boost >= 0.30:
                 tag = f"[{ent}] " if ent else ""
                 exp = f" (有效至{valid_until})" if valid_until else ""
-                theses.append((score + boost, mid, f"{tag}{content}{exp}"))
+                theses.append((score + boost, mid, f"{tag}{content}{exp}", boost >= 0.35))
 
     prefs.sort(key=lambda x: x[0], reverse=True)
     lessons.sort(key=lambda x: x[0], reverse=True)
@@ -255,7 +275,8 @@ def build_memory_prompt_block(
     sel_prefs = prefs[:8]
     sel_lessons = lessons[:4]
     sel_theses = theses[:4]
-    touched_ids = [x[1] for x in sel_prefs + sel_lessons + sel_theses]
+    # Only reinforce access_count on strongly matched STOCK_THESIS items so unused items naturally decay!
+    touched_ids = [x[1] for x in sel_theses if x[3]]
     if touched_ids:
         try:
             ops.touch_memory_items(touched_ids)
@@ -273,7 +294,7 @@ def build_memory_prompt_block(
             lines.append(f"- (#{mid}) {txt}")
     if sel_theses:
         lines.append("【L3 近期个股/主线跟踪笔记（仅供参考，现价与最新走势必须以工具实时查询为准）】")
-        for _, mid, txt in sel_theses:
+        for _, mid, txt, _ in sel_theses:
             lines.append(f"- (#{mid}) {txt}")
 
     wl = ops.list_watchlist()
@@ -284,7 +305,15 @@ def build_memory_prompt_block(
         if not short_wl.empty:
             wl_parts.append("短线池：" + "、".join(f"{r['code']}{r['name']}" for _, r in short_wl.head(8).iterrows()))
         if not long_wl.empty:
-            wl_parts.append("长线底仓池：" + "、".join(f"{r['code']}{r['name']}" for _, r in long_wl.head(8).iterrows()))
+            wl_parts.append(
+                "长线底仓池："
+                + "、".join(
+                    f"{r['code']}{r['name']}(目标低吸{r['target_buy_px']}元)"
+                    if pd.notna(r.get("target_buy_px")) and float(r.get("target_buy_px") or 0) > 0
+                    else f"{r['code']}{r['name']}"
+                    for _, r in long_wl.head(8).iterrows()
+                )
+            )
         if wl_parts:
             lines.append("【用户自选池】" + " ｜ ".join(wl_parts))
 
@@ -402,7 +431,7 @@ def govern_memory_turn(
 
 
 def schedule_background_memory_tasks(chat_id: str | None, user_text: str, assistant_reply: str) -> None:
-    """Run L1 summary compression + L3 write-gate asynchronously so replies have 0ms added latency."""
+    """Run L1 summary compression + L3 write-gate serially in a dedicated single-thread queue (0ms latency, zero races)."""
     if not chat_id:
         return
 
@@ -414,8 +443,7 @@ def schedule_background_memory_tasks(chat_id: str | None, user_text: str, assist
         except Exception as exc:
             log.warning("Background memory worker error: %s", exc)
 
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
+    _MEM_BG_EXECUTOR.submit(_worker)
 
 
 def run_memory_consolidation(ops: OpsDB | None = None) -> dict[str, int]:
@@ -449,39 +477,49 @@ def run_memory_consolidation(ops: OpsDB | None = None) -> dict[str, int]:
                 ops.set_memory_status(mid, "archived")
                 decayed += 1
 
-        # Merge bloated categories (> 6 active items) via economy LLM
+        # Merge bloated categories (> 6 active items) via economy LLM, preserving entity_code for STOCK_THESIS!
         df2 = ops.list_active_memories()
         for cat in VALID_CATEGORIES:
             sub = df2[df2["category"] == cat]
             if len(sub) <= 6:
                 continue
-            items_txt = "\n".join(f"- id={int(r['id'])}: {r['content']}" for _, r in sub.iterrows())
-            sys_p = (
-                f"你是记忆整理器。请把下面过于零散的 `{cat}` 记忆合并去重，压缩为 3-4 条高度精炼、无冲突的新记忆。\n"
-                '严格输出 JSON：{"merged": [{"content": "...", "salience": 0.8}]}'
+            groups = (
+                [(str(ec or ""), grp) for ec, grp in sub.groupby("entity_code", dropna=False) if len(grp) > 3]
+                if cat == "STOCK_THESIS"
+                else [("", sub)]
             )
-            raw = _call_economy_llm(sys_p, items_txt, max_tokens=500)
-            parsed = _parse_json_block(raw)
-            if isinstance(parsed, dict) and isinstance(parsed.get("merged"), list) and parsed["merged"]:
-                vu = (now + timedelta(days=21)).strftime("%Y-%m-%d") if cat == "STOCK_THESIS" else ""
-                new_ids = []
-                for item in parsed["merged"][:4]:
-                    c = str(item.get("content") or "").strip()
-                    if c:
-                        nid = ops.add_memory_item(
-                            category=cat,
-                            content=c,
-                            salience=float(item.get("salience") or 0.8),
-                            valid_until=vu,
-                            source="consolidated",
-                        )
-                        new_ids.append(nid)
-                if new_ids:
-                    for old_id in sub["id"].astype(int).tolist():
-                        ops.supersede_memory_item(old_id, new_ids[0])
-                        merged += 1
+            for ent_code, grp in groups:
+                items_txt = "\n".join(f"- id={int(r['id'])}: {r['content']}" for _, r in grp.iterrows())
+                sys_p = (
+                    f"你是记忆整理器。请把下面过于零散的 `{cat}` 记忆合并去重，压缩为 2-4 条高度精炼、无冲突的新记忆。\n"
+                    '严格输出 JSON：{"merged": [{"content": "...", "salience": 0.8}]}'
+                )
+                raw = _call_economy_llm(sys_p, items_txt, max_tokens=500)
+                parsed = _parse_json_block(raw)
+                if isinstance(parsed, dict) and isinstance(parsed.get("merged"), list) and parsed["merged"]:
+                    vu = (now + timedelta(days=21)).strftime("%Y-%m-%d") if cat == "STOCK_THESIS" else ""
+                    new_ids = []
+                    for item in parsed["merged"][:4]:
+                        c = str(item.get("content") or "").strip()
+                        if c:
+                            nid = ops.add_memory_item(
+                                category=cat,
+                                content=c,
+                                entity_code=ent_code,
+                                salience=float(item.get("salience") or 0.8),
+                                valid_until=vu,
+                                source="consolidated",
+                            )
+                            new_ids.append(nid)
+                    if new_ids:
+                        for old_id in grp["id"].astype(int).tolist():
+                            ops.supersede_memory_item(old_id, new_ids[0])
+                            merged += 1
 
-    res = {"expired": expired, "decayed": decayed, "merged": merged}
+        # Clean up heavy tool_context blobs from chat history older than 30 days
+        pruned_ctx = ops.cleanup_old_chat_tool_context(keep_days=30)
+
+    res = {"expired": expired, "decayed": decayed, "merged": merged, "pruned_ctx": pruned_ctx}
     log.info("Nightly memory consolidation finished: %s", res)
     return res
 

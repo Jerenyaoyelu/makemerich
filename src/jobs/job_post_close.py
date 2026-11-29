@@ -51,11 +51,25 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
             raise RuntimeError(f"Health gate failed: snapshot returned only {len(snap)} rows (<4500)")
         write_parquet_atomic(snap, get_parquet_dir("daily_bars").parent / "latest_snapshot.parquet")
 
-        # Incrementally append today's valid bars into partitioned daily_bars (computing limit/yizi/streak from yesterday)
+        # Incrementally append today's valid Main-Board bars into partitioned daily_bars (computing limit/yizi/streak from yesterday)
+        full_mkt_amt_tril = float(snap["amount"].fillna(0.0).sum()) / 1e12
         valid_snap = snap[(snap["close_raw"].notna()) & (snap["close_raw"] > 0) & (snap["board"].isin(["sh_main", "sz_main"]))].copy()
         if not valid_snap.empty and wh.has_table("daily_bars"):
             prev_td_df = wh.query("SELECT MAX(trade_date) AS d FROM daily_bars WHERE trade_date < ?", [td])
             prev_td = str(prev_td_df["d"].iloc[0]) if not prev_td_df.empty and prev_td_df["d"].iloc[0] else None
+            # Auto-heal missed intermediate trading days if PC was off on prior weekday(s)!
+            if prev_td and td in sh_dates and prev_td in sh_dates:
+                gap_cnt = sh_dates.index(td) - sh_dates.index(prev_td) - 1
+                if 1 <= gap_cnt <= 10:
+                    try:
+                        from src.jobs.catchup_sync import run_catchup_sync
+
+                        log.info("Detected %d missed trading day(s) before %s; auto-healing local warehouse...", gap_cnt, td)
+                        run_catchup_sync(lookback_days=gap_cnt + 2, refresh_index=False)
+                        prev_td_df = wh.query("SELECT MAX(trade_date) AS d FROM daily_bars WHERE trade_date < ?", [td])
+                        prev_td = str(prev_td_df["d"].iloc[0]) if not prev_td_df.empty and prev_td_df["d"].iloc[0] else prev_td
+                    except Exception as exc:
+                        log.warning("Intermediate gap auto-heal failed (continuing with today): %s", exc)
             prev_map = {}
             if prev_td:
                 prev_bars = wh.query("SELECT code, close_raw, adj_factor, streak_days FROM daily_bars WHERE trade_date = ?", [prev_td])
@@ -109,6 +123,7 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
         if not pool_df.empty:
             write_partitioned_by_year(pool_df, "limit_up_pool", date_col="trade_date", dedup_keys=["trade_date", "code"])
     else:
+        full_mkt_amt_tril = None
         idx_df = wh.query("SELECT * FROM index_bars")
         sh_dates = sorted(idx_df[idx_df["index_key"] == "sh_main"]["trade_date"].unique().tolist())
         td = trade_date or sh_dates[-1]
@@ -130,9 +145,13 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
     if today_reg_df.empty:
         today_reg_df = reg_hist.tail(1)
     today_reg = today_reg_df.iloc[0].to_dict()
+    if full_mkt_amt_tril is not None and full_mkt_amt_tril > 0:
+        today_reg["mkt_amt_tril"] = round(full_mkt_amt_tril, 3)
 
-    # Check personal cooldown from closed positions in ops.db
-    closed = ops.query_df("SELECT pnl_pct FROM positions WHERE status='CLOSED' ORDER BY exit_date")
+    # Check personal cooldown STRICTLY from short-term closed positions (never polluted by LONG_CORE!)
+    closed = ops.query_df(
+        "SELECT pnl_pct FROM positions WHERE status='CLOSED' AND track != 'LONG_CORE' AND coalesce(account_type, 'SIM_SHORT') != 'LONG_CORE' ORDER BY exit_date"
+    )
     recent_pnls = (closed["pnl_pct"].dropna() / 100.0).tolist() if not closed.empty else []
     recent_prems = reg_hist["zt_prem_close"].tail(5).tolist()
     cooldown = check_personal_cooldown(recent_pnls, recent_prems)

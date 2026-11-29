@@ -37,26 +37,55 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
         log.warning("LHB fetch degraded on %s: %s", trade_date, exc)
         degraded = True
 
-    # 2. Re-check evening announcements for today's daily_signals + open positions
+    # 2. Re-check evening announcements for today's daily_signals + open positions + user's bot_watchlist!
     sigs = ops.query_df("SELECT code FROM daily_signals WHERE trade_date = ?", (trade_date,))
-    pos = ops.query_df("SELECT code FROM positions WHERE status = 'OPEN'")
-    codes = list(set(sigs["code"].tolist() + pos["code"].tolist()))
+    pos = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN'")
+    wl_user = ops.list_watchlist()
+    wl_codes = wl_user["code"].astype(str).tolist() if not wl_user.empty else []
+    codes = list(set(sigs["code"].tolist() + pos["code"].tolist() + wl_codes))
 
     vetoed = 0
+    watchlist_veto_lines: list[str] = []
     if codes:
         idx_df = wh.query("SELECT trade_date FROM index_bars WHERE index_key='sh_main' ORDER BY trade_date") if wh.has_table("index_bars") else None
         sh_dates = idx_df["trade_date"].tolist() if idx_df is not None and not idx_df.empty else None
         ann = fetch_announcements_for_codes(codes, trading_dates=sh_dates, workers=6, page_size=15)
         if not ann.empty:
             write_partitioned_by_year(ann, "announcements", date_col="effective_trade_date", dedup_keys=["ann_id"])
-            # Flag any fresh negative evening announcement issued today
-            today_neg = ann[(ann["publish_ts"].str[:10] == trade_date) & (ann["is_neg_veto"] == 1)]
+            # Catch announcements published on OR after trade_date (includes Friday night / weekend filings!)
+            today_neg = ann[(ann["publish_ts"].str[:10] >= trade_date) & (ann["is_neg_veto"] == 1)]
             for code in today_neg["code"].unique():
                 ops.execute(
-                    "UPDATE daily_signals SET neg_flag = 1, action_note = '🚨 晚间负面公告一票否决! 明日禁买 | ' || action_note WHERE trade_date = ? AND code = ?",
+                    "UPDATE daily_signals SET neg_flag = 1, action_note = '🚨 晚间负面公告一票否决! 明日禁买 | ' || action_note WHERE trade_date = ? AND code = ? AND neg_flag = 0",
                     (trade_date, code),
                 )
-                vetoed += 1
+                if code in set(sigs["code"].tolist()):
+                    vetoed += 1
+                if code in set(wl_codes):
+                    titles = "；".join(today_neg[today_neg["code"] == code]["title"].head(2).tolist())
+                    nm = str(wl_user[wl_user["code"] == code]["name"].iloc[0]) if not wl_user[wl_user["code"] == code].empty else ""
+                    watchlist_veto_lines.append(f"- `{code}` {nm}：{titles}")
+
+    # Evaluate OPEN positions for tomorrow's exit discipline
+    open_pos_lines: list[str] = []
+    if not pos.empty:
+        from src.strategy.exit_engine import evaluate_live_position_exit
+
+        for _, p in pos.iterrows():
+            latest_bar = {"close_raw": float(p["entry_price"]), "is_limit_up": 0, "is_limit_down": 0}
+            ma5 = None
+            if wh.has_table("daily_bars"):
+                b = wh.query(
+                    "SELECT close_raw, adj_factor, is_limit_up, is_limit_down FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 5",
+                    [p["code"]],
+                )
+                if not b.empty:
+                    latest_bar = b.iloc[0].to_dict()
+                    if len(b) >= 5:
+                        cur_af = float(b["adj_factor"].iloc[0]) or 1.0
+                        ma5 = float((b["close_raw"] * b["adj_factor"]).mean() / cur_af)
+            adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5)
+            open_pos_lines.append(f"- **`{p['code']}` {p['name']}**（{p['track']}｜成本 `{p['entry_price']}`）→ `{adv.action}`：{adv.reason}")
 
     ops.execute(
         "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",
@@ -79,7 +108,14 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
         final_sigs = ops.query_df("SELECT * FROM daily_signals WHERE trade_date = ? ORDER BY capital_score DESC", (trade_date,))
         dash_url = os.getenv("MAKEMERICH_DASHBOARD_URL", "").strip()
         title, color, md = format_evening_card_markdown(
-            trade_date, reg_df.iloc[0].to_dict(), final_sigs, lhb_cnt, vetoed, dashboard_url=dash_url
+            trade_date,
+            reg_df.iloc[0].to_dict(),
+            final_sigs,
+            lhb_cnt,
+            vetoed,
+            dashboard_url=dash_url,
+            open_pos_lines=open_pos_lines,
+            watchlist_veto_lines=watchlist_veto_lines,
         )
         send_feishu_card(title, md, header_color=color)
 

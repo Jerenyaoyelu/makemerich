@@ -199,6 +199,8 @@ CREATE TABLE IF NOT EXISTS positions (
     code TEXT NOT NULL,
     name TEXT,
     track TEXT NOT NULL,
+    account_type TEXT NOT NULL DEFAULT 'SIM_SHORT',
+    entry_regime TEXT DEFAULT '',
     entry_date TEXT NOT NULL,
     entry_price REAL NOT NULL,
     shares INTEGER DEFAULT 0,
@@ -207,6 +209,7 @@ CREATE TABLE IF NOT EXISTS positions (
     exit_date TEXT,
     exit_price REAL,
     exit_reason TEXT,
+    review_note TEXT DEFAULT '',
     pnl_pct REAL,
     updated_at TEXT NOT NULL
 );
@@ -266,6 +269,7 @@ CREATE TABLE IF NOT EXISTS bot_watchlist (
     name TEXT DEFAULT '',
     bucket TEXT NOT NULL DEFAULT 'SHORT',
     note TEXT DEFAULT '',
+    target_buy_px REAL DEFAULT NULL,
     added_at TEXT NOT NULL
 );
 """
@@ -291,6 +295,16 @@ class OpsDB:
     def _init_schema(self) -> None:
         with closing(self._connect()) as con:
             con.executescript(OPS_SCHEMA_SQL)
+            # Safe idempotent migrations for existing ops.db files
+            for tbl, col, ddl in (
+                ("positions", "account_type", "TEXT NOT NULL DEFAULT 'SIM_SHORT'"),
+                ("positions", "entry_regime", "TEXT DEFAULT ''"),
+                ("positions", "review_note", "TEXT DEFAULT ''"),
+                ("bot_watchlist", "target_buy_px", "REAL DEFAULT NULL"),
+            ):
+                cols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if col not in cols:
+                    con.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
             con.commit()
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
@@ -462,12 +476,20 @@ class OpsDB:
             tuple([now] + [int(x) for x in mem_ids]),
         )
 
-    def upsert_watchlist(self, code: str, name: str = "", bucket: str = "SHORT", note: str = "") -> None:
+    def upsert_watchlist(
+        self,
+        code: str,
+        name: str = "",
+        bucket: str = "SHORT",
+        note: str = "",
+        target_buy_px: float | None = None,
+    ) -> None:
         from datetime import datetime
 
+        t_px = float(target_buy_px) if (target_buy_px is not None and float(target_buy_px) > 0) else None
         self.execute(
-            "INSERT OR REPLACE INTO bot_watchlist (code, name, bucket, note, added_at) VALUES (?,?,?,?,?)",
-            (code, name, bucket.upper(), note.strip()[:200], datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            "INSERT OR REPLACE INTO bot_watchlist (code, name, bucket, note, target_buy_px, added_at) VALUES (?,?,?,?,?,?)",
+            (code, name, bucket.upper(), note.strip()[:200], t_px, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
 
     def remove_watchlist(self, code: str) -> None:
@@ -475,3 +497,15 @@ class OpsDB:
 
     def list_watchlist(self) -> pd.DataFrame:
         return self.query_df("SELECT * FROM bot_watchlist ORDER BY bucket ASC, added_at DESC")
+
+    def cleanup_old_chat_tool_context(self, keep_days: int = 30) -> int:
+        from datetime import datetime, timedelta
+
+        cutoff = (datetime.now() - timedelta(days=int(keep_days))).strftime("%Y-%m-%d %H:%M:%S")
+        with closing(self._connect()) as con:
+            cur = con.execute(
+                "UPDATE bot_chat_history SET tool_context = '' WHERE created_at < ? AND length(coalesce(tool_context, '')) > 0",
+                (cutoff,),
+            )
+            con.commit()
+            return int(cur.rowcount or 0)

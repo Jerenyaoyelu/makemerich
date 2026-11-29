@@ -20,6 +20,7 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
+from src.bot.live_guardian import start_intraday_guardian
 from src.bot.memory_manager import (
     build_memory_prompt_block,
     format_memories_for_user,
@@ -32,6 +33,7 @@ from src.bot.memory_manager import (
 from src.bot.quant_tools import (
     TOOL_SCHEMAS,
     execute_tool_call,
+    fast_premarket_auction_check,
     get_action_card_and_auction_context,
     get_latest_policy_news_context,
     get_market_clock_banner,
@@ -43,6 +45,7 @@ from src.infra.http_client import build_session
 from src.infra.logger import get_logger
 from src.infra.notifier import build_feishu_card_v2
 from src.infra.storage import OpsDB
+from src.jobs.catchup_sync import maybe_auto_catchup_on_startup, run_catchup_sync
 from src.jobs.job_auction_0925 import run_auction_0925
 from src.jobs.job_evening_enrich import run_evening_enrich
 from src.jobs.job_post_close import run_post_close
@@ -64,7 +67,8 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - 严格核对财报数字趋势方向（如净利同比 `-46.6% → -23.7%` 属于**降幅收窄**，严禁误写成“降幅扩大”！）。
    - 凡系统作战卡已给出的 `09:25 有效竞价价格区间` 与 `竞价额区间`，必须原样引用作基准锚点；若你给出更严格的个人风控子区间，须明示“（加严参考）”，绝不可前后轮次自相矛盾。
    - 严格尊重 makemerich 7 年实证结论：高封单比（>=5%）可买子集是逆向选择陷阱；机械 T+1 开盘盲买为负期望，必须结合 09:25 竞价门槛与 09:30–10:30 分时承接确认。
-2. **贴合用户的双轨交易定位**：
+2. **贴合用户的双轨交易定位与账户权限红线**：
+   - **账户权限硬红线**：用户目前**仅开通沪深主板（60/00开头）权限**，暂未开通创业板（30开头）、科创板（688开头）与北交所权限。**严禁向用户推荐买入 300/688/北交所标的**（分析板块整体热度时若提到龙头属于双创，必须显式标注“⚠️属双创/你暂未开通权限，仅作板块情绪风向标”）。
    - **短线主轨（默认优先级最高）**：用户当前资金偏小、以小博大，分析短线标的时重点落脚在 **情绪周期位置 + 主线身位 + 筹码结构/龙虎榜席位 + 监管异动空间 + 精确次日买卖点与风控止损**；
    - **长线底仓副轨**：当用户探讨中长线/底仓标的时，切换至 **估值安全边际 + 财报增速与排雷 + 资金趋势 + 分批建仓位**，明确区分于短线止损规则。
 3. **移动端飞书极致可读性（严格遵守字数与表格红线！）**：
@@ -86,6 +90,7 @@ AVAILABLE_LLM_MODELS = [
 
 EXACT_AUCTION_CMDS = {"/run_auction", "立刻拉竞价", "手动拉竞价"}
 EXACT_POSTCLOSE_CMDS = {"/run_post_close", "立刻跑盘后", "立刻跑盘后更新"}
+EXACT_CATCHUP_CMDS = {"/catchup", "补齐数据", "补齐缺日数据"}
 
 _FOOTER_RE = re.compile(r"\n+---\n\*🤖[^\n]*\*\s*$")
 
@@ -102,11 +107,16 @@ def get_active_llm_model() -> str:
 
 
 def _is_admin_sender(sender_open_id: str | None) -> bool:
-    raw = (os.getenv("FEISHU_ADMIN_OPEN_IDS") or "").strip()
+    raw = (os.getenv("FEISHU_ADMIN_OPEN_IDS") or os.getenv("FEISHU_OWNER_OPEN_ID") or "").strip()
     if not raw:
         return True
     allowed = {x.strip() for x in raw.split(",") if x.strip()}
     return bool(sender_open_id and sender_open_id in allowed)
+
+
+def _is_private_memory_allowed(sender_open_id: str | None) -> bool:
+    """Protect personal profile/positions/watchlist when bot is added to multi-user groups."""
+    return _is_admin_sender(sender_open_id)
 
 
 def _strip_footer(text: str) -> str:
@@ -333,6 +343,17 @@ def route_and_answer(
     q = re.sub(r"@_user_\d+", "", user_text).strip()
     ops = OpsDB()
 
+    # --- Ultra-fast 09:20-09:25 pre-market deterministic auction check (<100ms!) ---
+    m_fast_auc = re.match(
+        r"^竞价\s+([^\s]+)\s+(\d+(?:\.\d+)?)(?:\s*元)?(?:\s+(\d+(?:\.\d+)?)\s*(?:亿|亿元)?)?$",
+        q,
+    )
+    if m_fast_auc:
+        stk, px_s, amt_s = m_fast_auc.group(1), m_fast_auc.group(2), m_fast_auc.group(3)
+        return fast_premarket_auction_check(stk, float(px_s), float(amt_s) if amt_s else None)
+
+    is_owner = _is_private_memory_allowed(sender_open_id)
+
     # --- Memory & Session Management Commands ---
     if q in ("/clear", "清空记忆", "重置对话"):
         if chat_id:
@@ -344,6 +365,8 @@ def route_and_answer(
         )
 
     if q in ("清空全部记忆", "/clear_all"):
+        if not is_owner:
+            return "🔒 无权限", "仅限本人账号可重置全局长期记忆。"
         if chat_id:
             ops.execute("DELETE FROM bot_chat_history WHERE chat_id = ?", (chat_id,))
             ops.execute("DELETE FROM bot_session_summary WHERE chat_id = ?", (chat_id,))
@@ -351,33 +374,40 @@ def route_and_answer(
         return "🧹 已重置短期与非种子长期记忆", "已归档历史自动提取的长期记忆，保留基础核心配置；可随时发 `查看记忆` 确认。"
 
     if q in ("查看记忆", "我的记忆", "/memory", "记忆"):
+        if not is_owner:
+            return "🔒 隐私保护", "为防止多人群泄露个人资金与画像，仅本人可查看长期记忆。"
         return "🧠 助理三层记忆清单", format_memories_for_user(chat_id=chat_id, ops=ops)
 
     if q in ("整理记忆", "清洗记忆", "/consolidate"):
+        if not is_owner:
+            return "🔒 无权限", "仅限本人可触发全局记忆整理。"
         res = run_memory_consolidation(ops=ops)
         return (
             "🧼 记忆清洗整理完成",
-            f"已完成一轮记忆筛选与衰减清理：硬到期归档 `{res['expired']}` 条｜衰减归档 `{res['decayed']}` 条｜冗余合并 `{res['merged']}` 条。\n发送 `查看记忆` 可核对最新清单。",
+            f"已完成一轮记忆筛选与衰减清理：硬到期归档 `{res['expired']}` 条｜衰减归档 `{res['decayed']}` 条｜冗余合并 `{res['merged']}` 条｜清理 30 天前大上下文 `{res.get('pruned_ctx', 0)}` 条。\n发送 `查看记忆` 可核对最新清单。",
         )
 
     if re.match(r"^(请)?(帮我)?记住[：:\s]+", q):
+        if not is_owner:
+            return "🔒 无权限", "仅限本人可写入全局长期记忆。"
         _, msg = manual_add_memory(q, ops=ops)
         return "📌 已更新长期记忆", msg
 
     if re.match(r"^(请)?(帮我)?(忘掉|忘记|删除记忆)[：:\s#]+", q):
+        if not is_owner:
+            return "🔒 无权限", "仅限本人可删除长期记忆。"
         msg = manual_forget_memory(q, ops=ops)
         return "🗑️ 记忆删除结果", msg
 
     if not q or q in ("帮助", "help", "菜单", "你能做什么"):
         help_md = (
-            "**我是你的专属 A 股 AI 投研助理（已升级自主工具编排 + 三层记忆清洗系统）：**\n"
+            "**我是你的专属 A 股 AI 投研助理（主板聚焦 + 自主工具编排 + 三层记忆清洗）：**\n"
             "1. **短线情绪与潜龙作战卡**：`筛选出来的潜龙股下周能不能进` / `今天主线板块和龙头是谁`\n"
-            "2. **个股全方位穿透**：`分析 002651` / `查一下冰山冷热龙虎榜席位` / `中兴通讯适不适合做长线底仓`\n"
-            "3. **多股横向对比**：`对比一下皖通科技和利君股份谁更值得关注`\n"
-            "4. **一句话管持仓与自选**：`把中兴通讯加入长线自选` / `模拟盘 6.72 买了 2000 股皖通科技` / `查持仓`\n"
-            "5. **专业知识与政策推演**：`分析最新政策对周一的影响` / `怎么识别龙虎榜里的量化一日游席位`\n"
-            "6. **记忆透明管理**：`查看记忆` ｜ `记住：我总资金15万` ｜ `忘掉 3` ｜ `整理记忆` ｜ `清空记忆`\n"
-            "7. **管理员运维指令**：`立刻拉竞价` ｜ `立刻跑盘后`"
+            "2. **盘前 3 秒极速竞价体检**：`竞价 002331 6.72 0.14亿`（09:20 黄金窗免等待直出裁决）\n"
+            "3. **个股全方位穿透与对比**：`分析 002651` / `查冰山冷热龙虎榜` / `对比皖通科技和利君股份`\n"
+            "4. **持仓、60笔模拟盘与自选**：`把中兴通讯加入长线自选，目标价25元` / `模拟盘 6.72 买 2000 股皖通科技` / `模拟盘复盘统计`\n"
+            "5. **记忆透明管理**：`查看记忆` ｜ `记住：xxx` ｜ `忘掉 3` ｜ `整理记忆` ｜ `清空记忆`\n"
+            "6. **管理员运维指令**：`立刻拉竞价` ｜ `立刻跑盘后` ｜ `补齐数据`"
         )
         return "🤖 makemerich AI 投研助理 · 能力菜单", help_md
 
@@ -395,6 +425,20 @@ def route_and_answer(
             return (
                 "⚡ 已远程执行 09:25 竞价定盘",
                 f"监控白名单 `{wl.get('watchlist', 0)}` 票，耗时 `{res.get('elapsed', 0):.2f}s`：✅ GO=`{res.get('go', 0)}` ｜ ❌ PASS=`{res.get('pass', 0)}`。",
+            )
+        finally:
+            _JOB_EXEC_LOCK.release()
+
+    if q in EXACT_CATCHUP_CMDS:
+        if not _is_admin_sender(sender_open_id):
+            return "🔒 无权限", "远程写库指令仅限管理员执行。"
+        if not _JOB_EXEC_LOCK.acquire(blocking=False):
+            return "⏳ 任务执行中", "后台已有写库任务正在运行，请稍后再试。"
+        try:
+            res = run_catchup_sync(lookback_days=10, refresh_index=True)
+            return (
+                "🔄 本地数仓缺日检查与补齐完成",
+                f"最新官方交易日：`{res['latest_index_date']}`｜补齐主板日线 `{res['healed_bars_rows']}` 行｜补齐涨停池 `{res['healed_pool_days']}` 天｜补齐龙虎榜 `{res['healed_lhb_days']}` 天。",
             )
         finally:
             _JOB_EXEC_LOCK.release()
@@ -431,13 +475,13 @@ def route_and_answer(
                     f"本地 A 股全市场标的库中未找到代码 **`{code_chk}`**（可能为退市股、指数代码或输错代码）。请核对 6 位 A 股代码或直接输入股票简称（如 `分析 利君股份`）。",
                 )
 
-    # --- Assemble Three-Tier Memory Context ---
+    # --- Assemble Three-Tier Memory Context (owner-gated to prevent cross-group personal leaks!) ---
     session_summary, recent_history = get_working_memory_context(chat_id, keep_recent_msgs=8, ops=ops)
     mentioned_codes = re.findall(r"\b\d{6}\b", q)
     c_named, c_inv = resolve_stock_code_from_text(q)
     if c_named and not c_inv and c_named not in mentioned_codes:
         mentioned_codes.append(c_named)
-    memory_block = build_memory_prompt_block(user_query=q, mentioned_codes=mentioned_codes, ops=ops)
+    memory_block = build_memory_prompt_block(user_query=q, mentioned_codes=mentioned_codes, ops=ops) if is_owner else ""
     clock_banner = get_market_clock_banner()
 
     # --- Run Native Function Calling Agent Loop ---
@@ -459,7 +503,7 @@ def route_and_answer(
     if persist_history and chat_id:
         ops.append_chat_turn(chat_id, "user", q, tool_context=audit_log, model=used_model)
         ops.append_chat_turn(chat_id, "assistant", clean_reply, tool_context="", model=used_model)
-        if run_bg_memory:
+        if run_bg_memory and is_owner:
             schedule_background_memory_tasks(chat_id, q, clean_reply)
 
     return title, display_reply
@@ -566,6 +610,8 @@ class FeishuAIBotRunner:
             "查看记忆", "我的记忆", "/memory", "记忆", "帮助", "help", "菜单", "你能做什么",
         ):
             return True
+        if re.match(r"^竞价\s+[^\s]+\s+\d+(?:\.\d+)?", q):
+            return True
         return bool(re.match(r"^(请)?(帮我)?(记住|忘掉|忘记|删除记忆)[：:\s#]+", q))
 
     def _handle_async(self, message_id: str, text: str, sender_open_id: str | None, chat_id: str | None) -> None:
@@ -651,6 +697,10 @@ def main() -> None:
     if lock_handle is None:
         log.warning("Another makemerich Feishu AI Bot instance is already running; exiting cleanly.")
         return
+
+    # Start intraday watchdog (09:30-10:35 & 14:40-14:56) and boot-time data catch-up check
+    start_intraday_guardian()
+    maybe_auto_catchup_on_startup()
 
     backoff = 5
     while True:
