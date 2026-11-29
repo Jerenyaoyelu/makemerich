@@ -182,3 +182,13 @@ def test_prediction_auto_grading_and_time_machine_sampling(tmp_path: Path):
     dates = select_stratified_eval_dates(n_dates=12, seed=42)
     assert len(dates) == 12
     assert len({d["trade_date"] for d in dates}) == 12
+
+    # Test natural imperative post-close command matcher (accepts clear imperatives, blocks questions!)
+    from src.bot.feishu_ai_bot import _is_postclose_command
+
+    assert _is_postclose_command("立刻跑盘后") is True
+    assert _is_postclose_command("重新跑一下潜龙股筛选") is True
+    assert _is_postclose_command("帮我重跑一下潜龙") is True
+    assert _is_postclose_command("盘后更新了没有？") is False
+    assert _is_postclose_command("为什么重跑潜龙筛选没变") is False
+    assert _is_postclose_command("可以重新跑一下潜龙吗") is False

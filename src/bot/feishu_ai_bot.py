@@ -65,6 +65,7 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
 1. **绝对忠实于真实时钟与实证数据**：
    - 严格以【当前真实时间】为准：周末/休市/盘前绝不能把上个交易日说成“今日1板”或实时成交，必须明确写成“上个交易日/周五”；绝不能编造“下个交易日竞价已发生”。
    - 严格核对财报数字趋势方向（如净利同比 `-46.6% → -23.7%` 属于**降幅收窄**，严禁误写成“降幅扩大”！）。
+   - **严禁谎称执行写操作**：`get_action_card` / `get_market_regime_and_breadth` 均为**纯只读查询工具**，绝不会重新拉取行情或重算筛选！若用户要求“重跑筛选/更新数据”而未触发后台任务，必须如实说明当前只是读取历史记录，并提示用户发送 `立刻跑盘后` 或 `重跑潜龙筛选`，**绝不允许编造“刚才已重新运行”**！
    - 凡系统作战卡已给出的 `09:25 有效竞价价格区间` 与 `竞价额区间`，必须原样引用作基准锚点；若你给出更严格的个人风控子区间，须明示“（加严参考）”，绝不可前后轮次自相矛盾。
    - 严格尊重 makemerich 7 年实证与 PIT 盲测纪律：
      - 高封单比（>=5%）可买子集是逆向选择陷阱；机械 T+1 开盘盲买为负期望，必须结合 09:25 竞价门槛与 09:30–10:30 分时承接确认；
@@ -91,9 +92,30 @@ AVAILABLE_LLM_MODELS = [
     "deepseek-v4-1-flash-economy-261017",
 ]
 
-EXACT_AUCTION_CMDS = {"/run_auction", "立刻拉竞价", "手动拉竞价"}
-EXACT_POSTCLOSE_CMDS = {"/run_post_close", "立刻跑盘后", "立刻跑盘后更新"}
+EXACT_AUCTION_CMDS = {"/run_auction", "立刻拉竞价", "手动拉竞价", "重跑竞价"}
+EXACT_POSTCLOSE_CMDS = {
+    "/run_post_close",
+    "立刻跑盘后",
+    "立刻跑盘后更新",
+    "重跑盘后",
+    "重跑潜龙筛选",
+    "重新跑一下潜龙股筛选",
+    "重新筛选潜龙股",
+    "重新跑潜龙筛选",
+}
 EXACT_CATCHUP_CMDS = {"/catchup", "补齐数据", "补齐缺日数据"}
+
+_QUESTION_GUARD_RE = re.compile(r"[?？]|吗|没有|怎么|为什么|啥|什么|是不是|能否|可以|要不要|有没有")
+_IMPERATIVE_POSTCLOSE_RE = re.compile(r"^(?:请|帮我|给我)?(?:立刻|立即|马上|重新|重|手动|再)(?:去|给)?(?:跑|刷|算|更新|筛选|执行).{0,10}(?:盘后|潜龙|作战卡|选股)")
+
+
+def _is_postclose_command(q: str) -> bool:
+    s = (q or "").strip()
+    if s in EXACT_POSTCLOSE_CMDS:
+        return True
+    if len(s) <= 24 and not _QUESTION_GUARD_RE.search(s) and _IMPERATIVE_POSTCLOSE_RE.search(s):
+        return True
+    return False
 
 _FOOTER_RE = re.compile(r"\n+---\n\*🤖[^\n]*\*\s*$")
 
@@ -451,7 +473,7 @@ def route_and_answer(
         finally:
             _JOB_EXEC_LOCK.release()
 
-    if q in EXACT_POSTCLOSE_CMDS:
+    if _is_postclose_command(q):
         if not _is_admin_sender(sender_open_id):
             return "🔒 无权限", "远程写库指令仅限管理员执行。"
         now = datetime.now()

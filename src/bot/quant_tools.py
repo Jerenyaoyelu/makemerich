@@ -521,8 +521,17 @@ def get_capital_flow_and_lhb_context(stock: str) -> str:
         lines.append("- 资金流向：暂未拉取到近 5 日主力资金明细。")
 
     lhb = fetch_stock_lhb_seats(c)
-    if lhb.get("buys") or lhb.get("sells"):
-        lines.append(f"- 最近龙虎榜 ({lhb['latest_date']})｜席位定性：{lhb['seat_summary']}")
+    latest_lhb_d = str(lhb.get("latest_date") or "").strip()
+    is_recent_lhb = False
+    if latest_lhb_d:
+        try:
+            age_days = (datetime.now() - datetime.strptime(latest_lhb_d[:10], "%Y-%m-%d")).days
+            is_recent_lhb = age_days <= 30
+        except Exception:
+            is_recent_lhb = False
+
+    if (lhb.get("buys") or lhb.get("sells")) and is_recent_lhb:
+        lines.append(f"- 最近龙虎榜 ({latest_lhb_d})｜席位定性：{lhb['seat_summary']}")
         if lhb["buys"]:
             lines.append("  - 买方前五：")
             for b in lhb["buys"]:
@@ -531,8 +540,12 @@ def get_capital_flow_and_lhb_context(stock: str) -> str:
             lines.append("  - 卖方前五：")
             for se in lhb["sells"]:
                 lines.append(f"    - {se['tag']} {se['dept']}：卖 {se['sell_wan']:.0f}万 / 买 {se['buy_wan']:.0f}万（净 {se['net_wan']:+.0f}万）")
+    elif latest_lhb_d:
+        lines.append(
+            f"- 龙虎榜：近 30 天未触发交易所龙虎榜（该股历史最近一次上榜为 {latest_lhb_d}，属陈年旧榜已自动忽略，并非数据未更新；请以近 5 日主力资金流为准）。"
+        )
     else:
-        lines.append("- 龙虎榜：该股近期未上龙虎榜。")
+        lines.append("- 龙虎榜：该股近期未触发交易所龙虎榜。")
     return "\n".join(lines)
 
 
@@ -885,7 +898,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_action_card",
-            "description": "获取makemerich系统最新筛选出的潜龙分作战卡候选股票、PIT机构占比、负面公告一票否决原因、明日09:25有效竞价区间及已发生的竞价定盘结果。只要用户问筛选股票、潜龙股、作战卡、明日能不能进，必须调用此工具。",
+            "description": "【纯只读查询】读取makemerich系统数据库里已有的最新潜龙分作战卡、PIT机构占比、负面公告一票否决原因、明日09:25有效竞价区间及已发生的竞价定盘结果。注意：本工具不会重新拉取行情或重算筛选，严禁谎称“刚才已重新运行筛选”。",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
