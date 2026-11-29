@@ -1,4 +1,9 @@
-data
-__pycache__
-output
+__pycache__/
+*.pyc
+.pytest_cache/
 .env
+warehouse/
+legacy/data/
+legacy/output/
+*.tmp.parquet
+*.tar.gz

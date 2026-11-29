@@ -1,0 +1,87 @@
+# makemerich v2 — 妖股底层逻辑识别与双轨作战系统配置
+
+paths:
+  warehouse_dir: warehouse
+  parquet_dir: warehouse/parquet
+  ops_db: warehouse/ops.db
+  log_dir: warehouse/logs
+
+network:
+  timeout_sec: 10
+  max_retries: 3
+  backoff_sec: 0.6
+  # 强制禁用系统代理读取，彻底免疫 Windows Clash/VPN 导致的 ProxyError
+  trust_env: false
+
+# 交易所异动基准指数（严禁混用沪深300）
+benchmark_indices:
+  sh_main: "1.000001"     # 上证指数 (60xxxx)
+  sz_main: "0.399107"     # 深证A指 (000/001/002/003，深交所法定口径)
+  gem: "0.399102"         # 创业板综 (300/301)
+  star: "1.000688"        # 科创50 (688)
+
+# 监管严重异动引擎阈值
+reg_pressure:
+  dev_10d_limit: 1.00     # 10日偏离 +100%
+  dev_30d_limit: 2.00     # 30日偏离 +200%
+  hard_block_boards_left: 1
+  yellow_boards_left: 2
+  max_normal_anom_10d: 3
+
+# 4 态情绪周期熔断路由器 (S0/S1/S2/S3)
+market_regime:
+  s0_nuclear_cnt: 5          # 昨涨停今日收盘 <= -7% 家数
+  s0_zt_prem_close: -2.0     # 昨涨停今日等权平均收盘涨幅 (%)
+  s0_dt_cnt: 25              # 全市场非ST跌停家数
+  s0_promo_2to3_low: 0.15    # 近3日2进3晋级率下限
+  s1_ice_fb_cnt: 20          # 冰点主板首板家数上限
+  s2_min_max_board: 5        # 连板主升最低最高板高度
+  s2_min_promo_2to3: 0.25
+  s2_min_zt_prem: 1.5
+  s3_min_amt_tril: 1.5       # 容量趋势期两市成交额(万亿)
+  s3_max_board_cap: 4
+  s3_min_cap_zt_cnt: 5
+  # 策略自熔断冷却锁
+  cooldown_window_trades: 10
+  cooldown_min_winrate: 0.25
+  cooldown_consec_losses: 3
+  cooldown_loss_thresh: -0.05
+  cooldown_days: 5
+
+# 资金与风控硬纪律
+risk:
+  max_daily_candidates: 3       # 每日作战卡硬截断 <= 3 只
+  max_daily_new_buys: 2         # 每日最多新开仓 1-2 只
+  track1_single_pos_cap: 0.12   # 轨一小盘连板单票上限 12%（兜底一字跌停卖不出）
+  track2_single_pos_cap: 0.22   # 轨二主线容量中军单票上限 22%
+  intraday_cutoff_time: "10:30" # 10:30 后未触发买点强制关闸
+
+# 早盘 09:25 静态竞价过滤参数
+auction:
+  watchlist_max_size: 80
+  track1_turnover_open_min: 2.0
+  track1_turnover_open_max: 7.5
+  track1_yizi_open_min: 3.0
+  track1_yizi_open_max: 9.2
+  track2_open_min: -1.5
+  track2_open_max: 5.5
+  auc_ratio_min: 0.06
+  auc_ratio_max: 0.22
+  auc_ratio_dump: 0.30
+  yizi_auc_free_min: 2.5
+  yizi_auc_free_max: 12.0
+  theme_leader_nuclear_pct: -4.0
+
+# 7年路径依赖回测与统计准入门槛
+backtest:
+  slippage_one_side: 0.004      # 单边 0.4%（双边 0.8% 真实超短冲击成本）
+  commission_one_side: 0.00025  # 佣金万2.5
+  stamp_duty_before_20230828: 0.001
+  stamp_duty_after_20230828: 0.0005
+  bootstrap_iters: 2000
+  admission_min_trades: 100
+  admission_alpha: 0.05
+
+# 通知推送（可选配置 Webhook，留空则只写本地日志与ops.db）
+notifier:
+  webhook_url: ""

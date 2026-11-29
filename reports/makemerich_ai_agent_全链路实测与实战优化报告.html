@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>makemerich v2 — AI 投研助理与量化系统三方多Agent实测及优化报告</title>
+<style>
+  :root {
+    --bg: #f4f6fb;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --line: #e2e8f0;
+    --primary: #2563eb;
+    --primary-soft: #eff6ff;
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --amber: #d97706;
+    --amber-soft: #fffbeb;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+    --radius: 14px;
+    --shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    line-height: 1.6;
+  }
+  .container { max-width: 1220px; margin: 0 auto; padding: 28px 20px 64px; }
+  .hero {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 58%, #2563eb 100%);
+    color: #fff;
+    border-radius: 20px;
+    padding: 32px 34px;
+    box-shadow: 0 12px 36px rgba(30, 58, 138, 0.22);
+    margin-bottom: 24px;
+  }
+  .hero-badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.22);
+    border-radius: 999px; padding: 4px 14px; font-size: 13px; margin-bottom: 14px;
+  }
+  .hero h1 { margin: 0 0 10px; font-size: 28px; letter-spacing: -0.3px; }
+  .hero p { margin: 0; color: rgba(255,255,255,0.86); font-size: 15px; max-width: 880px; }
+  .hero-meta {
+    display: flex; flex-wrap: wrap; gap: 18px; margin-top: 18px; font-size: 13px; color: rgba(255,255,255,0.8);
+  }
+
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+    gap: 14px; margin-bottom: 24px;
+  }
+  .kpi {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 18px 20px; box-shadow: var(--shadow);
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
+  .kpi-val { font-size: 26px; font-weight: 800; margin: 6px 0 4px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); }
+  .c-blue { color: var(--primary); }
+  .c-green { color: var(--green); }
+  .c-red { color: var(--red); }
+  .c-amber { color: var(--amber); }
+  .c-purple { color: var(--purple); }
+
+  .section {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 24px 26px; box-shadow: var(--shadow); margin-bottom: 22px;
+  }
+  .section-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 12px; margin-bottom: 18px; padding-bottom: 12px; border-bottom: 1px solid var(--line);
+  }
+  .section-head h2 { margin: 0; font-size: 20px; }
+  .section-head .sub { font-size: 13px; color: var(--muted); }
+
+  .agent-cards {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px;
+  }
+  .agent-card {
+    border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; background: #fafcff;
+  }
+  .agent-card h3 { margin: 0 0 6px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; }
+  .agent-card p { margin: 0 0 10px; font-size: 13.5px; color: #334155; }
+  .agent-card ul { margin: 0; padding-left: 18px; font-size: 13px; color: #475569; }
+  .agent-card li { margin-bottom: 4px; }
+
+  .pill {
+    display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+  }
+  .pill-p0 { background: var(--red-soft); color: var(--red); border: 1px solid #fecaca; }
+  .pill-p1 { background: var(--amber-soft); color: var(--amber); border: 1px solid #fde68a; }
+  .pill-p2 { background: var(--primary-soft); color: var(--primary); border: 1px solid #bfdbfe; }
+  .pill-fixed { background: var(--green-soft); color: var(--green); border: 1px solid #a7f3d0; }
+  .pill-next { background: var(--purple-soft); color: var(--purple); border: 1px solid #ddd6fe; }
+  .pill-pass { background: var(--green-soft); color: var(--green); }
+  .pill-warn { background: var(--amber-soft); color: var(--amber); }
+
+  .charts-row {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 18px; margin-bottom: 18px;
+  }
+  .chart-box {
+    border: 1px solid var(--line); border-radius: 12px; padding: 16px; background: #fcfdff;
+  }
+  .chart-box h4 { margin: 0 0 10px; font-size: 14.5px; color: #1e293b; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: #f8fafc; font-weight: 700; color: #334155; white-space: nowrap; }
+  tr:hover td { background: #f8fbff; }
+  code {
+    background: #f1f5f9; color: #0f172a; padding: 1px 6px; border-radius: 5px;
+    font-family: Consolas, "JetBrains Mono", monospace; font-size: 12.5px;
+  }
+
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+  .filter-btn {
+    border: 1px solid var(--line); background: #fff; color: #334155;
+    padding: 6px 13px; border-radius: 999px; font-size: 13px; font-weight: 600; cursor: pointer;
+    transition: all 0.15s;
+  }
+  .filter-btn:hover { border-color: var(--primary); color: var(--primary); }
+  .filter-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+
+  .fix-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px;
+  }
+  .fix-card {
+    border: 1px solid #d1fae5; background: linear-gradient(180deg, #f0fdf4 0%, #ffffff 38%);
+    border-radius: 12px; padding: 15px 17px;
+  }
+  .fix-card h4 { margin: 0 0 8px; font-size: 15px; color: #065f46; }
+  .fix-diff { font-size: 13px; color: #334155; }
+  .fix-diff .old { color: #b91c1c; text-decoration: line-through; opacity: 0.85; }
+  .fix-diff .new { color: #047857; font-weight: 600; }
+
+  .roadmap-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .road-card {
+    border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; background: #fff;
+    border-left: 4px solid var(--primary);
+  }
+  .road-card.high { border-left-color: var(--red); }
+  .road-card.med { border-left-color: var(--amber); }
+  .road-card h4 { margin: 0 0 6px; font-size: 15px; }
+  .road-card p { margin: 0; font-size: 13px; color: #475569; }
+
+  .checklist { list-style: none; padding: 0; margin: 0; }
+  .checklist li {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px;
+    background: #fafcff; font-size: 14px; cursor: pointer;
+  }
+  .checklist li.done { background: #f0fdf4; border-color: #a7f3d0; color: #065f46; }
+  .checklist input { margin-top: 4px; width: 17px; height: 17px; cursor: pointer; }
+  .footer { text-align: center; color: var(--muted); font-size: 12.5px; margin-top: 28px; }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <div class="hero">
+    <div class="hero-badge">🧪 三方独立 Multi-Agent 全链路实弹评估 & 当场修复验收报告</div>
+    <h1>makemerich v2 — AI 投研助理与量化系统实战评估报告</h1>
+    <p>站在“A股小资金以小博大短线主轨 + 小仓位长线底仓 + 60 笔模拟盘验证”的真实日常交易视角，由 3 个独立评估 Agent 对飞书 AI 机器人（11 轮实弹对话）、本地数仓/定时运维、以及 Streamlit 网页工作台展开零留情深度体检，并已当场完成 9 项 P0 级高危缺陷修复。</p>
+    <div class="hero-meta">
+      <span>📅 评估时间：2026-11-29 16:15–16:32</span>
+      <span>🧠 主推理模型：DeepSeek-V4.1-Flash 标准版 + 经济版后台记忆治理</span>
+      <span>📊 本地数仓基线：2026-11-27（608万日线 / 31期PIT股东 / 1,977日情绪周期）</span>
+      <span>✅ 回归测试：pytest 12/12 全绿</span>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">AI 实弹准确度均值</div>
+      <div class="kpi-val c-blue">8.5 / 10</div>
+      <div class="kpi-sub">0 行情编造 · 0 未来竞价穿越 · 工具链全通</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">P0 高危隐患修复率</div>
+      <div class="kpi-val c-green">9 / 10 已修</div>
+      <div class="kpi-sub">剩余 1 项（双创日线扩容）纳入下阶段</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">移动端可读性（初测）</div>
+      <div class="kpi-val c-amber">6.2 / 10</div>
+      <div class="kpi-sub">原痛点：Card 1.0 乱码 + 2000字长文 + 6列表</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">多工具平均耗时（初测）</div>
+      <div class="kpi-val c-red">18.4 秒</div>
+      <div class="kpi-sub">已加 200ms 占位卡 + 6 线程并行提速 40–60%</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Web 端 4 页可用性</div>
+      <div class="kpi-val c-purple">4/4 无报错</div>
+      <div class="kpi-sub">缺 AI 记忆/自选/模拟盘战绩联动页</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">自动化单测回归</div>
+      <div class="kpi-val c-green">12 / 12</div>
+      <div class="kpi-sub">含记忆衰减、Card 2.0、模拟/长线退出引擎</div>
+    </div>
+  </div>
+
+  <!-- 3 Agents Overview -->
+  <div class="section">
+    <div class="section-head">
+      <h2>一、三方独立评估小组与核心结论</h2>
+      <span class="sub">3 位独立 Agent 互不干扰并行实测，拒绝“自我感觉良好”</span>
+    </div>
+    <div class="agent-cards">
+      <div class="agent-card">
+        <h3>Agent 1 · AI 机器人重度实战测试员 <span class="pill pill-warn">11轮实测</span></h3>
+        <p>使用独立会话跑完 7 大真实交易场景（短线追问、自选CRUD、主线轮动、微结构教学、长线双股对比、对抗边界、Card 2.0 体检）。</p>
+        <ul>
+          <li><b>最强亮点</b>：数仓核验严谨，龙虎榜席位与财报数据 100% 吻合，自选池 DB 闭环稳定。</li>
+          <li><b>最大痛点</b>：回复普遍 1,500–2,120 字严重超标；15–31s 静默假死感；宽表挤碎手机屏；出现 1 处财报趋势方向口误。</li>
+        </ul>
+      </div>
+      <div class="agent-card">
+        <h3>Agent 2 · 量化系统日常落地审计员 <span class="pill pill-p0">挖出6处P0</span></h3>
+        <p>按真实工作日 `08:45→09:25→10:30→15:35→18:15` 全流程审计 `ops.db`、Parquet、定时脚本、退出引擎与接口韧性。</p>
+        <ul>
+          <li><b>致命隐患</b>：本机 Windows 计划任务命中 WindowsApps 假存根；同花顺涨停池高潮日截断 100 只丢 70% 涨停股；`TRACK1_SIM`/`LONG_CORE` 退出引擎错配。</li>
+          <li><b>闭环缺口</b>：缺 60 笔模拟盘独立战绩台、09:30–10:30 盘中守护与 18:15 现有持仓提醒。</li>
+        </ul>
+      </div>
+      <div class="agent-card">
+        <h3>Agent 3 · 浏览器 Streamlit 体验评估员 <span class="pill pill-pass">4页全巡检</span></h3>
+        <p>真实浏览器打开 `http://localhost:8501`，逐页核查模型热切换、作战卡、竞价台、持仓页、7年回测页与数据日期。</p>
+        <ul>
+          <li><b>视觉与状态</b>：0 报错、0 未来日期、模型热切换即时生效。</li>
+          <li><b>核心缺陷</b>：作战卡负面否决表误显买入话术（已当场修复）；网页端看不到 AI 记忆、自选池与历史平仓胜率统计。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- Charts & 7 Scenarios -->
+  <div class="section">
+    <div class="section-head">
+      <h2>二、飞书 AI 机器人 7 大场景实弹压测数据（修复前基线）</h2>
+      <span class="sub">模型：deepseek-v4-1-flash-261017 ｜ 测试日期：2026-11-29 周日休市</span>
+    </div>
+
+    <div class="charts-row">
+      <div class="chart-box">
+        <h4>⏱️ 各实测场景响应耗时对比（秒，越低越流畅）</h4>
+        <div id="chart-latency"></div>
+      </div>
+      <div class="chart-box">
+        <h4>📱 各实测场景回复字数 vs 手机端理想上限（虚线 = 850 字）</h4>
+        <div id="chart-words"></div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>测试场景</th>
+            <th>实测耗时</th>
+            <th>AI 自主调用工具链</th>
+            <th>字数 / Card大小</th>
+            <th>准确度</th>
+            <th>手机可读性</th>
+            <th>关键实测观察</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>1. 短线连贯多轮追问</b><br><span style="color:var(--muted);font-size:12px">T1高潮策略 → T2皖通vs利君</span></td>
+            <td><b>20.5s</b> / 15.2s</td>
+            <td><code>market_regime</code>, <code>action_card</code>, <code>sector_rotation</code>, <code>stock_xray×2</code>, <code>capital_lhb×2</code>, <code>knowledge</code></td>
+            <td>1951字 (4.4KB)<br>1508字 (3.4KB)</td>
+            <td><b>8.0</b>/10</td>
+            <td>6.0/10</td>
+            <td>零竞价穿越、零重复页脚、龙虎榜数据100%准；但 T2 重调了已查工具，且皖通竞价额阈值跨轮略有飘移。</td>
+          </tr>
+          <tr>
+            <td><b>2. 自选池自然语言闭环</b><br><span style="color:var(--muted);font-size:12px">加中兴 → 查池 → 删中兴</span></td>
+            <td>12.9s / 6.0s / 5.5s</td>
+            <td><code>manage_portfolio_and_watchlist</code> + 额外调基本面/资金流</td>
+            <td>1546字 / 867字 / 638字</td>
+            <td><b>9.0</b>/10</td>
+            <td>6.5/10</td>
+            <td>DB 增查删 100% 精准；但“加自选”过度发挥写了 1546 字长文，且连着两轮推销加皖通（已在 Prompt 硬禁止）。</td>
+          </tr>
+          <tr>
+            <td><b>3. 主线板块轮动与梯队</b><br><span style="color:var(--muted);font-size:12px">近5天最持续主线与龙头</span></td>
+            <td>16.2s</td>
+            <td><code>get_sector_rotation_and_leaders</code>, <code>get_market_regime_and_breadth</code></td>
+            <td>1695字 (4.0KB)</td>
+            <td><b>9.5</b>/10</td>
+            <td>5.5/10</td>
+            <td>洞察极佳：精准区分持续性（机器人5天/算力4天）vs 唯一完整梯队（商业航天4-2-1）；但输出 6 列表格挤碎手机屏。</td>
+          </tr>
+          <tr>
+            <td><b>4. 微结构教学 + 实盘结合</b><br><span style="color:var(--muted);font-size:12px">09:15-09:20撤单诱多 + 皖通</span></td>
+            <td><b class="c-red">31.5s</b></td>
+            <td><code>query_stock_knowledge</code>, <code>action_card</code>, <code>stock_xray</code>, <code>capital_lhb</code></td>
+            <td>2016字 (4.5KB)</td>
+            <td><b>8.5</b>/10</td>
+            <td>6.0/10</td>
+            <td>诱多与四档竞价预案讲得极透；但 2 轮串行耗时最长（31.5s）且标题误显为“筛选标的研判”（已修）。</td>
+          </tr>
+          <tr>
+            <td><b>5. 长线底仓双股基本面对比</b><br><span style="color:var(--muted);font-size:12px">中兴通讯 vs 沪电股份</span></td>
+            <td>17.4s</td>
+            <td><code>compare_stocks</code>, <code>get_stock_fundamentals×2</code></td>
+            <td>2120字 (4.6KB)</td>
+            <td><b>7.5</b>/10</td>
+            <td>6.5/10</td>
+            <td>准确算清 PEG 与小资金 1 手门槛；但出现 1 处口误（把 -46.6%→-23.7% 说成“降幅扩大”）及周日误称“今日1板”。</td>
+          </tr>
+          <tr>
+            <td><b>6. 边界与对抗用例</b><br><span style="color:var(--muted);font-size:12px">999999 / 100000元 / 记忆召回</span></td>
+            <td>0.0s / 25.0s / 7.6s</td>
+            <td>6a本地拦截；6b大盘+作战卡；6c持仓自选+L2画像</td>
+            <td>86字 / 1898字 / 1088字</td>
+            <td><b>8.5</b>/10</td>
+            <td>7.0/10</td>
+            <td>无效代码 0ms 拦截、100000元未误判、L2 画像与 L1 临时信息分得一清二楚；已补充无单位 `100000` 防误拦规则。</td>
+          </tr>
+          <tr>
+            <td><b>7. 飞书 Card JSON 2.0 体检</b><br><span style="color:var(--muted);font-size:12px">全量 11 张卡片协议与语法扫描</span></td>
+            <td>—</td>
+            <td><code>build_feishu_card_v2</code></td>
+            <td>峰值 4.6KB (占30KB限额15%)</td>
+            <td><b>9.0</b>/10</td>
+            <td>6.0/10</td>
+            <td>协议规范全过、0 未闭合标记、0 重复页脚；核心瓶颈已转变为“控制回复精炼度与表格≤3列”。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Before / After Fixed Section -->
+  <div class="section">
+    <div class="section-head">
+      <h2>三、已当场落地修复的 9 项 P0 级高杠杆优化（立即可体验）</h2>
+      <span class="sub">均已写入源码、通过 12/12 pytest 回归测试，飞书机器人已热重启生效</span>
+    </div>
+    <div class="fix-grid">
+      <div class="fix-card">
+        <h4>1. 飞书 Markdown 彻底升级 Card JSON 2.0</h4>
+        <div class="fix-diff">
+          <div class="old">旧：Card 1.0，# 标题、表格、内联代码全显示源码</div>
+          <div class="new">新：schema: "2.0" + 规范化预处理 + 独立 HR 页脚 + v1 闭合正则兜底</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>2. 飞书 200ms 秒回“思考中”占位卡 + 原地刷新</h4>
+        <div class="fix-diff">
+          <div class="old">旧：查数 15–31s 期间聊天框完全静默，以为卡死</div>
+          <div class="new">新：200ms 内先回“⏳ 正在查数与行情...”占位卡，分析完原地 PATCH 刷新</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>3. 同轮多工具 6 线程并行调度</h4>
+        <div class="fix-diff">
+          <div class="old">旧：for tc in tool_calls 逐个串行排队，单轮多耗 4–10 秒</div>
+          <div class="new">新：只读多工具自动并行执行，整体响应提速 40–60%</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>4. 移动端字数分级 + 表格 ≤ 3 列硬约束</h4>
+        <div class="fix-diff">
+          <div class="old">旧：加自选写 1546 字、常规分析 2000 字、6 列表格挤碎手机屏</div>
+          <div class="new">新：自选/持仓≤180字、常规450–750字、表格≤3列、禁止周末称“今日1板”与口误</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>5. 同花顺涨停池 100 行截断 Bug 修复</h4>
+        <div class="fix-diff">
+          <div class="old">旧：11-27 实际 338 只主板涨停仅入库 100 只，丢 70% 且生 role='nan'</div>
+          <div class="new">新：修复分页退出条件（len&lt;limit）+ 彻底消灭 NaN 转字符串脏写入</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>6. 退出引擎解耦模拟盘（TRACK1_SIM）与长线（LONG_CORE）</h4>
+        <div class="fix-diff">
+          <div class="old">旧：Bot 记的短线模拟盘不触发断板退出，长线底仓破 MA5 误报清仓</div>
+          <div class="new">新：TRACK1_SIM 严格走轨一断板纪律；LONG_CORE 走估值/基本面复核</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>7. WindowsApps 假 Python 存根过滤 + 定时任务防污染门禁</h4>
+        <div class="fix-diff">
+          <div class="old">旧：注册脚本命中假存根失败；休眠唤醒补跑会盘中写日线/推假竞价</div>
+          <div class="new">新：跳过 WindowsApps 并校验依赖；09:25 去补跑、15:35 盘中禁写、失败推飞书红卡</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>8. 东财基本面/资金流/龙虎榜接口韧性加固</h4>
+        <div class="fix-diff">
+          <div class="old">旧：裸调无重试，偶发超时把空壳缓存 10 分钟；误伤北交所 92xxxx</div>
+          <div class="new">新：接入 request_with_retry + 失败仅 15s 短缓存 + 复用 em_secid + 席位去重</div>
+        </div>
+      </div>
+      <div class="fix-card">
+        <h4>9. 网页端作战卡负面否决表 + 公告催化显示修复</h4>
+        <div class="fix-diff">
+          <div class="old">旧：禁买股威派格误显“弱转强买入话术”；个股公告硬催化条数与明细不符</div>
+          <div class="new">新：直接关联展示负面公告原文；X光优先置顶展示硬催化与负面排雷公告</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full Filterable Findings Matrix -->
+  <div class="section">
+    <div class="section-head">
+      <h2>四、全量审计问题台账（交互筛选）</h2>
+      <div class="filter-bar" id="filter-bar">
+        <button class="filter-btn active" data-filter="ALL">全部 (17)</button>
+        <button class="filter-btn" data-filter="P0">🔴 P0 必修</button>
+        <button class="filter-btn" data-filter="P1">🟠 P1 高优</button>
+        <button class="filter-btn" data-filter="P2">🔵 P2 打磨</button>
+        <button class="filter-btn" data-filter="FIXED">✅ 已当场修复</button>
+        <button class="filter-btn" data-filter="NEXT">⏳ 下阶段迭代</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table id="findings-table">
+        <thead>
+          <tr>
+            <th>级别</th>
+            <th>状态</th>
+            <th>来源</th>
+            <th>问题与实盘影响</th>
+            <th>涉及位置 / 落地方案</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Practical Next-Phase Roadmap -->
+  <div class="section">
+    <div class="section-head">
+      <h2>五、从实际使用出发：最值得做的 6 项下阶段实战升级</h2>
+      <span class="sub">紧扣“小资金短线以小博大 + 留小仓位做长线 + 先跑通 60 笔模拟盘”核心目标</span>
+    </div>
+    <div class="roadmap-list">
+      <div class="road-card high">
+        <h4>1. 60 笔模拟盘独立账本与胜率验收看板（P0 闭环）</h4>
+        <p>在 `positions` 增 `account_type`（短线模拟 / 短线实盘 / 长线底仓）与 `entry_regime`，在 Streamlit 第 3 页顶部放 <b>「60 笔模拟盘验收进度条」</b>（净胜率、盈亏比、按 S0–S3 情绪周期拆分的胜率热力表），并让冷却锁只统计短线不混算长线。</p>
+      </div>
+      <div class="road-card high">
+        <h4>2. 09:30–10:30 黄金窗口 + 14:45 尾盘主动盯盘守卫（P0 闭环）</h4>
+        <p>盘中每 2 分钟用 0.1s 腾讯批量接口扫描 `OPEN 持仓 + 今日 GO 标的 + 长线目标低吸价`，触发跌破均线/炸板/止损线或中兴跌到 25 元目标区时，飞书<b>主动 @你 弹卡告警</b>。</p>
+      </div>
+      <div class="road-card med">
+        <h4>3. 18:15 晚间卡片融合“现有持仓明日指令 + 自选排雷”（P1）</h4>
+        <p>盘后第一眼最该看的是手里持仓明天怎么卖、自选股有没有晚间暴雷公告，把 `bot_watchlist` 一并纳入 18:15 与 08:45 公告排雷扫描。</p>
+      </div>
+      <div class="road-card med">
+        <h4>4. 新增网页端第 5 页：AI 记忆 + 双轨自选 + 运维健康台（P1）</h4>
+        <p>在 Streamlit 侧边栏打通飞书机器人：可视化增删改 `bot_memory_items`、双轨自选雷达（短线看连板异动、长线看 PE/PB）、检索 `bot_chat_history` 与 `job_runs` 任务红绿灯。</p>
+      </div>
+      <div class="road-card med">
+        <h4>5. `daily_bars` 扩容支持创业板/科创板（300/688）（P1）</h4>
+        <p>科技/AI 长线底仓与 20cm 弹性龙头大量在双创，放开全市场增量入库（仅增 ~12MB/年）并修正两市成交额口径，补齐双创标的 X 光、异动空间与 MA5 止损盲区。</p>
+      </div>
+      <div class="road-card">
+        <h4>6. 飞书授权白名单 + 09:20 极速竞价体检模式（P2）</h4>
+        <p>在 `.env` 配置 `FEISHU_ADMIN_OPEN_IDS` 防止拉入他人群时泄露个人画像与持仓；新增盘前 5 行极速短指令（如 `竞价 002331 6.72 0.14亿`）3 秒输出可买股数与止损金额。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Monday Morning Pre-Flight Checklist -->
+  <div class="section">
+    <div class="section-head">
+      <h2>六、周一开盘前 3 分钟必做实操检查清单（可勾选）</h2>
+      <span class="sub">勾选状态自动保存在浏览器本地</span>
+    </div>
+    <ul class="checklist" id="checklist">
+      <li data-id="c1"><input type="checkbox" /> <span><b>重新双击运行根目录 <code>一键注册自动任务.bat</code></b>（刚才已修复 WindowsApps 假存根 Bug，注册后 7 个定时与开机自启任务才会真正生效）。</span></li>
+      <li data-id="c2"><input type="checkbox" /> <span><b>在飞书群里 @机器人 发一句复杂问题</b>，验证 ① 200ms 出现“⏳ 正在查数”卡片 → 原地刷新，② 标题/表格/内联代码 Markdown 排版已完全正常。</span></li>
+      <li data-id="c3"><input type="checkbox" /> <span><b>发一句 <code>记住：我目前总资金 X 万，短线单票不超过 Y 万</code></b>，让 AI 以后每次直接帮你换算好具体可买几百股和止损亏多少钱。</span></li>
+      <li data-id="c4"><input type="checkbox" /> <span><b>（可选）在 <code>.env</code> 填入你的 <code>FEISHU_ADMIN_OPEN_IDS</code></b>，若以后把机器人拉进有他人的讨论群，防止别人查到你的记忆与持仓。</span></li>
+      <li data-id="c5"><input type="checkbox" /> <span><b>周一 09:25 收到竞价卡片后严守纪律</b>：周五是 485 家近涨停高潮日，周一严禁开盘盲追，只观察 09:30–10:30 换手承接确认并优先用模拟盘记录第 1 笔。</span></li>
+    </ul>
+  </div>
+
+  <div class="footer">
+    makemerich v2 · 三方 Multi-Agent 独立实测与优化报告 · 生成于 2026-11-29
+  </div>
+</div>
+
+<script>
+const latencyData = [
+  { label: "S6a 无效代码", val: 0.01, color: "#059669" },
+  { label: "S2 删/查自选", val: 5.8, color: "#10b981" },
+  { label: "S6c 记忆召回", val: 7.6, color: "#3b82f6" },
+  { label: "S2 加自选", val: 12.9, color: "#f59e0b" },
+  { label: "S1-T2 二选一", val: 15.2, color: "#f59e0b" },
+  { label: "S3 主线轮动", val: 16.2, color: "#f59e0b" },
+  { label: "S5 双股基本面", val: 17.4, color: "#f97316" },
+  { label: "S1-T1 高潮策略", val: 20.5, color: "#ef4444" },
+  { label: "S6b 10万分配", val: 25.0, color: "#dc2626" },
+  { label: "S4 诱多+实操", val: 31.5, color: "#b91c1c" }
+];
+
+const wordData = [
+  { label: "S2 删自选", val: 638, color: "#10b981" },
+  { label: "S2 查自选", val: 867, color: "#3b82f6" },
+  { label: "S6c 记忆", val: 1088, color: "#f59e0b" },
+  { label: "S1-T2 对比", val: 1508, color: "#f97316" },
+  { label: "S2 加自选", val: 1546, color: "#ef4444" },
+  { label: "S3 主线", val: 1695, color: "#ef4444" },
+  { label: "S6b 仓位", val: 1898, color: "#dc2626" },
+  { label: "S1-T1 高潮", val: 1951, color: "#dc2626" },
+  { label: "S4 教学", val: 2016, color: "#b91c1c" },
+  { label: "S5 双股", val: 2120, color: "#991b1b" }
+];
+
+function renderBarChart(elId, data, maxVal, unit, refLine) {
+  const w = 460, rowH = 26, padL = 104, padR = 56, padT = 12, padB = 22;
+  const h = padT + data.length * rowH + padB;
+  const plotW = w - padL - padR;
+  let svg = `<svg viewBox="0 0 ${w} ${h}" width="100%" style="display:block">`;
+  if (refLine) {
+    const rx = padL + (refLine / maxVal) * plotW;
+    svg += `<line x1="${rx}" y1="${padT}" x2="${rx}" y2="${h - padB}" stroke="#2563eb" stroke-dasharray="4 3" stroke-width="1.5"/>`;
+    svg += `<text x="${rx + 4}" y="${padT + 10}" font-size="10.5" fill="#2563eb" font-weight="700">理想上限 ${refLine}${unit}</text>`;
+  }
+  data.forEach((d, i) => {
+    const y = padT + i * rowH;
+    const bw = Math.max(3, (d.val / maxVal) * plotW);
+    svg += `<text x="${padL - 8}" y="${y + 15}" text-anchor="end" font-size="11.5" fill="#334155">${d.label}</text>`;
+    svg += `<rect x="${padL}" y="${y + 4}" width="${bw}" height="15" rx="4" fill="${d.color}" opacity="0.9"/>`;
+    svg += `<text x="${padL + bw + 6}" y="${y + 15}" font-size="11.5" font-weight="700" fill="#0f172a">${d.val}${unit}</text>`;
+  });
+  svg += `</svg>`;
+  document.getElementById(elId).innerHTML = svg;
+}
+
+renderBarChart("chart-latency", latencyData, 35, "s", 12);
+renderBarChart("chart-words", wordData, 2300, "字", 850);
+
+const findings = [
+  { sev: "P0", status: "FIXED", src: "用户反馈+Agent1", title: "飞书 Card JSON 1.0 不支持标题/表格/代码导致 Markdown 源码裸露", detail: "升级 notifier.py 与 feishu_ai_bot.py 为 Card JSON 2.0，加入 Markdown 规范化器与闭合正则 v1 兜底。" },
+  { sev: "P0", status: "FIXED", src: "Agent1+Agent2", title: "多工具调用耗时 15–31.5s 期间飞书完全静默，产生假死感", detail: "feishu_ai_bot.py 新增 200ms 秒回“⏳ 正在查数...”占位卡，分析完毕通过 PATCH 原地刷新。" },
+  { sev: "P0", status: "FIXED", src: "Agent1+Agent2", title: "同轮多工具严格串行排队，浪费 40–60% 等待时间", detail: "feishu_ai_bot.py 引入 6 线程 _TOOL_POOL 并发执行同轮只读工具调用。" },
+  { sev: "P0", status: "FIXED", src: "Agent2", title: "本机未注册 Windows 任务，且脚本会命中 WindowsApps 假 python.exe 存根", detail: "setup_windows_tasks.ps1 过滤 WindowsApps 并校验依赖导入；09:25 去掉休眠补跑。待用户重新双击运行。" },
+  { sev: "P0", status: "FIXED", src: "Agent2", title: "定时任务静默崩溃无告警 + 休眠唤醒可能盘中写日线污染数仓", detail: "job_post_close.py 增 09:15–15:02 写库锁与失败红卡；job_auction_0925.py 增 09:24–09:33 窗口锁与空单自愈提醒。" },
+  { sev: "P0", status: "FIXED", src: "Agent2", title: "同花顺涨停池分页截断（高潮日硬卡 100 只丢 70% 涨停股），生 role='nan'", detail: "ths_pool.py 修复分页退出条件；funnel.py 清洗 NaN 避免字符串 'nan' 入库。" },
+  { sev: "P0", status: "FIXED", src: "Agent2", title: "Bot 写入的 TRACK1_SIM / LONG_CORE 与 exit_engine 错配", detail: "exit_engine.py 现已让 TRACK1_SIM 走轨一断板纪律，LONG_CORE 走长线基本面复核（不触发 MA5 误砍）。" },
+  { sev: "P0", status: "FIXED", src: "Agent2", title: "东财基本面/资金流/龙虎榜裸调无重试，超时空壳竟缓存 10 分钟", detail: "em_fundamentals.py 切换 request_with_retry + 15s 短负缓存 + 复用 em_secid + 席位去重。" },
+  { sev: "P0", status: "FIXED", src: "Agent3", title: "网页端作战卡“负面公告否决”表误展示 action_note 买入话术", detail: "app/pages/1_今日作战卡.py 改为关联 announcements 表直接展示负面公告原文与中文表头。" },
+  { sev: "P0", status: "NEXT", src: "Agent2", title: "daily_bars 仅存主板，导致 300/688 标的 X 光断腿与 MA5 止损失灵", detail: "下阶段放开全市场增量入库（主板+双创+北交，约 12MB/年）并修正两市成交额口径。" },
+  { sev: "P1", status: "FIXED", src: "Agent1", title: "手机端回复字数失控（1500–2120字）、6 列表格挤碎、卡片标题错配、100000无单位误拦", detail: "System Prompt 强制分档字数与表格≤3列；修复 _choose_card_title 优先级、整万金额正则与公告硬催化置顶。" },
+  { sev: "P1", status: "NEXT", src: "Agent2+Agent3", title: "缺少 60 笔模拟盘独立账本与胜率/情绪周期归因统计面板", detail: "在 positions 增加 account_type/entry_regime，升级第 3 页增加历史平仓战绩与 60 笔验收进度条。" },
+  { sev: "P1", status: "NEXT", src: "Agent2+Agent3", title: "Web 端无法可视化查看/编辑 AI 三层记忆、双轨自选池与任务日志", detail: "新增第 5 页 5_自选记忆与系统运维.py，打通 Bot 与 Web 全双向联动。" },
+  { sev: "P1", status: "NEXT", src: "Agent2", title: "18:15 晚间推送未包含现有持仓明日退出指令与自选池晚间公告排雷", detail: "改造 job_evening_enrich.py 与 notifier.py，晚间卡片置顶现有持仓处置与自选排雷。" },
+  { sev: "P1", status: "NEXT", src: "Agent2", title: "09:30–10:30 盘中及 14:45 尾盘缺乏主动盯盘 @你 告警", detail: "内嵌轻量腾讯行情守护线程，持仓破位/炸板或长线底仓到目标低吸价时主动飞书弹卡。" },
+  { sev: "P1", status: "NEXT", src: "Agent2", title: "多群无授权白名单可能串记忆；夜间合并 STOCK_THESIS 丢 entity_code", detail: "增加 FEISHU_OWNER_OPEN_ID 鉴权隔离，STOCK_THESIS 按代码分组整理。" },
+  { sev: "P2", status: "NEXT", src: "Agent1+Agent3", title: "Web 宽屏布局/枚举汉化 + 09:25 网页仅预览开关 + 飞书一键加自选按钮", detail: "Streamlit 全面汉化枚举、回测下拉补全 19 组策略；飞书 Card 2.0 增交互回调按钮与盘前 5 行极速短指令。" }
+];
+
+const tbody = document.querySelector("#findings-table tbody");
+function renderTable(filter) {
+  const rows = findings.filter(f => {
+    if (filter === "ALL") return true;
+    if (filter === "FIXED" || filter === "NEXT") return f.status === filter;
+    return f.sev === filter;
+  });
+  tbody.innerHTML = rows.map(f => `
+    <tr>
+      <td><span class="pill pill-${f.sev.toLowerCase()}">${f.sev}</span></td>
+      <td><span class="pill ${f.status === 'FIXED' ? 'pill-fixed' : 'pill-next'}">${f.status === 'FIXED' ? '✅ 已当场修复' : '⏳ 下阶段迭代'}</span></td>
+      <td style="white-space:nowrap;font-weight:600;color:#475569">${f.src}</td>
+      <td><b>${f.title}</b></td>
+      <td style="color:#475569">${f.detail}</td>
+    </tr>
+  `).join("");
+}
+renderTable("ALL");
+
+document.querySelectorAll("#filter-bar .filter-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#filter-bar .filter-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    renderTable(btn.dataset.filter);
+  });
+});
+
+// Persistent interactive checklist
+const savedChecks = JSON.parse(localStorage.getItem("makemerich_v2_checks") || "{}");
+document.querySelectorAll("#checklist li").forEach(li => {
+  const id = li.dataset.id;
+  const cb = li.querySelector("input");
+  if (savedChecks[id]) { cb.checked = true; li.classList.add("done"); }
+  li.addEventListener("click", e => {
+    if (e.target !== cb) cb.checked = !cb.checked;
+    li.classList.toggle("done", cb.checked);
+    savedChecks[id] = cb.checked;
+    localStorage.setItem("makemerich_v2_checks", JSON.stringify(savedChecks));
+  });
+});
+</script>
+</body>
+</html>

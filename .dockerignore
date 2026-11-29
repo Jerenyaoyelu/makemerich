@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+warehouse/
+reports/
+legacy/
+__pycache__/
+*.pyc
+*.tar.gz
+*.log
+.pytest_cache/
+tests/

@@ -1,0 +1,344 @@
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import uuid
+
+import numpy as np
+import pandas as pd
+
+from src.collectors.em_announcements import fetch_announcements_for_codes
+from src.collectors.em_kline import compute_limit_and_streak_cols, fetch_benchmark_indices
+from src.collectors.em_market import fetch_full_market_snapshot
+from src.collectors.ths_pool import fetch_limit_up_pool_safe
+from src.features.capital_score import compute_pure_pit_capital_score
+from src.features.market_regime import check_personal_cooldown, compute_market_regime_history
+from src.features.reg_pressure import compute_reg_pressure_series
+from src.features.theme_cluster import cluster_daily_themes
+from src.infra.config import get_parquet_dir, load_settings
+from src.infra.logger import get_logger
+from src.infra.storage import DuckDBWarehouse, OpsDB, write_parquet_atomic, write_partitioned_by_year
+from src.strategy.funnel import build_daily_action_card
+
+log = get_logger("jobs.post_close")
+
+
+def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> dict:
+    """15:35 Post-close fast job (~25s):
+      1. Update benchmark indices + full market snapshot (health gate >= 4500 stocks)
+      2. Fetch THS limit-up pool (auto fallback to EM getTopicZTPool)
+      3. Run MarketRegimeEngine (S0-S3) + ThemeClusterEngine + RegPressureEngine + PIT CapitalScore
+      4. Fetch announcements for today's limit-up pool (positive catalyst + negative veto)
+      5. Output <= 3 Action Card candidates into ops.db
+    """
+    ops = OpsDB()
+    wh = DuckDBWarehouse()
+    run_id = f"post_close_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    degraded = False
+
+    if not skip_fetch:
+        # 1. Refresh indices up to today (dynamic end date, never hardcoded to 2026)
+        end_ymd = datetime.now().strftime("%Y%m%d")
+        idx_df = fetch_benchmark_indices(beg="20180901", end=end_ymd)
+        write_parquet_atomic(idx_df, get_parquet_dir("index_bars") / "indices.parquet")
+        sh_dates = sorted(idx_df[idx_df["index_key"] == "sh_main"]["trade_date"].unique().tolist())
+        td = trade_date or sh_dates[-1]
+
+        # 2. Fetch today's full market snapshot (fast ~5s) and append incrementally to daily_bars!
+        snap = fetch_full_market_snapshot(td)
+        if len(snap) < 4500:
+            raise RuntimeError(f"Health gate failed: snapshot returned only {len(snap)} rows (<4500)")
+        write_parquet_atomic(snap, get_parquet_dir("daily_bars").parent / "latest_snapshot.parquet")
+
+        # Incrementally append today's valid bars into partitioned daily_bars (computing limit/yizi/streak from yesterday)
+        valid_snap = snap[(snap["close_raw"].notna()) & (snap["close_raw"] > 0) & (snap["board"].isin(["sh_main", "sz_main"]))].copy()
+        if not valid_snap.empty and wh.has_table("daily_bars"):
+            prev_td_df = wh.query("SELECT MAX(trade_date) AS d FROM daily_bars WHERE trade_date < ?", [td])
+            prev_td = str(prev_td_df["d"].iloc[0]) if not prev_td_df.empty and prev_td_df["d"].iloc[0] else None
+            prev_map = {}
+            if prev_td:
+                prev_bars = wh.query("SELECT code, close_raw, adj_factor, streak_days FROM daily_bars WHERE trade_date = ?", [prev_td])
+                prev_map = prev_bars.set_index("code").to_dict("index")
+
+            from src.infra.calendar import limit_down_price, limit_pct_threshold, limit_up_price
+
+            lu_list, ld_list, yu_list, yd_list, st_list, af_list = [], [], [], [], [], []
+            for _, r in valid_snap.iterrows():
+                code = r["code"]
+                board = r["board"]
+                is_st = bool(r["is_st"])
+                pc = float(r["pre_close_raw"]) if pd.notna(r["pre_close_raw"]) and r["pre_close_raw"] > 0 else float(r["close_raw"])
+                o, h, l, c = float(r["open_raw"]), float(r["high_raw"]), float(r["low_raw"]), float(r["close_raw"])
+                pct = float(r["pct"]) if pd.notna(r["pct"]) else 0.0
+                thresh = limit_pct_threshold(board, is_st) * 100.0 - 0.35
+                up_px = limit_up_price(pc, board, is_st)
+                dn_px = limit_down_price(pc, board, is_st)
+                hit_up = (c >= up_px - 0.011 and abs(c - h) <= 0.011) or (pct >= thresh and abs(c - h) <= 0.011)
+                hit_dn = (c <= dn_px + 0.011 and abs(c - l) <= 0.011) or (pct <= -thresh and abs(c - l) <= 0.011)
+                prev_info = prev_map.get(code, {})
+                prev_streak = int(prev_info.get("streak_days", 0))
+                prev_adj_c = float(prev_info.get("close_raw", pc)) * float(prev_info.get("adj_factor", 1.0))
+                new_adj_c = prev_adj_c * max(0.1, 1.0 + pct / 100.0)
+                af = (new_adj_c / c) if c > 0 else 1.0
+                lu_list.append(int(hit_up))
+                ld_list.append(int((not hit_up) and hit_dn))
+                yu_list.append(int(hit_up and abs(o - h) <= 0.011 and abs(l - h) <= 0.011))
+                yd_list.append(int((not hit_up) and hit_dn and abs(o - l) <= 0.011 and abs(h - l) <= 0.011))
+                st_list.append(prev_streak + 1 if hit_up else 0)
+                af_list.append(af)
+
+            valid_snap["adj_factor"] = af_list
+            valid_snap["is_limit_up"] = lu_list
+            valid_snap["is_limit_down"] = ld_list
+            valid_snap["is_yizi_up"] = yu_list
+            valid_snap["is_yizi_down"] = yd_list
+            valid_snap["streak_days"] = st_list
+            keep_cols = [
+                "trade_date", "code", "name", "board", "is_st", "industry",
+                "open_raw", "high_raw", "low_raw", "close_raw", "adj_factor",
+                "pct", "vol", "amount", "turnover", "pre_close_raw", "mktcap_float_yi",
+                "is_limit_up", "is_limit_down", "is_yizi_up", "is_yizi_down", "streak_days",
+            ]
+            write_partitioned_by_year(valid_snap[keep_cols], "daily_bars", date_col="trade_date", dedup_keys=["trade_date", "code"])
+            log.info("Appended %d incremental daily_bars for %s into Parquet warehouse", len(valid_snap), td)
+
+        # Fetch today's limit-up pool (THS -> EM fallback)
+        pool_df, pool_deg = fetch_limit_up_pool_safe(td)
+        degraded = degraded or pool_deg
+        if not pool_df.empty:
+            write_partitioned_by_year(pool_df, "limit_up_pool", date_col="trade_date", dedup_keys=["trade_date", "code"])
+    else:
+        idx_df = wh.query("SELECT * FROM index_bars")
+        sh_dates = sorted(idx_df[idx_df["index_key"] == "sh_main"]["trade_date"].unique().tolist())
+        td = trade_date or sh_dates[-1]
+        pool_df = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [td]) if wh.has_table("limit_up_pool") else pd.DataFrame()
+
+    # Load recent 90 trading days of daily_bars for features & regime
+    cutoff_idx = max(0, sh_dates.index(td) - 90) if td in sh_dates else max(0, len(sh_dates) - 90)
+    beg_d = sh_dates[cutoff_idx]
+    bars = wh.query(
+        "SELECT * FROM daily_bars WHERE trade_date >= ? AND trade_date <= ? ORDER BY code, trade_date",
+        [beg_d, td],
+    )
+    if bars.empty:
+        raise RuntimeError(f"No daily_bars available up to {td}. Run backfill_warehouse first.")
+
+    # 3. Compute 4-state Market Regime
+    reg_hist = compute_market_regime_history(bars)
+    today_reg_df = reg_hist[reg_hist["trade_date"] == td]
+    if today_reg_df.empty:
+        today_reg_df = reg_hist.tail(1)
+    today_reg = today_reg_df.iloc[0].to_dict()
+
+    # Check personal cooldown from closed positions in ops.db
+    closed = ops.query_df("SELECT pnl_pct FROM positions WHERE status='CLOSED' ORDER BY exit_date")
+    recent_pnls = (closed["pnl_pct"].dropna() / 100.0).tolist() if not closed.empty else []
+    recent_prems = reg_hist["zt_prem_close"].tail(5).tolist()
+    cooldown = check_personal_cooldown(recent_pnls, recent_prems)
+    today_reg["cooldown_active"] = int(cooldown)
+
+    reg_cols = [
+        "trade_date", "state", "max_board", "fb_cnt", "promo_2to3", "zt_prem_close",
+        "nuclear_cnt", "dt_cnt", "mkt_amt_tril", "cap_zt_cnt", "track1_cap", "track2_cap",
+        "cooldown_active", "reason",
+    ]
+    ops.upsert_df("regime_history", pd.DataFrame([{k: today_reg[k] for k in reg_cols}]))
+
+    # 4. Join PIT holders via DuckDB ASOF JOIN (strictly effective_date <= trade_date!)
+    today_main_lu = bars[(bars["trade_date"] == td) & (bars["is_st"] == 0) & (bars["is_limit_up"] == 1) & (bars["board"].isin(["sh_main", "sz_main"]))].copy()
+    if today_main_lu.empty:
+        log.info("No main-board non-ST limit-ups on %s", td)
+        ops.execute(
+            "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",
+            (run_id, "post_close", td, started, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "OK", int(degraded), 0, "0 limit-ups"),
+        )
+        return {"trade_date": td, "regime": today_reg["state"], "candidates": 0}
+
+    lu_codes = today_main_lu["code"].unique().tolist()
+    if wh.has_table("holders_pit"):
+        code_in = ",".join(f"'{c}'" for c in lu_codes)
+        h_pit = wh.query(
+            f"""
+            SELECT h.code, h.free_float_locked_pct, h.inst_ratio_pct
+            FROM (
+                SELECT code, free_float_locked_pct, inst_ratio_pct,
+                       ROW_NUMBER() OVER (PARTITION BY code ORDER BY effective_date DESC, end_date DESC) AS rn
+                FROM holders_pit
+                WHERE effective_date <= '{td}' AND code IN ({code_in})
+            ) h
+            WHERE h.rn = 1
+            """
+        )
+    else:
+        h_pit = pd.DataFrame(columns=["code", "free_float_locked_pct", "inst_ratio_pct"])
+
+    # Compute rolling pre-event stats for each limit-up stock
+    sub_bars = bars[bars["code"].isin(lu_codes)].sort_values(["code", "trade_date"]).copy()
+    sub_bars["adj_c"] = sub_bars["close_raw"] * sub_bars["adj_factor"]
+    sub_bars["amt_yi"] = sub_bars["amount"] / 1e8
+
+    # Index maps for RegPressureEngine
+    idx_maps = {
+        k: grp.set_index("trade_date")["close"]
+        for k, grp in idx_df.groupby("index_key")
+    }
+
+    feat_rows = []
+    for code, g in sub_bars.groupby("code"):
+        g = g.reset_index(drop=True)
+        g = compute_reg_pressure_series(g, idx_maps)
+        last = g.iloc[-1]
+        if last["trade_date"] != td:
+            continue
+        n = len(g)
+        c_prev = g["adj_c"].iloc[-2] if n >= 2 else last["adj_c"]
+        c_61 = g["adj_c"].iloc[max(0, n - 61)]
+        c_6 = g["adj_c"].iloc[max(0, n - 6)]
+        gain60_pre = (c_prev / c_61 - 1.0) if c_61 > 0 else 0.0
+        pre5_gain = (c_prev / c_6 - 1.0) if c_6 > 0 else 0.0
+        amt5_yi = g["amt_yi"].iloc[max(0, n - 6) : max(1, n - 1)].mean() if n >= 2 else last["amt_yi"]
+        amt60_yi = g["amt_yi"].iloc[max(0, n - 61) : max(1, n - 1)].mean() if n >= 2 else last["amt_yi"]
+        feat_rows.append(
+            {
+                "code": code,
+                "name": last["name"],
+                "board": last["board"],
+                "close_raw": last["close_raw"],
+                "amount": last["amount"],
+                "turnover": last["turnover"],
+                "mktcap_float_yi": last["mktcap_float_yi"],
+                "is_yizi_up": int(last["is_yizi_up"]),
+                "boards": int(last["streak_days"]),
+                "gain60_pre": gain60_pre,
+                "pre5_gain": pre5_gain,
+                "amt5_yi": amt5_yi,
+                "amt60_yi": amt60_yi,
+                "fb_cnt": int(today_reg["fb_cnt"]),
+                "month": int(td[5:7]),
+                "reg_status": last["reg_status"],
+                "boards_left": last["boards_left"],
+                "window_release_flag": int(last["window_release_flag"]),
+            }
+        )
+
+    cand = pd.DataFrame(feat_rows).merge(h_pit, on="code", how="left")
+
+    # Merge THS pool & run ThemeClusterEngine
+    if not pool_df.empty:
+        float_map = cand.set_index("code")["mktcap_float_yi"].to_dict()
+        clustered, _ = cluster_daily_themes(pool_df, float_map=float_map)
+        cand = cand.merge(
+            clustered[["code", "order_amount", "open_num", "first_time", "main_theme", "theme_cnt", "theme_tier", "role"]],
+            on="code",
+            how="left",
+        )
+        cand["seal_ratio"] = (cand["order_amount"].fillna(0.0) / 1e8) / (cand["mktcap_float_yi"].replace(0, np.nan))
+        cand["main_theme"] = cand["main_theme"].fillna("独立/无主线")
+        cand["theme_cnt"] = cand["theme_cnt"].fillna(1)
+        cand["theme_tier"] = cand["theme_tier"].fillna("单点")
+        cand["role"] = cand["role"].fillna("SOLO")
+    else:
+        cand["main_theme"] = "独立/无主线"
+        cand["theme_cnt"] = 1
+        cand["theme_tier"] = "单点"
+        cand["role"] = "SOLO"
+        cand["seal_ratio"] = 0.0
+
+    # Pure PIT Capital Score
+    cand = compute_pure_pit_capital_score(cand, use_pit_holders=not h_pit.empty)
+
+    # Fetch recent announcements for limit-up pool (positive catalyst + negative veto)
+    ann_df = pd.DataFrame()
+    if not skip_fetch:
+        try:
+            ann_df = fetch_announcements_for_codes(lu_codes, trading_dates=sh_dates, workers=8, page_size=20)
+            if not ann_df.empty:
+                write_partitioned_by_year(ann_df, "announcements", date_col="effective_trade_date", dedup_keys=["ann_id"])
+        except Exception as exc:
+            log.warning("Announcement enrichment degraded: %s", exc)
+            degraded = True
+    elif wh.has_table("announcements"):
+        ann_df = wh.query("SELECT * FROM announcements WHERE effective_trade_date <= ?", [td])
+
+    cat_map: dict[str, str] = {}
+    neg_map: dict[str, int] = {}
+    if not ann_df.empty:
+        # Look back 30 calendar days for positive catalysts, 3 calendar days for negative veto
+        td_dt = pd.to_datetime(td)
+        ann_df["pub_dt"] = pd.to_datetime(ann_df["publish_ts"].str[:10], errors="coerce")
+        rec30 = ann_df[(ann_df["pub_dt"] <= td_dt) & (ann_df["pub_dt"] >= td_dt - pd.Timedelta(days=30))]
+        rec3 = ann_df[(ann_df["pub_dt"] <= td_dt) & (ann_df["pub_dt"] >= td_dt - pd.Timedelta(days=3))]
+        for c, g in rec30.groupby("code"):
+            cats = [x for x in g["catalyst_type"].unique() if x != "NONE"]
+            if "L1_CONTROL_CHANGE" in cats:
+                cat_map[c] = "L1_CONTROL_CHANGE"
+            elif "L1_RESTRUCTURE" in cats:
+                cat_map[c] = "L1_RESTRUCTURE"
+            elif "L2_EQUITY_TRANSFER" in cats:
+                cat_map[c] = "L2_EQUITY_TRANSFER"
+        for c, g in rec3.groupby("code"):
+            if (g["is_neg_veto"] == 1).any():
+                neg_map[c] = 1
+
+    cand["catalyst_tag"] = cand["code"].map(cat_map).fillna("NONE")
+    cand["neg_flag"] = cand["code"].map(neg_map).fillna(0).astype(int)
+
+    # Dual-track assignment
+    cand["track"] = np.where(
+        (cand["role"] == "CAPACITY_CORE") | ((cand["pit_free_yi"] >= 35.0) & (cand["theme_cnt"].fillna(1) >= 3)),
+        "TRACK2_CAPACITY",
+        "TRACK1_RELAY",
+    )
+
+    # Build final <= 3 Action Card (always delete old signals first for idempotency when S0 clears card!)
+    action_card = build_daily_action_card(td, cand, today_reg, cooldown_active=cooldown)
+    ops.execute("DELETE FROM daily_signals WHERE trade_date = ?", (td,))
+    if not action_card.empty:
+        ops.upsert_df("daily_signals", action_card)
+
+    ops.execute(
+        "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            run_id,
+            "post_close",
+            td,
+            started,
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "OK",
+            int(degraded),
+            len(action_card),
+            f"regime={today_reg['state']}, lu={len(cand)}, card={len(action_card)}",
+        ),
+    )
+    log.info("Post-close %s done: regime=%s, limit_ups=%d, action_card=%d", td, today_reg["state"], len(cand), len(action_card))
+    return {"trade_date": td, "regime": today_reg["state"], "candidates": len(action_card), "card": action_card}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="15:35 Post-close Action Card job")
+    parser.add_argument("--date", type=str, default=None)
+    parser.add_argument("--skip-fetch", action="store_true")
+    parser.add_argument("--force", action="store_true", help="Bypass intraday 09:15-15:02 write guard")
+    args = parser.parse_args()
+    now = datetime.now()
+    if not args.force and not args.skip_fetch and not args.date:
+        if now.weekday() < 5 and "09:15" <= now.strftime("%H:%M") <= "15:02":
+            log.warning("Blocked scheduled post_close during intraday trading (%s) to prevent bar pollution", now.strftime("%Y-%m-%d %H:%M"))
+            return
+    try:
+        res = run_post_close(trade_date=args.date, skip_fetch=args.skip_fetch)
+    except Exception as exc:
+        log.exception("job_post_close failed")
+        from src.infra.notifier import send_feishu_card
+
+        send_feishu_card("🚨 15:35 盘后更新任务失败告警", f"盘后数仓增量更新异常：`{exc}`\n请检查网络或在飞书群发送 `立刻跑盘后` 重试。", header_color="red")
+        raise
+    if isinstance(res.get("card"), pd.DataFrame) and not res["card"].empty:
+        print(res["card"][["code", "name", "track", "role", "stage", "main_theme", "capital_score", "reg_status", "boards_left", "open_min_px", "open_max_px", "pos_cap"]].to_string(index=False))
+    else:
+        print(f"Trade date {res['trade_date']} | Regime: {res['regime']} | 0 Action Card candidates (stay cash / wait).")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,99 @@
+services:
+  web:
+    build: .
+    image: makemerich:v2
+    container_name: makemerich-web
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file:
+      - .env
+    environment:
+      - MAKEMERICH_LOG_NAME=web
+    volumes:
+      - ./warehouse:/app/warehouse
+      - ./reports:/app/reports
+    ports:
+      - "127.0.0.1:8501:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  scheduler:
+    image: makemerich:v2
+    depends_on:
+      - web
+    container_name: makemerich-scheduler
+    restart: unless-stopped
+    mem_limit: 768m
+    env_file:
+      - .env
+    environment:
+      - MAKEMERICH_LOG_NAME=scheduler
+    volumes:
+      - ./warehouse:/app/warehouse
+      - ./reports:/app/reports
+    command: >
+      sh -c "mkdir -p /app/warehouse/logs &&
+             python -c 'import os, shlex; f=open(\"/etc/makemerich.env\",\"w\"); [f.write(f\"export {k}={shlex.quote(v)}\\n\") for k,v in os.environ.items() if k.startswith((\"FEISHU_\",\"MAKEMERICH_\",\"LLM_\")) or k==\"TZ\"]; f.close()' &&
+             chmod 0600 /etc/makemerich.env &&
+             cp /app/deploy/crontab /etc/cron.d/makemerich &&
+             chmod 0644 /etc/cron.d/makemerich &&
+             cron -f"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  bot:
+    image: makemerich:v2
+    depends_on:
+      - web
+    container_name: makemerich-feishu-bot
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file:
+      - .env
+    environment:
+      - MAKEMERICH_LOG_NAME=bot
+    volumes:
+      - ./warehouse:/app/warehouse
+    command: ["python", "-m", "src.bot.feishu_ai_bot"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: makemerich-caddy
+    restart: unless-stopped
+    mem_limit: 128m
+    environment:
+      - APP_DOMAIN=${APP_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import re
+from typing import Any
+
+import pandas as pd
+
+from src.infra.calendar import map_publish_ts_to_trade_date, normalize_code
+from src.infra.http_client import build_session, request_with_retry
+from src.infra.logger import get_logger
+
+log = get_logger("collectors.em_announcements")
+
+EM_ANN_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
+
+# Positive hard-catalyst patterns (3-layer filter)
+POS_L1_CONTROL = re.compile(r"控制权变更|控股权变更|实际控制人变更|实控人变更|收购报告书|要约收购")
+POS_L1_RESTRUCTURE = re.compile(r"重大资产重组|发行股份购买资产|借壳|重组预案|资产置换")
+POS_L2_TRANSFER = re.compile(r"协议转让|股权转让|股份转让|权益变动报告书")
+
+# Noise exclusions for positive catalysts
+POS_NOISE_EXCLUDE = re.compile(r"进展|终止|取消|不构成|完成过户|实施完毕|核查|问询函|回复|法律意见书|核查意见")
+
+# Hard negative veto (red-card block for next-day buying!)
+NEG_VETO_PATTERN = re.compile(
+    r"减持|澄清公告|不涉及|问询函|关注函|立案调查|业绩预亏|预亏|退市风险|强赎|"
+    r"严重异常波动|停牌核查|重点监控|违规担保|资金占用|风险提示.*终止"
+)
+
+
+def classify_announcement_title(title: str) -> tuple[str, int, int]:
+    """Return (catalyst_type, is_excluded_noise, is_neg_veto)."""
+    t = str(title or "").strip()
+    is_neg = int(bool(NEG_VETO_PATTERN.search(t)))
+    is_noise = int(bool(POS_NOISE_EXCLUDE.search(t)))
+    cat = "NONE"
+    if not is_noise:
+        if POS_L1_CONTROL.search(t):
+            cat = "L1_CONTROL_CHANGE"
+        elif POS_L1_RESTRUCTURE.search(t):
+            cat = "L1_RESTRUCTURE"
+        elif POS_L2_TRANSFER.search(t):
+            cat = "L2_EQUITY_TRANSFER"
+    return cat, is_noise, is_neg
+
+
+def fetch_stock_announcements(
+    code: str,
+    page_size: int = 30,
+    trading_dates: list[str] | None = None,
+    session=None,
+) -> pd.DataFrame:
+    """Fetch recent announcements for a single stock with strict PIT effective_trade_date."""
+    c = normalize_code(code)
+    s = session or build_session()
+    params = {
+        "sr": -1,
+        "page_size": page_size,
+        "page_index": 1,
+        "ann_type": "A",
+        "client_source": "web",
+        "stock_list": c,
+        "f_node": 0,
+        "s_node": 0,
+    }
+    resp = request_with_retry(s, EM_ANN_URL, params=params, timeout=10)
+    items = (resp.json().get("data") or {}).get("list") or []
+    rows = []
+    for it in items:
+        art_code = str(it.get("art_code") or "")
+        title = str(it.get("title") or "").strip()
+        pub_ts = str(it.get("notice_date") or it.get("display_time") or "").strip()[:19]
+        cat, is_noise, is_neg = classify_announcement_title(title)
+        eff_td = map_publish_ts_to_trade_date(pub_ts, trading_dates) if trading_dates else pub_ts[:10]
+        rows.append(
+            {
+                "ann_id": art_code or f"{c}_{pub_ts}_{hash(title)}",
+                "code": c,
+                "publish_ts": pub_ts,
+                "effective_trade_date": eff_td or pub_ts[:10],
+                "title": title,
+                "catalyst_type": cat,
+                "is_excluded": is_noise,
+                "is_neg_veto": is_neg,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def fetch_announcements_for_codes(
+    codes: list[str],
+    trading_dates: list[str] | None = None,
+    workers: int = 8,
+    page_size: int = 25,
+) -> pd.DataFrame:
+    """Concurrently fetch recent announcements for candidate pool (e.g., 30-80 limit-up stocks)."""
+    unique_codes = list(dict.fromkeys(normalize_code(c) for c in codes))
+    frames = []
+
+    def _task(c: str) -> pd.DataFrame:
+        s = build_session()
+        return fetch_stock_announcements(c, page_size=page_size, trading_dates=trading_dates, session=s)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_task, c) for c in unique_codes]
+        for f in as_completed(futs):
+            try:
+                df = f.result()
+                if not df.empty:
+                    frames.append(df)
+            except Exception as exc:
+                log.warning("Announcement fetch failed: %s", exc)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True).drop_duplicates(subset=["ann_id"]).reset_index(drop=True)

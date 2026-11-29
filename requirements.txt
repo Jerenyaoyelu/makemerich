@@ -1,8 +1,11 @@
-streamlit>=1.33.0
+# makemerich v2 dependencies
 pandas>=2.2.0
 numpy>=1.26.0
-akshare>=1.14.0
-beautifulsoup4>=4.12.0
-lxml>=5.2.0
-tushare>=1.4.13
+pyarrow>=15.0.0
+duckdb>=1.0.0
+requests>=2.31.0
+PyYAML>=6.0.1
+streamlit>=1.33.0
+pytest>=8.0.0
 python-dotenv>=1.0.1
+lark-oapi>=1.4.0

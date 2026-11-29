@@ -1,0 +1,19 @@
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+TZ=Asia/Shanghai
+
+# 工作日 08:45 — 补漏深夜公告并冻结 <=80 只竞价监控白名单
+45 8 * * 1-5 root cd /app && . /etc/makemerich.env && python -m src.jobs.job_pre_market >> /app/warehouse/logs/cron.log 2>&1
+
+# 工作日 09:25:15 — 腾讯/新浪三级容灾极速竞价定盘并推送飞书卡片
+25 9 * * 1-5 root cd /app && . /etc/makemerich.env && python -m src.jobs.job_auction_0925 --delay-sec 15 >> /app/warehouse/logs/cron.log 2>&1
+
+# 工作日 15:35 — 盘后增量入库当日主板日线 + 涨停池 + 情绪状态机 + 作战卡
+35 15 * * 1-5 root cd /app && . /etc/makemerich.env && python -m src.jobs.job_post_close >> /app/warehouse/logs/cron.log 2>&1
+
+# 工作日 18:15 — 龙虎榜 + 晚间负面公告排雷 + 推送飞书盘后作战卡
+15 18 * * 1-5 root cd /app && . /etc/makemerich.env && python -m src.jobs.job_evening_enrich >> /app/warehouse/logs/cron.log 2>&1
+
+# 周日 20:00 — 增量同步最新两期点时十大流通股东
+0 20 * * 0 root cd /app && . /etc/makemerich.env && python -m src.jobs.job_weekly_sync >> /app/warehouse/logs/cron.log 2>&1
+

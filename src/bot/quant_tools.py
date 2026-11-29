@@ -1,0 +1,942 @@
+from __future__ import annotations
+
+from datetime import datetime
+import re
+import threading
+import time
+from typing import Any
+
+import pandas as pd
+
+from src.bot.knowledge_base import query_stock_knowledge
+from src.collectors.auction_quote import fetch_auction_batch
+from src.collectors.em_announcements import fetch_stock_announcements
+from src.collectors.em_fundamentals import (
+    fetch_capital_flow,
+    fetch_stock_fundamentals,
+    fetch_stock_lhb_seats,
+)
+from src.collectors.em_market import fetch_full_market_snapshot
+from src.features.reg_pressure import compute_reg_pressure_series
+from src.features.theme_cluster import cluster_daily_themes
+from src.infra.calendar import normalize_code
+from src.infra.config import get_parquet_dir
+from src.infra.http_client import build_session
+from src.infra.logger import get_logger
+from src.infra.storage import DuckDBWarehouse, OpsDB
+from src.strategy.exit_engine import evaluate_live_position_exit
+
+log = get_logger("bot.quant_tools")
+
+POLICY_KW_RE = re.compile(
+    r"国务院|政治局|发改委|央行|人民银行|证监会|金融监管|财政部|工信部|商务部|住建部|科技部|国资委|"
+    r"政策|降准|降息|消费|以旧换新|补贴|规划|指导意见|算力|半导体|芯片|人工智能|AI|机器人|商业航天|低空|并购重组|地产|化债|关税|美联储"
+)
+
+# Thread-safe in-memory TTL caches (eliminates 5s Eastmoney full-scan on every weekend/repeated query!)
+_CACHE_LOCK = threading.Lock()
+_MARKET_CACHE: tuple[float, str] = (0.0, "")
+_NEWS_CACHE: tuple[float, str] = (0.0, "")
+_SNAP_META_CACHE: tuple[float, dict[str, str], set[str]] = (0.0, {}, set())  # (mtime, name->code, valid_codes)
+
+
+def _is_trading_hours() -> bool:
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hhmm = now.strftime("%H:%M")
+    return ("09:15" <= hhmm <= "11:35") or ("12:55" <= hhmm <= "15:10")
+
+
+def _load_stock_meta_cache() -> tuple[dict[str, str], set[str]]:
+    global _SNAP_META_CACHE
+    snap_path = get_parquet_dir("daily_bars").parent / "latest_snapshot.parquet"
+    if not snap_path.exists():
+        return {}, set()
+    mtime = snap_path.stat().st_mtime
+    with _CACHE_LOCK:
+        if _SNAP_META_CACHE[0] == mtime and _SNAP_META_CACHE[2]:
+            return _SNAP_META_CACHE[1], _SNAP_META_CACHE[2]
+    snap = pd.read_parquet(snap_path, columns=["code", "name"]).dropna(subset=["code"])
+    codes = {normalize_code(c) for c in snap["code"].tolist()}
+    # Sort names longest-first for unambiguous substring match
+    pairs = sorted(
+        [(str(n).strip(), normalize_code(c)) for c, n in zip(snap["code"], snap["name"]) if pd.notna(n) and len(str(n).strip()) >= 2],
+        key=lambda x: len(x[0]),
+        reverse=True,
+    )
+    name_to_code = dict(pairs)
+    with _CACHE_LOCK:
+        _SNAP_META_CACHE = (mtime, name_to_code, codes)
+    return name_to_code, codes
+
+
+def get_latest_trade_date() -> str:
+    reg = OpsDB().query_df("SELECT MAX(trade_date) AS d FROM regime_history")
+    if not reg.empty and pd.notna(reg["d"].iloc[0]):
+        return str(reg["d"].iloc[0])
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def get_market_clock_banner(latest_trade_date: str | None = None) -> str:
+    now = datetime.now()
+    wd = now.weekday()
+    wd_cn = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][wd]
+    hhmm = now.strftime("%H:%M")
+    if wd >= 5:
+        status = "周末休市（A股未开盘；下周一集合竞价尚未发生！）"
+    elif hhmm < "09:15":
+        status = "盘前（今日集合竞价尚未开始）"
+    elif "09:15" <= hhmm < "09:30":
+        status = "集合竞价时段"
+    elif ("09:30" <= hhmm <= "11:30") or ("13:00" <= hhmm <= "15:00"):
+        status = "A股盘中交易时段"
+    elif "11:30" < hhmm < "13:00":
+        status = "午间休市"
+    else:
+        status = "盘后已收盘"
+    td = latest_trade_date or get_latest_trade_date()
+    return f"【当前真实时间】{now.strftime('%Y-%m-%d %H:%M')}（{wd_cn} · {status}｜本地数仓最新已收盘交易日：{td}）"
+
+
+def get_latest_policy_news_context(limit: int = 16) -> str:
+    """Fetch real-time 7x24 Eastmoney + Sina financial/policy headlines (60s TTL cached)."""
+    global _NEWS_CACHE
+    now_ts = time.time()
+    with _CACHE_LOCK:
+        if now_ts - _NEWS_CACHE[0] < 60.0 and _NEWS_CACHE[1]:
+            return _NEWS_CACHE[1]
+
+    items: list[tuple[int, str, str]] = []
+    seen_prefix: set[str] = set()
+    with build_session() as s:
+        for col in (102, 103):
+            try:
+                r = s.get(
+                    f"https://np-weblist.eastmoney.com/comm/web/getFastNewsList"
+                    f"?client=web&biz=web_724&fastColumn={col}&sortEnd=&pageSize=20&req_trace=1",
+                    timeout=6,
+                ).json()
+                for x in (r.get("data") or {}).get("fastNewsList") or []:
+                    t = str(x.get("showTime") or "")[:16]
+                    title = str(x.get("title") or "").strip()
+                    summary = str(x.get("summary") or "").strip()
+                    txt = title if len(title) >= 10 else summary[:110]
+                    if not txt or txt[:20] in seen_prefix:
+                        continue
+                    seen_prefix.add(txt[:20])
+                    prio = 2 if POLICY_KW_RE.search(txt) else 1
+                    items.append((prio, t, txt))
+            except Exception as exc:
+                log.warning("EM 7x24 news col %s failed: %s", col, exc)
+
+        try:
+            r2 = s.get("https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=15&zhibo_id=152", timeout=6).json()
+            feed_data = (r2.get("result") or {}).get("data") or {}
+            for x in (feed_data.get("focus") or []) + ((feed_data.get("feed") or {}).get("list") or []):
+                t = str(x.get("create_time") or "")[:16]
+                txt = re.sub(r"<[^>]+>", "", str(x.get("rich_text") or "")).strip()[:120]
+                if not txt or txt[:20] in seen_prefix:
+                    continue
+                seen_prefix.add(txt[:20])
+                prio = 2 if POLICY_KW_RE.search(txt) else 1
+                items.append((prio, t, txt))
+        except Exception as exc:
+            log.warning("Sina 7x24 news failed: %s", exc)
+
+    if not items:
+        return "【7×24 财经与政策快讯】暂未获取到最新快讯。"
+
+    items.sort(key=lambda z: (z[0], z[1]), reverse=True)
+    lines = ["【最新 7×24 政策与财经快讯（东财 + 新浪实时抓取）】"]
+    for prio, t, txt in items[:limit]:
+        tag = "🔥政策/主线" if prio == 2 else "📰快讯"
+        lines.append(f"- [{t}] ({tag}) {txt}")
+    res = "\n".join(lines)
+    with _CACHE_LOCK:
+        _NEWS_CACHE = (now_ts, res)
+    return res
+
+
+def get_realtime_market_context() -> str:
+    """Gather full-market breadth + S0-S3 regime + THS mainline themes.
+    Uses local snapshot on weekends/off-hours (instant <50ms) and 45s TTL cache during trading hours!
+    """
+    global _MARKET_CACHE
+    ttl = 45.0 if _is_trading_hours() else 600.0
+    now_ts = time.time()
+    with _CACHE_LOCK:
+        if now_ts - _MARKET_CACHE[0] < ttl and _MARKET_CACHE[1]:
+            return _MARKET_CACHE[1]
+
+    ops = OpsDB()
+    wh = DuckDBWarehouse()
+    reg = ops.query_df("SELECT * FROM regime_history ORDER BY trade_date DESC LIMIT 1")
+    latest_td = str(reg["trade_date"].iloc[0]) if not reg.empty else datetime.now().strftime("%Y-%m-%d")
+    parts: list[str] = []
+
+    try:
+        snap_path = get_parquet_dir("daily_bars").parent / "latest_snapshot.parquet"
+        if not _is_trading_hours() and snap_path.exists():
+            snap = pd.read_parquet(snap_path)
+            snap_label = f"最近收盘行情快照（对应 {latest_td}，当前休市读取本地高速快照）"
+        else:
+            snap = fetch_full_market_snapshot(latest_td, workers=6)
+            snap_label = f"实时全市场广度（{datetime.now().strftime('%H:%M')}）"
+
+        valid = snap[snap["close_raw"].notna() & (snap["close_raw"] > 0)]
+        up_cnt = int((valid["pct"] > 0).sum())
+        dn_cnt = int((valid["pct"] < 0).sum())
+        flat_cnt = int((valid["pct"] == 0).sum())
+        med_pct = float(valid["pct"].median())
+        tot_amt_tril = float(valid["amount"].sum()) / 1e12
+        lu_approx = int(((valid["pct"] >= 9.7) & (valid["board"].isin(["sh_main", "sz_main"]))).sum() + ((valid["pct"] >= 19.5) & (valid["board"].isin(["gem", "star"]))).sum())
+        ld_approx = int(((valid["pct"] <= -9.7) & (valid["board"].isin(["sh_main", "sz_main"]))).sum() + ((valid["pct"] <= -19.5) & (valid["board"].isin(["gem", "star"]))).sum())
+
+        top_ind = (
+            valid[valid["industry"] != "UNKNOWN"]
+            .groupby("industry")
+            .agg(n=("code", "size"), avg_pct=("pct", "mean"))
+            .query("n >= 8")
+            .sort_values("avg_pct", ascending=False)
+            .head(6)
+        )
+        bot_ind = (
+            valid[valid["industry"] != "UNKNOWN"]
+            .groupby("industry")
+            .agg(n=("code", "size"), avg_pct=("pct", "mean"))
+            .query("n >= 8")
+            .sort_values("avg_pct", ascending=True)
+            .head(4)
+        )
+        top_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in top_ind.iterrows())
+        bot_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in bot_ind.iterrows())
+        parts.append(
+            f"【{snap_label}】有效标的 {len(valid)} 只｜上涨 {up_cnt} 家 / 下跌 {dn_cnt} 家 / 平盘 {flat_cnt} 家｜"
+            f"全市场中位涨跌幅 {med_pct:+.2f}%｜两市总成交额 {tot_amt_tril:.2f} 万亿｜"
+            f"近似涨停 {lu_approx} 家 / 跌停 {ld_approx} 家\n"
+            f"【领涨行业】{top_str}\n"
+            f"【领跌行业】{bot_str}"
+        )
+    except Exception as exc:
+        parts.append(f"【全市场快照】拉取失败({exc})")
+
+    if not reg.empty:
+        r = reg.iloc[0]
+        parts.append(
+            f"【最新收盘情绪状态机 ({r['trade_date']})】状态={r['state']}｜最高连板={int(r['max_board'])}板｜"
+            f"主板首板={int(r['fb_cnt'])}家｜3日2进3晋级率={float(r['promo_2to3'])*100:.1f}%｜"
+            f"昨涨停今日溢价={float(r['zt_prem_close']):+.2f}%｜核按钮={int(r['nuclear_cnt'])}｜跌停={int(r['dt_cnt'])}｜"
+            f"轨一上限={float(r['track1_cap'])*100:.0f}% / 轨二上限={float(r['track2_cap'])*100:.0f}%｜依据：{r['reason']}"
+        )
+
+    if wh.has_table("limit_up_pool"):
+        latest_pd = wh.query("SELECT MAX(trade_date) AS d FROM limit_up_pool")["d"].iloc[0]
+        if latest_pd:
+            pool = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [latest_pd])
+            _, summary = cluster_daily_themes(pool)
+            if not summary.empty:
+                th_str = "；".join(
+                    f"{r['theme']}[{int(r['theme_cnt'])}家|梯队{r['ladder']}|封单{r['total_seal_yi']}亿]"
+                    for _, r in summary.head(6).iterrows()
+                )
+                parts.append(f"【最近涨停主线题材聚类 ({latest_pd})】{th_str}")
+
+    res = "\n".join(parts)
+    with _CACHE_LOCK:
+        _MARKET_CACHE = (now_ts, res)
+    return res
+
+
+def resolve_stock_code_from_text(text: str) -> tuple[str | None, bool]:
+    """Return (code_or_none, is_invalid_6digit).
+    Uses cached snapshot metadata (zero iterrows!) and detects invalid 6-digit stock queries cleanly.
+    """
+    name_to_code, valid_codes = _load_stock_meta_cache()
+    m = re.search(r"\b(\d{6})\b", text)
+    if m:
+        c = normalize_code(m.group(1))
+        if not valid_codes or c in valid_codes:
+            return c, False
+        # Explicitly flag non-existent 6-digit code so we don't timeout 3 APIs or silently answer wrong!
+        return c, True
+    for nm, c in name_to_code.items():
+        if nm in text:
+            return c, False
+    return None, False
+
+
+def get_stock_xray_context(code: str) -> str:
+    """Full 4-pillar X-ray diagnosis: quote + RegPressure + theme/dragon role + PIT holders + 30d announcements."""
+    c = normalize_code(code)
+    wh = DuckDBWarehouse()
+    ops = OpsDB()
+    parts = [f"【个股穿透诊断：{c}】"]
+
+    # 1. Quote (accurately labeled when market is closed!)
+    q_label = "实时盘口" if _is_trading_hours() else "最近收盘盘口快照（当前休市，非今日实时交易）"
+    try:
+        q = fetch_auction_batch([c])
+        if not q.empty:
+            r = q.iloc[0]
+            parts.append(
+                f"【{q_label}】{r['name']}({c}) 收盘/现价 {r['last_px']} 元｜开盘 {r['open_px']}({r['open_pct']:+.2f}%)｜"
+                f"前收 {r['pre_close']}｜成交额 {r['auc_amt_yi']:.2f} 亿"
+            )
+    except Exception as exc:
+        parts.append(f"【{q_label}】拉取失败({exc})")
+
+    # 2. Local Parquet history + exact RegPressureEngine
+    if wh.has_table("daily_bars") and wh.has_table("index_bars"):
+        bars = wh.query("SELECT * FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 70", [c])
+        if not bars.empty:
+            bars = bars.sort_values("trade_date").reset_index(drop=True)
+            idx_df = wh.query("SELECT trade_date, index_key, close FROM index_bars WHERE trade_date >= ?", [bars["trade_date"].iloc[0]])
+            idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
+            rp = compute_reg_pressure_series(bars, idx_maps)
+            last = rp.iloc[-1]
+            c_prev = last["close_raw"] * last["adj_factor"]
+            c_60 = rp.iloc[0]["close_raw"] * rp.iloc[0]["adj_factor"]
+            gain60 = (c_prev / c_60 - 1.0) * 100.0 if c_60 > 0 else 0.0
+            parts.append(
+                f"【历史量价与监管异动 ({last['trade_date']})】申万行业={last['industry']}｜最新连板={int(last['streak_days'])}板｜"
+                f"近60日涨幅={gain60:+.1f}%｜流通市值={float(last['mktcap_float_yi']):.1f}亿｜"
+                f"监管异动状态={last['reg_status']}（10日偏离={float(last['dev_10d'] or 0)*100:+.1f}%，距10日+100%红线剩 {last['boards_left']} 板，"
+                f"10日内普通异动={int(last['normal_anom_10d'])}次，卸包袱窗口={bool(last['window_release_flag'])}）"
+            )
+
+    # 3. Enrich with latest mainline theme & dragon role from daily_signals / limit_up_pool!
+    sig = ops.query_df("SELECT * FROM daily_signals WHERE code = ? ORDER BY trade_date DESC LIMIT 1", (c,))
+    if not sig.empty:
+        sr = sig.iloc[0]
+        parts.append(
+            f"【系统作战卡定位 ({sr['trade_date']})】轨道={sr['track']}｜角色={sr['role']}｜身位={sr['stage']}｜"
+            f"跨行业主题材={sr['theme_tier']}｜潜龙分={sr['capital_score']}｜负面否决={sr['neg_flag']}"
+        )
+    elif wh.has_table("limit_up_pool"):
+        lp = wh.query("SELECT trade_date, high_days, first_time, open_num, limit_type, raw_reason FROM limit_up_pool WHERE code = ? ORDER BY trade_date DESC LIMIT 1", [c])
+        if not lp.empty:
+            lr = lp.iloc[0]
+            parts.append(
+                f"【最近涨停池记录 ({lr['trade_date']})】板位={lr['high_days']}｜板型={lr['limit_type']}｜首封={lr['first_time']}｜开板={lr['open_num']}次｜题材原因={lr['raw_reason']}"
+            )
+
+    # 4. Latest PIT holders
+    if wh.has_table("holders_pit"):
+        h = wh.query("SELECT * FROM holders_pit WHERE code = ? ORDER BY effective_date DESC LIMIT 1", [c])
+        if not h.empty:
+            hr = h.iloc[0]
+            parts.append(
+                f"【最新点时股东结构 (报告期 {hr['end_date']}, 披露 {hr['effective_date']})】"
+                f"产业/大股东锁定={float(hr['free_float_locked_pct']):.1f}%｜公募+外资机构占比={float(hr['inst_ratio_pct']):.2f}%｜"
+                f"私募={float(hr['private_fund_pct']):.2f}%｜第一大股东={hr['top1_holder']}({float(hr['top1_pct']):.1f}%)"
+            )
+
+    # 5. Recent Eastmoney announcements (positive catalyst + negative veto)
+    try:
+        ann = fetch_stock_announcements(c, page_size=12)
+        if not ann.empty:
+            neg_rows = ann[ann["is_neg_veto"] == 1]
+            cat_rows = ann[ann["catalyst_type"] != "NONE"]
+            # Always prioritize veto + catalyst rows before filling remaining recent titles (up to 8)
+            important = ann[(ann["is_neg_veto"] == 1) | (ann["catalyst_type"] != "NONE")]
+            others = ann[(ann["is_neg_veto"] == 0) & (ann["catalyst_type"] == "NONE")]
+            shown = pd.concat([important, others], ignore_index=True).head(8)
+            recent_titles = [
+                f"  - [{r['publish_ts'][:10]}] ({r['catalyst_type']}{'|🚨负面否决' if r['is_neg_veto'] else ''}) {r['title']}"
+                for _, r in shown.iterrows()
+            ]
+            parts.append(
+                f"【近期东财公告（近{len(ann)}条）】命中硬催化 {len(cat_rows)} 条，命中负面排雷 {len(neg_rows)} 条：\n" + "\n".join(recent_titles)
+            )
+    except Exception as exc:
+        parts.append(f"【近期公告】拉取失败({exc})")
+
+    return "\n".join(parts)
+
+
+def get_action_card_and_auction_context() -> str:
+    ops = OpsDB()
+    wh = DuckDBWarehouse()
+    today = datetime.now().strftime("%Y-%m-%d")
+    parts = []
+    sigs = ops.query_df(
+        "SELECT * FROM daily_signals WHERE trade_date = (SELECT MAX(trade_date) FROM daily_signals WHERE trade_date <= ?) ORDER BY neg_flag ASC, capital_score DESC",
+        (today,),
+    )
+    if not sigs.empty:
+        td = sigs["trade_date"].iloc[0]
+        parts.append(f"【最新盘后筛选作战卡 ({td})】共 {len(sigs)} 只（含有效候选与晚间负面否决标的）：")
+        for _, r in sigs.iterrows():
+            c = str(r["code"])
+            role_s = "独立/待核实" if pd.isna(r["role"]) or str(r["role"]).lower() == "nan" else str(r["role"])
+            tier_s = "独立/无主线" if pd.isna(r["theme_tier"]) or str(r["theme_tier"]).lower() == "nan" else str(r["theme_tier"])
+            neg_flag = int(r["neg_flag"])
+            # Enrich PIT inst ratio
+            inst_str = "未知"
+            if wh.has_table("holders_pit"):
+                h = wh.query("SELECT inst_ratio_pct, free_float_locked_pct FROM holders_pit WHERE code = ? ORDER BY effective_date DESC LIMIT 1", [c])
+                if not h.empty:
+                    inst_str = f"机构{float(h['inst_ratio_pct'].iloc[0]):.2f}%/锁定{float(h['free_float_locked_pct'].iloc[0]):.1f}%"
+            # Enrich exact negative announcement title if vetoed
+            neg_detail = ""
+            if neg_flag == 1 and wh.has_table("announcements"):
+                na = wh.query("SELECT publish_ts, title FROM announcements WHERE code = ? AND is_neg_veto = 1 ORDER BY publish_ts DESC LIMIT 2", [c])
+                if not na.empty:
+                    neg_detail = "｜触发负面公告：" + "；".join(f"[{x['publish_ts'][:10]}]{x['title']}" for _, x in na.iterrows())
+            status_tag = "🚨[红牌一票否决-严禁买入]" if neg_flag == 1 else "✅[通过盘后门禁-待明日竞价确认]"
+            parts.append(
+                f"- {status_tag} {c} {r['name']}（{r['track']}｜{role_s}｜{r['stage']}）\n"
+                f"  题材：{tier_s}｜潜龙分：{r['capital_score']}｜真实自由盘：{r['pit_free_yi']}亿（{inst_str}）｜昨收：{r['price_raw']}元\n"
+                f"  监管异动：{r['reg_status']}（距10日+100%红线剩 {r['boards_left']} 板）｜公告催化：{r['catalyst_tag']}{neg_detail}\n"
+                f"  明日09:25有效竞价区间：{r['open_min_px']}~{r['open_max_px']}元（竞价额 {r['auc_amt_min_yi']}~{r['auc_amt_max_yi']}亿）｜单票仓位上限：{float(r['pos_cap'])*100:.0f}%\n"
+                f"  系统纪律备注：{r['action_note']}"
+            )
+    dec = ops.query_df(
+        "SELECT * FROM auction_decisions WHERE trade_date = (SELECT MAX(trade_date) FROM auction_decisions WHERE trade_date <= ?)",
+        (today,),
+    )
+    if not dec.empty:
+        td2 = dec["trade_date"].iloc[0]
+        parts.append(f"【最近已发生的 09:25 竞价定盘 ({td2})】：")
+        for _, r in dec.iterrows():
+            parts.append(f"- [{r['decision']}] {r['code']} {r['name']} 开{r['open_px']}({r['open_pct']:+.2f}%)：{r['reason']}")
+    else:
+        parts.append("【下个交易日 09:25 竞价定盘】尚未开盘，暂无竞价结果（严禁编造或提前假设竞价已发生！）。")
+    return "\n".join(parts) if parts else "当前尚无作战卡或竞价记录。"
+
+
+def get_positions_context() -> str:
+    ops = OpsDB()
+    wh = DuckDBWarehouse()
+    pos = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY entry_date DESC")
+    if pos.empty:
+        return "【当前持仓】空仓（0 只 OPEN 持仓）。"
+    lines = [f"【当前持仓】共 {len(pos)} 只："]
+    for _, p in pos.iterrows():
+        latest_bar = {"close_raw": float(p["entry_price"]), "is_limit_up": 0, "is_limit_down": 0}
+        ma5 = None
+        if wh.has_table("daily_bars"):
+            b = wh.query("SELECT close_raw, adj_factor, is_limit_up, is_limit_down FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 5", [p["code"]])
+            if not b.empty:
+                latest_bar = b.iloc[0].to_dict()
+                if len(b) >= 5:
+                    cur_af = float(b["adj_factor"].iloc[0]) or 1.0
+                    ma5 = float((b["close_raw"] * b["adj_factor"]).mean() / cur_af)
+        adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5)
+        lines.append(f"- {p['code']} {p['name']} ({p['track']}) 成本{p['entry_price']} 仓位{float(p['pos_pct'])*100:.0f}% → 指令 `{adv.action}`：{adv.reason}")
+    return "\n".join(lines)
+
+
+def _resolve_single_stock(stock: str) -> tuple[str | None, str, bool]:
+    """Resolve user stock name or 6-digit code into (code, display_name, is_invalid)."""
+    code, is_inv = resolve_stock_code_from_text(str(stock or "").strip())
+    if not code or is_inv:
+        return code, "", is_inv
+    name_to_code, _ = _load_stock_meta_cache()
+    code_to_name = {v: k for k, v in name_to_code.items()}
+    return code, code_to_name.get(code, ""), False
+
+
+def get_stock_fundamentals_context(stock: str) -> str:
+    """Tool: live valuation + latest 4 quarters financial report + red-flag checks."""
+    c, nm, is_inv = _resolve_single_stock(stock)
+    if is_inv or not c:
+        return f"未查到有效 A 股标的 `{stock}`，请确认 6 位代码或股票简称。"
+    data = fetch_stock_fundamentals(c)
+    val = data.get("valuation") or {}
+    name = val.get("name") or nm or c
+    lines = [f"【基本面与财务排雷：{c} {name}】"]
+    if val:
+        pe_s = f"{val['pe_dyn']:.1f}x" if val.get("pe_dyn") is not None else "N/A"
+        pb_s = f"{val['pb']:.2f}x" if val.get("pb") is not None else "N/A"
+        tmc = f"{val['total_mktcap_yi']:.1f}亿" if val.get("total_mktcap_yi") is not None else "N/A"
+        fmc = f"{val['float_mktcap_yi']:.1f}亿" if val.get("float_mktcap_yi") is not None else "N/A"
+        roe = f"{val['roe_pct']:.2f}%" if val.get("roe_pct") is not None else "N/A"
+        gm = f"{val['gross_margin_pct']:.1f}%" if val.get("gross_margin_pct") is not None else "N/A"
+        nm_p = f"{val['net_margin_pct']:.1f}%" if val.get("net_margin_pct") is not None else "N/A"
+        debt = f"{val['debt_ratio_pct']:.1f}%" if val.get("debt_ratio_pct") is not None else "N/A"
+        ryoy = f"{val['rev_yoy_pct']:+.1f}%" if val.get("rev_yoy_pct") is not None else "N/A"
+        pyoy = f"{val['profit_yoy_pct']:+.1f}%" if val.get("profit_yoy_pct") is not None else "N/A"
+        lines.append(
+            f"- 估值与市值：总市值 {tmc}｜流通市值 {fmc}｜动态PE {pe_s}｜PB {pb_s}\n"
+            f"- 盈利与偿债：最新报告期营收同比 {ryoy}｜归母净利同比 {pyoy}｜ROE {roe}｜毛利率 {gm}｜净利率 {nm_p}｜资产负债率 {debt}"
+        )
+    flags = data.get("red_flags") or []
+    lines.append(f"- 财务排雷提示：{'🚨 ' + '；'.join(flags) if flags else '✅ 暂未触发高负债/大幅亏损等显著基础财务红线'}")
+    quarters = data.get("quarters") or []
+    if quarters:
+        lines.append("- 近几期财报趋势：")
+        for q in quarters[:4]:
+            r_yi = f"{q['rev_yi']:.2f}亿" if q.get("rev_yi") is not None else "-"
+            ry = f"{q['rev_yoy']:+.1f}%" if q.get("rev_yoy") is not None else "-"
+            np_yi = f"{q['net_profit_yi']:.2f}亿" if q.get("net_profit_yi") is not None else "-"
+            py = f"{q['profit_yoy']:+.1f}%" if q.get("profit_yoy") is not None else "-"
+            roe_s = f"{q['roe']:.2f}%" if q.get("roe") is not None else "-"
+            lines.append(f"  - [{q['report_date']}] 营收 {r_yi}({ry})｜归母净利 {np_yi}({py})｜ROE {roe_s}")
+    return "\n".join(lines)
+
+
+def get_capital_flow_and_lhb_context(stock: str) -> str:
+    """Tool: recent 5-day main capital flow + latest Dragon-Tiger List seat archetype analysis."""
+    c, nm, is_inv = _resolve_single_stock(stock)
+    if is_inv or not c:
+        return f"未查到有效 A 股标的 `{stock}`。"
+    lines = [f"【资金流向与龙虎榜席位画像：{c} {nm}】"]
+
+    flow = fetch_capital_flow(c, days=5)
+    days = flow.get("days") or []
+    if days:
+        lines.append(
+            f"- 近 {len(days)} 个交易日主力净流入合计：{flow['sum_main_yi']:+.2f} 亿（超大单合计 {flow['sum_super_yi']:+.2f} 亿）"
+        )
+        for d in days[-5:]:
+            lines.append(
+                f"  - {d['date']} 收{d['close']}({d['pct']:+.2f}%)｜主力净流入 {d['main_yi']:+.2f}亿(占比{d['main_ratio_pct']:+.1f}%)｜超大单 {d['super_yi']:+.2f}亿"
+            )
+    else:
+        lines.append("- 资金流向：暂未拉取到近 5 日主力资金明细。")
+
+    lhb = fetch_stock_lhb_seats(c)
+    if lhb.get("buys") or lhb.get("sells"):
+        lines.append(f"- 最近龙虎榜 ({lhb['latest_date']})｜席位定性：{lhb['seat_summary']}")
+        if lhb["buys"]:
+            lines.append("  - 买方前五：")
+            for b in lhb["buys"]:
+                lines.append(f"    - {b['tag']} {b['dept']}：买 {b['buy_wan']:.0f}万 / 卖 {b['sell_wan']:.0f}万（净 {b['net_wan']:+.0f}万）")
+        if lhb["sells"]:
+            lines.append("  - 卖方前五：")
+            for se in lhb["sells"]:
+                lines.append(f"    - {se['tag']} {se['dept']}：卖 {se['sell_wan']:.0f}万 / 买 {se['buy_wan']:.0f}万（净 {se['net_wan']:+.0f}万）")
+    else:
+        lines.append("- 龙虎榜：该股近期未上龙虎榜。")
+    return "\n".join(lines)
+
+
+def compare_stocks_context(stocks: list[str]) -> str:
+    """Tool: side-by-side comparison table across 2-5 stocks (short-term + fundamental + flow)."""
+    resolved: list[tuple[str, str]] = []
+    for raw in (stocks or [])[:5]:
+        c, nm, inv = _resolve_single_stock(raw)
+        if c and not inv and all(c != x[0] for x in resolved):
+            resolved.append((c, nm))
+    if len(resolved) < 1:
+        return "未能识别出有效的对比标的，请提供 2-5 只股票代码或简称。"
+
+    wh = DuckDBWarehouse()
+    ops = OpsDB()
+    lines = ["【多股核心维度横向对比】"]
+    for c, nm in resolved:
+        fund = fetch_stock_fundamentals(c)
+        val = fund.get("valuation") or {}
+        flow = fetch_capital_flow(c, days=5)
+        name = val.get("name") or nm or c
+        px = val.get("price")
+        fmc = val.get("float_mktcap_yi")
+        pe = val.get("pe_dyn")
+        pb = val.get("pb")
+        pyoy = val.get("profit_yoy_pct")
+
+        streak_s = "-"
+        reg_s = "-"
+        gain60_s = "-"
+        if wh.has_table("daily_bars") and wh.has_table("index_bars"):
+            bars = wh.query("SELECT * FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 65", [c])
+            if not bars.empty:
+                bars = bars.sort_values("trade_date").reset_index(drop=True)
+                idx_df = wh.query("SELECT trade_date, index_key, close FROM index_bars WHERE trade_date >= ?", [bars["trade_date"].iloc[0]])
+                idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
+                rp = compute_reg_pressure_series(bars, idx_maps)
+                last = rp.iloc[-1]
+                streak_s = f"{int(last['streak_days'])}板"
+                reg_s = f"{last['reg_status']}(剩{last['boards_left']}板)"
+                c0 = rp.iloc[0]["close_raw"] * rp.iloc[0]["adj_factor"]
+                c1 = last["close_raw"] * last["adj_factor"]
+                if c0 > 0:
+                    gain60_s = f"{(c1/c0 - 1)*100:+.1f}%"
+
+        inst_s = "-"
+        if wh.has_table("holders_pit"):
+            h = wh.query("SELECT inst_ratio_pct, free_float_locked_pct FROM holders_pit WHERE code = ? ORDER BY effective_date DESC LIMIT 1", [c])
+            if not h.empty:
+                inst_s = f"机构{float(h['inst_ratio_pct'].iloc[0]):.1f}%/锁{float(h['free_float_locked_pct'].iloc[0]):.0f}%"
+
+        sig_s = "未入选最新作战卡"
+        sig = ops.query_df("SELECT trade_date, capital_score, role, neg_flag FROM daily_signals WHERE code = ? ORDER BY trade_date DESC LIMIT 1", (c,))
+        if not sig.empty:
+            sr = sig.iloc[0]
+            sig_s = f"潜龙分{sr['capital_score']}｜角色{sr['role']}｜负面否决={sr['neg_flag']}"
+
+        lines.append(
+            f"- **{c} {name}**：价 {px or '-'}元｜流通 {f'{fmc:.1f}亿' if fmc else '-'}｜PE {f'{pe:.1f}' if pe else '-'}｜PB {f'{pb:.2f}' if pb else '-'}｜净利同比 {f'{pyoy:+.1f}%' if pyoy is not None else '-'}\n"
+            f"  短线筹码：连板 {streak_s}｜近60日 {gain60_s}｜异动 {reg_s}｜PIT {inst_s}｜近5日主力 {flow['sum_main_yi']:+.2f}亿｜{sig_s}"
+        )
+    return "\n".join(lines)
+
+
+def get_sector_rotation_and_leaders_context(theme_keyword: str = "") -> str:
+    """Tool: analyze last 5 trading days of limit-up theme rotation, persistence & leader ladders."""
+    wh = DuckDBWarehouse()
+    lines = ["【近 5 个交易日主线板块轮动与梯队透视】"]
+    if not wh.has_table("limit_up_pool"):
+        return "本地涨停池表尚未就绪。"
+
+    dates_df = wh.query("SELECT DISTINCT trade_date FROM limit_up_pool ORDER BY trade_date DESC LIMIT 5")
+    if dates_df.empty:
+        return "暂无近期涨停池数据。"
+    recent_dates = sorted(dates_df["trade_date"].tolist())
+    latest_d = recent_dates[-1]
+
+    theme_days: dict[str, list[tuple[str, int, str]]] = {}
+    latest_clustered = pd.DataFrame()
+    latest_summary = pd.DataFrame()
+
+    for d in recent_dates:
+        pool = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [d])
+        if pool.empty:
+            continue
+        cl, sm = cluster_daily_themes(pool)
+        if d == latest_d:
+            latest_clustered = cl
+            latest_summary = sm
+        for _, r in sm.head(8).iterrows():
+            th = str(r["theme"])
+            theme_days.setdefault(th, []).append((d, int(r["theme_cnt"]), str(r["ladder"])))
+
+    if not latest_summary.empty:
+        lines.append(f"- 最新交易日 ({latest_d}) 最强主线梯队：")
+        for _, r in latest_summary.head(8).iterrows():
+            th = str(r["theme"])
+            persist = len(theme_days.get(th, []))
+            sub = latest_clustered[latest_clustered["main_theme"] == th].sort_values(
+                ["boards", "order_amount"], ascending=[False, False]
+            )
+            leaders = "、".join(
+                f"{x['code']}{x['name']}({int(x['boards'])}板)" for _, x in sub.head(4).iterrows()
+            )
+            lines.append(
+                f"  - **{th}**：{int(r['theme_cnt'])}家涨停｜梯队 {r['ladder']}｜近5日上榜 {persist} 天｜核心前排：{leaders}"
+            )
+
+    kw = (theme_keyword or "").strip()
+    if kw and not latest_clustered.empty:
+        hit = latest_clustered[
+            latest_clustered["main_theme"].astype(str).str.contains(re.escape(kw), case=False, na=False)
+            | latest_clustered["raw_reason"].astype(str).str.contains(re.escape(kw), case=False, na=False)
+        ].sort_values(["boards", "order_amount"], ascending=[False, False])
+        if not hit.empty:
+            lines.append(f"- 关键词 `{kw}` 关联涨停股（{latest_d} 共 {len(hit)} 家）：")
+            for _, x in hit.head(8).iterrows():
+                lines.append(
+                    f"  - {x['code']} {x['name']}：{int(x['boards'])}板｜首封 {x['first_time']}｜开板 {x['open_num']}次｜原因：{str(x['raw_reason'])[:60]}"
+                )
+        else:
+            lines.append(f"- 最新交易日涨停池中未直接命中关键词 `{kw}`。")
+    return "\n".join(lines)
+
+
+def search_financial_news_context(keyword: str = "", limit: int = 12) -> str:
+    """Tool: keyword-filtered 7x24 Eastmoney/Sina fast news + local announcements search."""
+    kw = (keyword or "").strip()
+    base_news = get_latest_policy_news_context(limit=24)
+    if not kw:
+        return base_news
+
+    matched_lines = [ln for ln in base_news.splitlines() if kw.lower() in ln.lower()]
+    out = [f"【财经快讯与公告检索：关键词 `{kw}`】"]
+    if matched_lines:
+        out.append("• 7×24 实时快讯命中：")
+        out.extend(matched_lines[:limit])
+    else:
+        out.append("• 最新 7×24 滚动快讯中暂未直接命中该词（以下附最新政策头条供参考）：")
+        out.extend(base_news.splitlines()[1 : min(7, len(base_news.splitlines()))])
+
+    wh = DuckDBWarehouse()
+    if wh.has_table("announcements"):
+        try:
+            ann = wh.query(
+                "SELECT publish_ts, code, title, catalyst_type, is_neg_veto FROM announcements WHERE title LIKE ? OR code = ? ORDER BY publish_ts DESC LIMIT 8",
+                [f"%{kw}%", kw],
+            )
+            if not ann.empty:
+                out.append("• 本地公告库命中：")
+                for _, r in ann.iterrows():
+                    flag = "🚨负面" if int(r["is_neg_veto"]) else str(r["catalyst_type"])
+                    out.append(f"  - [{str(r['publish_ts'])[:10]}] {r['code']} ({flag}) {r['title']}")
+        except Exception as exc:
+            log.warning("Local announcement search failed: %s", exc)
+    return "\n".join(out)
+
+
+def manage_portfolio_and_watchlist_context(
+    action: str,
+    stock: str = "",
+    bucket: str = "SHORT",
+    track: str = "TRACK1_SIM",
+    price: float = 0.0,
+    shares: int = 0,
+    pos_pct: float = 0.10,
+    note: str = "",
+) -> str:
+    """Tool: read/write live or simulated positions and SHORT/LONG watchlists in ops.db."""
+    ops = OpsDB()
+    act = (action or "list_positions").strip().lower()
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    if act == "list_positions":
+        return get_positions_context()
+
+    if act == "list_watchlist":
+        wl = ops.list_watchlist()
+        if wl.empty:
+            return "【自选池】当前为空（可在群里说“把中兴通讯加入长线自选”添加）。"
+        lines = ["【当前自选池】"]
+        for _, r in wl.iterrows():
+            tag = "🔥短线" if r["bucket"] == "SHORT" else "🏛️长线底仓"
+            lines.append(f"- [{tag}] {r['code']} {r['name']}（{r['note'] or '无备注'}）")
+        return "\n".join(lines)
+
+    c, nm, is_inv = _resolve_single_stock(stock)
+    if is_inv or not c:
+        return f"操作失败：未识别到有效 A 股代码 `{stock}`。"
+
+    if act == "add_watchlist":
+        b = "LONG" if str(bucket).upper() in ("LONG", "长线", "底仓") else "SHORT"
+        ops.upsert_watchlist(c, name=nm, bucket=b, note=note)
+        return f"✅ 已加入自选池：[{ '🏛️长线底仓' if b == 'LONG' else '🔥短线' }] `{c} {nm}`（备注：{note or '无'}）。"
+
+    if act == "remove_watchlist":
+        ops.remove_watchlist(c)
+        return f"🗑️ 已将 `{c} {nm}` 移出自选池。"
+
+    if act == "open_position":
+        if price <= 0:
+            return f"建仓记录失败：请提供有效的买入价格（当前 price={price}）。"
+        ops.execute(
+            """
+            INSERT INTO positions (code, name, track, entry_date, entry_price, shares, pos_pct, status, updated_at)
+            VALUES (?,?,?,?,?,?,?,'OPEN',?)
+            """,
+            (c, nm, track or "TRACK1_SIM", today, float(price), int(shares), float(pos_pct or 0.10), now_s),
+        )
+        return f"✅ 已记录开仓：`{c} {nm}`｜轨道 `{track or 'TRACK1_SIM'}`｜成本 `{price:.2f}` 元｜股数 `{int(shares)}`｜仓位 `{float(pos_pct or 0.10)*100:.0f}%`。"
+
+    if act == "close_position":
+        if price <= 0:
+            return f"平仓记录失败：请提供有效的卖出价格（当前 price={price}）。"
+        open_pos = ops.query_df(
+            "SELECT * FROM positions WHERE code = ? AND status = 'OPEN' ORDER BY pos_id DESC LIMIT 1",
+            (c,),
+        )
+        if open_pos.empty:
+            return f"未找到 `{c} {nm}` 的 OPEN 持仓记录。"
+        pid = int(open_pos["pos_id"].iloc[0])
+        entry_px = float(open_pos["entry_price"].iloc[0])
+        pnl_pct = ((float(price) / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
+        ops.execute(
+            """
+            UPDATE positions
+            SET status = 'CLOSED', exit_date = ?, exit_price = ?, exit_reason = ?, pnl_pct = ?, updated_at = ?
+            WHERE pos_id = ?
+            """,
+            (today, float(price), note or "飞书指令平仓", pnl_pct, now_s, pid),
+        )
+        return f"✅ 已记录平仓：`{c} {nm}`｜成本 `{entry_px:.2f}` → 卖出 `{price:.2f}`｜盈亏 `{pnl_pct:+.2f}%`（原因：{note or '手动平仓'}）。"
+
+    return f"不支持的 portfolio action: `{act}`。"
+
+
+# OpenAI-compatible Function Calling schemas for DeepSeek-V4.1
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_market_regime_and_breadth",
+            "description": "获取当前A股全市场涨跌广度、成交额、领涨领跌行业、S0-S3短线情绪周期状态机及最近涨停主线题材。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_action_card",
+            "description": "获取makemerich系统最新筛选出的潜龙分作战卡候选股票、PIT机构占比、负面公告一票否决原因、明日09:25有效竞价区间及已发生的竞价定盘结果。只要用户问筛选股票、潜龙股、作战卡、明日能不能进，必须调用此工具。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_stock_xray",
+            "description": "对单只A股进行短线筹码与情绪深度X光诊断：盘口、连板、60日涨幅、监管严重异动剩余板数、主题材身位、PIT机构/大股东锁定比例、近期正负面公告。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "stock": {"type": "string", "description": "6位A股代码或股票简称，如 002651 或 利君股份 或 中兴通讯"}
+                },
+                "required": ["stock"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_stocks",
+            "description": "横向对比2至5只股票的股价、流通市值、PE/PB、净利增速、连板高度、异动安全垫、PIT筹码与近5日主力资金流向。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "stocks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "2到5只股票的代码或简称列表",
+                    }
+                },
+                "required": ["stocks"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_stock_fundamentals",
+            "description": "获取单只股票的基本面估值（PE/PB/总市值/流通市值）、近4期财报营收与净利同比增速、ROE、毛利率、资产负债率及基础财务排雷红线。评估长线底仓或基本面逻辑时必须调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "stock": {"type": "string", "description": "6位A股代码或股票简称"}
+                },
+                "required": ["stock"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_capital_flow_and_lhb",
+            "description": "获取单只股票近5日主力/超大单资金净流向，以及最近龙虎榜买卖前五席位画像（识别机构、北向、知名游资、量化高频与拉萨散户团）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "stock": {"type": "string", "description": "6位A股代码或股票简称"}
+                },
+                "required": ["stock"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_sector_rotation_and_leaders",
+            "description": "获取近5个交易日A股最强涨停主线板块轮动、持续天数、梯队高度及核心前排龙头个股。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "theme_keyword": {"type": "string", "description": "可选，指定查询某个题材关键词如 半导体、算力、机器人；留空返回全部最强主线"}
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_financial_news",
+            "description": "查询最新7x24小时财经与政策快讯，支持按股票/行业/政策关键词过滤并联合检索本地公告库。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string", "description": "检索关键词，如 央行、半导体、中兴通讯；留空返回最新重要政策快讯"},
+                    "limit": {"type": "integer", "description": "返回条数，默认12"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_portfolio_and_watchlist",
+            "description": "查询或记录用户的实盘/模拟盘持仓（含MA5退出纪律检查）以及短线/长线自选池。仅当用户明确要求查持仓、查自选、加自选、删自选、记录买入或卖出时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_positions", "list_watchlist", "add_watchlist", "remove_watchlist", "open_position", "close_position"],
+                    },
+                    "stock": {"type": "string", "description": "股票代码或简称（写操作必填）"},
+                    "bucket": {"type": "string", "enum": ["SHORT", "LONG"], "description": "自选池分类：SHORT(短线情绪) 或 LONG(长线底仓)"},
+                    "track": {"type": "string", "description": "持仓轨道，如 TRACK1_SIM(短线模拟盘) 或 LONG_CORE(长线底仓)"},
+                    "price": {"type": "number", "description": "买入或卖出成交价"},
+                    "shares": {"type": "integer", "description": "买入股数"},
+                    "pos_pct": {"type": "number", "description": "仓位占比(0-1)，默认0.10"},
+                    "note": {"type": "string", "description": "备注或买卖理由"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_stock_knowledge",
+            "description": "检索内置A股专业投研知识库（交易微结构与集合竞价规则、短线情绪周期与龙虎榜席位博弈、基本面估值与排雷红线、makemerich七年实证铁律）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "要查阅的专业主题关键词，如 集合竞价、严重异动、情绪高潮、龙虎榜量化、长线估值排雷、封单陷阱"}
+                },
+                "required": ["topic"],
+            },
+        },
+    },
+]
+
+
+def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str:
+    """Safe dispatcher executing any registered quant tool and returning bounded text."""
+    args = arguments or {}
+    try:
+        if name == "get_market_regime_and_breadth":
+            res = get_realtime_market_context()
+        elif name == "get_action_card":
+            res = get_action_card_and_auction_context()
+        elif name == "get_stock_xray":
+            stock = str(args.get("stock") or "")
+            c, _, inv = _resolve_single_stock(stock)
+            if inv or not c:
+                res = f"未查到有效 A 股标的 `{stock}`（可能为退市股、指数或输错代码）。"
+            else:
+                res = get_stock_xray_context(c)
+        elif name == "compare_stocks":
+            res = compare_stocks_context(list(args.get("stocks") or []))
+        elif name == "get_stock_fundamentals":
+            res = get_stock_fundamentals_context(str(args.get("stock") or ""))
+        elif name == "get_capital_flow_and_lhb":
+            res = get_capital_flow_and_lhb_context(str(args.get("stock") or ""))
+        elif name == "get_sector_rotation_and_leaders":
+            res = get_sector_rotation_and_leaders_context(str(args.get("theme_keyword") or ""))
+        elif name == "search_financial_news":
+            res = search_financial_news_context(str(args.get("keyword") or ""), int(args.get("limit") or 12))
+        elif name == "manage_portfolio_and_watchlist":
+            res = manage_portfolio_and_watchlist_context(
+                action=str(args.get("action") or "list_positions"),
+                stock=str(args.get("stock") or ""),
+                bucket=str(args.get("bucket") or "SHORT"),
+                track=str(args.get("track") or "TRACK1_SIM"),
+                price=float(args.get("price") or 0.0),
+                shares=int(args.get("shares") or 0),
+                pos_pct=float(args.get("pos_pct") or 0.10),
+                note=str(args.get("note") or ""),
+            )
+        elif name == "query_stock_knowledge":
+            res = query_stock_knowledge(str(args.get("topic") or ""))
+        else:
+            res = f"未知工具 `{name}`"
+    except Exception as exc:
+        log.warning("Tool %s(%s) failed: %s", name, args, exc)
+        res = f"工具 `{name}` 调用暂时异常：{exc}"
+    return str(res)[:4500]
+

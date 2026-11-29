@@ -1,0 +1,670 @@
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
+import os
+import re
+import threading
+import time
+from typing import Any
+
+from dotenv import load_dotenv
+import lark_oapi as lark
+from lark_oapi.api.im.v1 import (
+    P2ImMessageReceiveV1,
+    PatchMessageRequest,
+    PatchMessageRequestBody,
+    ReplyMessageRequest,
+    ReplyMessageRequestBody,
+)
+
+from src.bot.memory_manager import (
+    build_memory_prompt_block,
+    format_memories_for_user,
+    get_working_memory_context,
+    manual_add_memory,
+    manual_forget_memory,
+    run_memory_consolidation,
+    schedule_background_memory_tasks,
+)
+from src.bot.quant_tools import (
+    TOOL_SCHEMAS,
+    execute_tool_call,
+    get_action_card_and_auction_context,
+    get_latest_policy_news_context,
+    get_market_clock_banner,
+    get_realtime_market_context,
+    resolve_stock_code_from_text,
+)
+from src.infra.config import get_warehouse_dir
+from src.infra.http_client import build_session
+from src.infra.logger import get_logger
+from src.infra.notifier import build_feishu_card_v2
+from src.infra.storage import OpsDB
+from src.jobs.job_auction_0925 import run_auction_0925
+from src.jobs.job_evening_enrich import run_evening_enrich
+from src.jobs.job_post_close import run_post_close
+from src.jobs.job_pre_market import run_pre_market
+
+load_dotenv()
+log = get_logger("bot.feishu_ai_bot")
+
+BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（深度集成在 makemerich v2 量化与投研平台中）。
+
+【核心工作流：先调工具查真数据，绝不凭记忆编造】
+- 你拥有 10 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、个股X光、多股横向对比、基本面财务排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选管理、A股投研知识库）。
+- **任何涉及股票行情、筛选名单、连板高度、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
+- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 可同时并行调 `get_stock_xray` + `get_capital_flow_and_lhb`（若涉及长线/估值/排雷再加 `get_stock_fundamentals`）；问筛选出的潜龙股/作战卡/下周能不能进 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问专业规则/战法/估值方法 → 可调 `query_stock_knowledge`。
+
+【核心投研纪律】
+1. **绝对忠实于真实时钟与实证数据**：
+   - 严格以【当前真实时间】为准：周末/休市/盘前绝不能把上个交易日说成“今日1板”或实时成交，必须明确写成“上个交易日/周五”；绝不能编造“下个交易日竞价已发生”。
+   - 严格核对财报数字趋势方向（如净利同比 `-46.6% → -23.7%` 属于**降幅收窄**，严禁误写成“降幅扩大”！）。
+   - 凡系统作战卡已给出的 `09:25 有效竞价价格区间` 与 `竞价额区间`，必须原样引用作基准锚点；若你给出更严格的个人风控子区间，须明示“（加严参考）”，绝不可前后轮次自相矛盾。
+   - 严格尊重 makemerich 7 年实证结论：高封单比（>=5%）可买子集是逆向选择陷阱；机械 T+1 开盘盲买为负期望，必须结合 09:25 竞价门槛与 09:30–10:30 分时承接确认。
+2. **贴合用户的双轨交易定位**：
+   - **短线主轨（默认优先级最高）**：用户当前资金偏小、以小博大，分析短线标的时重点落脚在 **情绪周期位置 + 主线身位 + 筹码结构/龙虎榜席位 + 监管异动空间 + 精确次日买卖点与风控止损**；
+   - **长线底仓副轨**：当用户探讨中长线/底仓标的时，切换至 **估值安全边际 + 财报增速与排雷 + 资金趋势 + 分批建仓位**，明确区分于短线止损规则。
+3. **移动端飞书极致可读性（严格遵守字数与表格红线！）**：
+   - **自选/持仓增删查类操作**：只做精准确认与简明状态汇报，严格控制在 **180 字以内**，**不要擅自额外调用基本面工具写千字研报**，也不要反复推销用户加其他无关自选股！
+   - **常规单票/大盘/作战卡分析**：严格控制在 **450–750 字**；多股对比或教学 **≤ 900 字**；严禁写 1,500+ 字的“小作文墙”。
+   - **移动端表格红线**：飞书手机窄屏下，Markdown 表格**绝对不超过 3 列**（每格尽量简短）；超过 3 个维度请改用“分标的短句清单”展示，不要在标题里套粗体。
+   - 只要用户问**“能不能进 / 能不能买 / 筛选出来的票怎么操作”**，逐票先给明确裁决标签（`❌ 不能进` / `🟡 有条件轻仓试错` / `🟢 重点盯盘`）+ 精确价位区间 + 放弃红线 + 仓位与止损。"""
+
+_SEEN_MSG_IDS: deque[str] = deque(maxlen=500)
+_SEEN_LOCK = threading.Lock()
+_JOB_EXEC_LOCK = threading.Lock()
+_WORKER_POOL = ThreadPoolExecutor(max_workers=6)
+_TOOL_POOL = ThreadPoolExecutor(max_workers=6)
+
+AVAILABLE_LLM_MODELS = [
+    "deepseek-v4-1-flash-261017",
+    "deepseek-v4-1-flash-economy-261017",
+]
+
+EXACT_AUCTION_CMDS = {"/run_auction", "立刻拉竞价", "手动拉竞价"}
+EXACT_POSTCLOSE_CMDS = {"/run_post_close", "立刻跑盘后", "立刻跑盘后更新"}
+
+_FOOTER_RE = re.compile(r"\n+---\n\*🤖[^\n]*\*\s*$")
+
+
+def get_active_llm_model() -> str:
+    """Resolve active LLM model: UI ops.db override -> .env LLM_MODEL -> default standard flash."""
+    try:
+        saved = OpsDB().get_setting("llm_model", "").strip()
+        if saved:
+            return saved
+    except Exception:
+        pass
+    return (os.getenv("LLM_MODEL") or AVAILABLE_LLM_MODELS[0]).strip()
+
+
+def _is_admin_sender(sender_open_id: str | None) -> bool:
+    raw = (os.getenv("FEISHU_ADMIN_OPEN_IDS") or "").strip()
+    if not raw:
+        return True
+    allowed = {x.strip() for x in raw.split(",") if x.strip()}
+    return bool(sender_open_id and sender_open_id in allowed)
+
+
+def _strip_footer(text: str) -> str:
+    return _FOOTER_RE.sub("", text or "").strip()
+
+
+def _choose_card_title(called_tools: list[str], user_query: str) -> str:
+    q = (user_query or "").strip()
+    s = set(called_tools)
+    if any(k in q for k in ("记住", "记忆", "了解我", "画像")):
+        return "🧠 记忆与交易画像"
+    if any(k in q for k in ("分配", "仓位规划", "资金分配", "怎么配")):
+        return "💼 资金与双轨仓位规划"
+    if any(k in q for k in ("什么是", "怎么看", "教我", "区别", "原理")) and "query_stock_knowledge" in s:
+        return "📚 A股实战规则与实操教学"
+    if "manage_portfolio_and_watchlist" in s and len(s) == 1:
+        return "🛡️ 持仓与自选管家"
+    if "compare_stocks" in s or ("对比" in q and ("和" in q or "与" in q or "还是" in q)):
+        return "⚖️ 多股横向深度对比"
+    if "get_action_card" in s:
+        return "🎯 筛选标的研判与进场条件"
+    if "get_stock_fundamentals" in s and "get_stock_xray" not in s:
+        return "📑 基本面与估值排雷研判"
+    if "get_stock_xray" in s or "get_capital_flow_and_lhb" in s:
+        c, inv = resolve_stock_code_from_text(user_query)
+        return f"🔍 个股深度诊断 · {c}" if (c and not inv) else "🔍 个股深度诊断"
+    if "get_sector_rotation_and_leaders" in s:
+        return "🔥 主线板块轮动与龙头梯队"
+    if "search_financial_news" in s:
+        return "📰 政策消息面与趋势推演"
+    if "get_market_regime_and_breadth" in s:
+        return "📊 大盘情绪与周期研判"
+    if "query_stock_knowledge" in s:
+        return "📚 A股投研知识与方法论"
+    return "🤖 AI 量化投研回复"
+
+
+def call_llm(
+    user_query: str,
+    grounded_context: str,
+    chat_history: list[dict[str, str]] | None = None,
+) -> tuple[str, str]:
+    """Legacy/fallback direct chat completion (without tool calling)."""
+    api_key = (os.getenv("LLM_API_KEY") or "").strip()
+    base_url = (os.getenv("LLM_BASE_URL") or "https://ark.cn-beijing.volces.com/api/v3").rstrip("/")
+    model = get_active_llm_model()
+    if not api_key:
+        return (
+            "⚠️ `.env` 中尚未填写 `LLM_API_KEY`，以下直接返回本地量化系统实时数据：\n\n" + grounded_context[:3200],
+            model,
+        )
+    messages: list[dict[str, Any]] = [{"role": "system", "content": BASE_SYSTEM_PROMPT}]
+    for turn in (chat_history or [])[-8:]:
+        role = turn.get("role")
+        content = _strip_footer(str(turn.get("content") or ""))
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:1600]})
+    messages.append(
+        {
+            "role": "user",
+            "content": f"【本轮用户提问】\n{user_query}\n\n【本轮核验数据】\n{grounded_context}",
+        }
+    )
+    try:
+        with build_session({"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}) as s:
+            resp = s.post(
+                f"{base_url}/chat/completions",
+                json={"model": model, "temperature": 0.3, "max_tokens": 4096, "messages": messages},
+                timeout=55,
+            )
+            resp.raise_for_status()
+            j = resp.json()
+        content = str(j["choices"][0]["message"].get("content") or "").replace("\ufffd", "").strip()
+        return f"{content}\n\n---\n*🤖 当前模型：`{model}`*", model
+    except Exception as exc:
+        log.warning("Fallback LLM call failed (%s): %s", model, exc)
+        return f"⚠️ 大模型接口暂时繁忙，以下返回核验数据：\n\n{grounded_context[:3200]}", model
+
+
+def call_agent_with_tools(
+    user_query: str,
+    clock_banner: str,
+    memory_block: str,
+    session_summary: str,
+    recent_history: list[dict[str, str]],
+    max_tool_rounds: int = 3,
+) -> tuple[str, str, list[str], str]:
+    """Native OpenAI/Volcano-Ark Function Calling Agent Loop.
+    Returns (clean_reply_without_footer, used_model, called_tools_list, tool_audit_transcript).
+    """
+    api_key = (os.getenv("LLM_API_KEY") or "").strip()
+    base_url = (os.getenv("LLM_BASE_URL") or "https://ark.cn-beijing.volces.com/api/v3").rstrip("/")
+    model = get_active_llm_model()
+
+    if not api_key:
+        fallback_data = "\n\n".join([clock_banner, get_realtime_market_context(), get_action_card_and_auction_context()])
+        return f"⚠️ `.env` 中尚未填写 `LLM_API_KEY`，以下返回本地量化核验数据：\n\n{fallback_data[:3200]}", model, [], fallback_data
+
+    sys_parts = [BASE_SYSTEM_PROMPT, "\n" + clock_banner]
+    if memory_block:
+        sys_parts.append("\n" + memory_block)
+    if session_summary:
+        sys_parts.append(f"\n【L1 本会话早期对话压缩摘要】\n{session_summary}")
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": "\n".join(sys_parts)}]
+    for turn in recent_history[-8:]:
+        role = turn.get("role")
+        content = _strip_footer(str(turn.get("content") or ""))
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:1600]})
+    messages.append({"role": "user", "content": user_query})
+
+    url = f"{base_url}/chat/completions"
+    called_tools: list[str] = []
+    audit_chunks: list[str] = [clock_banner]
+    if memory_block:
+        audit_chunks.append(memory_block)
+
+    try:
+        with build_session({"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}) as s:
+            for round_idx in range(max_tool_rounds + 1):
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "temperature": 0.25,
+                    "max_tokens": 4096,
+                    "messages": messages,
+                }
+                # Allow tool calls during first max_tool_rounds; force final synthesis on last round
+                if round_idx < max_tool_rounds:
+                    payload["tools"] = TOOL_SCHEMAS
+                    payload["tool_choice"] = "auto"
+
+                resp = s.post(url, json=payload, timeout=60)
+                if resp.status_code in (400, 422) and round_idx == 0:
+                    # Graceful fallback if an endpoint doesn't support `tools`
+                    log.warning("Endpoint returned %d with tools; falling back to grounded single-shot", resp.status_code)
+                    grounded = "\n\n".join(
+                        [clock_banner, memory_block, get_realtime_market_context(), get_action_card_and_auction_context(), get_latest_policy_news_context(10)]
+                    )
+                    fb_reply, fb_model = call_llm(user_query, grounded, chat_history=recent_history)
+                    return _strip_footer(fb_reply), fb_model, ["fallback_grounded"], grounded
+
+                resp.raise_for_status()
+                j = resp.json()
+                choice = j["choices"][0]
+                msg = choice["message"]
+                finish_reason = choice.get("finish_reason")
+                tool_calls = msg.get("tool_calls") or []
+
+                if tool_calls and round_idx < max_tool_rounds:
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": msg.get("content") or "",
+                            "tool_calls": tool_calls,
+                        }
+                    )
+                    parsed_calls: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+                    for tc in tool_calls:
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments") or "{}"
+                        try:
+                            t_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                        except Exception:
+                            t_args = {}
+                        log.info("Agent tool call [round %d]: %s(%s)", round_idx + 1, t_name, t_args)
+                        parsed_calls.append((tc, t_name, t_args))
+
+                    has_write = any(tn == "manage_portfolio_and_watchlist" for _, tn, _ in parsed_calls)
+                    if len(parsed_calls) > 1 and not has_write:
+                        # Parallel execution cuts multi-tool latency by 40-60%!
+                        futs = [_TOOL_POOL.submit(execute_tool_call, tn, ta) for _, tn, ta in parsed_calls]
+                        results = []
+                        for fut, (_, tn, _) in zip(futs, parsed_calls):
+                            try:
+                                results.append(fut.result(timeout=18))
+                            except Exception as exc:
+                                results.append(f"工具 `{tn}` 超时或异常：{exc}")
+                    else:
+                        results = [execute_tool_call(tn, ta) for _, tn, ta in parsed_calls]
+
+                    for (tc, t_name, t_args), t_result in zip(parsed_calls, results):
+                        called_tools.append(t_name)
+                        audit_chunks.append(f"[TOOL:{t_name} {json.dumps(t_args, ensure_ascii=False)}]\n{t_result}")
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.get("id") or f"call_{round_idx}_{t_name}",
+                                "name": t_name,
+                                "content": t_result,
+                            }
+                        )
+                    continue
+
+                # Final answer produced
+                if finish_reason == "length":
+                    log.warning("Agent output hit max_tokens limit (model=%s, usage=%s)", model, j.get("usage"))
+                content = str(msg.get("content") or "").replace("\ufffd", "").strip()
+                if finish_reason == "length":
+                    content += "\n\n*(提示：回答较长已触及单次输出上限，可追问继续展开)*"
+                return content, model, called_tools, "\n\n".join(audit_chunks)
+    except Exception as exc:
+        log.warning("Agent tool loop failed (model=%s): %s", model, exc)
+        fallback_ctx = "\n\n".join(audit_chunks)
+        return f"⚠️ 大模型接口暂时繁忙（{exc}），以下返回已核验的本地数据：\n\n{fallback_ctx[:3200]}", model, called_tools, fallback_ctx
+
+    return "未能生成有效回复，请稍后重试。", model, called_tools, "\n\n".join(audit_chunks)
+
+
+def route_and_answer(
+    user_text: str,
+    sender_open_id: str | None = None,
+    chat_id: str | None = None,
+    persist_history: bool = True,
+    run_bg_memory: bool = True,
+) -> tuple[str, str]:
+    """Intelligent Feishu AI Quant Assistant entry point:
+    1. Exact admin/memory commands
+    2. Three-tier memory injection (L1 summary + recent, L2 Core Profile, L3 ranked long-term)
+    3. DeepSeek-V4.1 Native Function Calling Tool-Use loop
+    4. Audit persistence + async economy-LLM memory write-gate & session compression
+    """
+    q = re.sub(r"@_user_\d+", "", user_text).strip()
+    ops = OpsDB()
+
+    # --- Memory & Session Management Commands ---
+    if q in ("/clear", "清空记忆", "重置对话"):
+        if chat_id:
+            ops.execute("DELETE FROM bot_chat_history WHERE chat_id = ?", (chat_id,))
+            ops.execute("DELETE FROM bot_session_summary WHERE chat_id = ?", (chat_id,))
+        return (
+            "🧹 已清空当前会话短期记忆",
+            "本群 L1 短期对话上下文已重置（你的 **L2 长期交易画像、自选池和复盘教训** 已安全保留；如需查看发 `查看记忆`）。",
+        )
+
+    if q in ("清空全部记忆", "/clear_all"):
+        if chat_id:
+            ops.execute("DELETE FROM bot_chat_history WHERE chat_id = ?", (chat_id,))
+            ops.execute("DELETE FROM bot_session_summary WHERE chat_id = ?", (chat_id,))
+        ops.execute("UPDATE bot_memory_items SET status = 'archived' WHERE status = 'active' AND source != 'seed'")
+        return "🧹 已重置短期与非种子长期记忆", "已归档历史自动提取的长期记忆，保留基础核心配置；可随时发 `查看记忆` 确认。"
+
+    if q in ("查看记忆", "我的记忆", "/memory", "记忆"):
+        return "🧠 助理三层记忆清单", format_memories_for_user(chat_id=chat_id, ops=ops)
+
+    if q in ("整理记忆", "清洗记忆", "/consolidate"):
+        res = run_memory_consolidation(ops=ops)
+        return (
+            "🧼 记忆清洗整理完成",
+            f"已完成一轮记忆筛选与衰减清理：硬到期归档 `{res['expired']}` 条｜衰减归档 `{res['decayed']}` 条｜冗余合并 `{res['merged']}` 条。\n发送 `查看记忆` 可核对最新清单。",
+        )
+
+    if re.match(r"^(请)?(帮我)?记住[：:\s]+", q):
+        _, msg = manual_add_memory(q, ops=ops)
+        return "📌 已更新长期记忆", msg
+
+    if re.match(r"^(请)?(帮我)?(忘掉|忘记|删除记忆)[：:\s#]+", q):
+        msg = manual_forget_memory(q, ops=ops)
+        return "🗑️ 记忆删除结果", msg
+
+    if not q or q in ("帮助", "help", "菜单", "你能做什么"):
+        help_md = (
+            "**我是你的专属 A 股 AI 投研助理（已升级自主工具编排 + 三层记忆清洗系统）：**\n"
+            "1. **短线情绪与潜龙作战卡**：`筛选出来的潜龙股下周能不能进` / `今天主线板块和龙头是谁`\n"
+            "2. **个股全方位穿透**：`分析 002651` / `查一下冰山冷热龙虎榜席位` / `中兴通讯适不适合做长线底仓`\n"
+            "3. **多股横向对比**：`对比一下皖通科技和利君股份谁更值得关注`\n"
+            "4. **一句话管持仓与自选**：`把中兴通讯加入长线自选` / `模拟盘 6.72 买了 2000 股皖通科技` / `查持仓`\n"
+            "5. **专业知识与政策推演**：`分析最新政策对周一的影响` / `怎么识别龙虎榜里的量化一日游席位`\n"
+            "6. **记忆透明管理**：`查看记忆` ｜ `记住：我总资金15万` ｜ `忘掉 3` ｜ `整理记忆` ｜ `清空记忆`\n"
+            "7. **管理员运维指令**：`立刻拉竞价` ｜ `立刻跑盘后`"
+        )
+        return "🤖 makemerich AI 投研助理 · 能力菜单", help_md
+
+    # --- Strict Exact Remote Execution Commands ---
+    if q in EXACT_AUCTION_CMDS:
+        if not _is_admin_sender(sender_open_id):
+            return "🔒 无权限", "远程写库指令仅限管理员（`.env` 中 `FEISHU_ADMIN_OPEN_IDS`）执行。"
+        if datetime.now().weekday() >= 5:
+            return "⏸️ 周末休市保护", "当前为周末休市，已禁止写入虚拟竞价记录以免污染 `ops.db`。"
+        if not _JOB_EXEC_LOCK.acquire(blocking=False):
+            return "⏳ 任务执行中", "后台已有写库任务正在运行，请稍后再试。"
+        try:
+            wl = run_pre_market()
+            res = run_auction_0925()
+            return (
+                "⚡ 已远程执行 09:25 竞价定盘",
+                f"监控白名单 `{wl.get('watchlist', 0)}` 票，耗时 `{res.get('elapsed', 0):.2f}s`：✅ GO=`{res.get('go', 0)}` ｜ ❌ PASS=`{res.get('pass', 0)}`。",
+            )
+        finally:
+            _JOB_EXEC_LOCK.release()
+
+    if q in EXACT_POSTCLOSE_CMDS:
+        if not _is_admin_sender(sender_open_id):
+            return "🔒 无权限", "远程写库指令仅限管理员执行。"
+        now = datetime.now()
+        if now.weekday() < 5 and "09:15" <= now.strftime("%H:%M") <= "15:02":
+            return "⏸️ 盘中保护拦截", "当前处于交易时段（09:15–15:02），禁止盘中把盘口价当收盘价写入日线数仓，请 15:05 后再执行。"
+        if not _JOB_EXEC_LOCK.acquire(blocking=False):
+            return "⏳ 任务执行中", "后台已有写库任务正在运行，请稍后再试。"
+        try:
+            r1 = run_post_close()
+            r2 = run_evening_enrich(r1["trade_date"])
+            return (
+                "📦 已远程完成每日盘后增量更新",
+                f"交易日 `{r1['trade_date']}`｜情绪状态 `{r1['regime']}`｜作战卡 `{r1['candidates']}` 只｜龙虎榜 `{r2['lhb']}` 只｜晚间负面否决 `{r2['vetoed']}` 只。",
+            )
+        finally:
+            _JOB_EXEC_LOCK.release()
+
+    # Fast check for obviously invalid 6-digit stock code (skip round money like 100000/500000 & dates 202611)
+    m_code = re.search(r"(?<![\d.])(\d{6})(?!\d|\s*(?:元|块|股|万|亿))", q)
+    if m_code:
+        raw6 = m_code.group(1)
+        is_round_money = raw6.endswith("0000") and raw6[0] in "123456789"
+        is_yyyymm = raw6.startswith(("202", "201")) and 1 <= int(raw6[4:6]) <= 12
+        if not is_round_money and not is_yyyymm:
+            code_chk, is_inv = resolve_stock_code_from_text(raw6)
+            if is_inv and code_chk:
+                return (
+                    f"❓ 未查到股票代码 {code_chk}",
+                    f"本地 A 股全市场标的库中未找到代码 **`{code_chk}`**（可能为退市股、指数代码或输错代码）。请核对 6 位 A 股代码或直接输入股票简称（如 `分析 利君股份`）。",
+                )
+
+    # --- Assemble Three-Tier Memory Context ---
+    session_summary, recent_history = get_working_memory_context(chat_id, keep_recent_msgs=8, ops=ops)
+    mentioned_codes = re.findall(r"\b\d{6}\b", q)
+    c_named, c_inv = resolve_stock_code_from_text(q)
+    if c_named and not c_inv and c_named not in mentioned_codes:
+        mentioned_codes.append(c_named)
+    memory_block = build_memory_prompt_block(user_query=q, mentioned_codes=mentioned_codes, ops=ops)
+    clock_banner = get_market_clock_banner()
+
+    # --- Run Native Function Calling Agent Loop ---
+    clean_reply, used_model, called_tools, audit_log = call_agent_with_tools(
+        user_query=q,
+        clock_banner=clock_banner,
+        memory_block=memory_block,
+        session_summary=session_summary,
+        recent_history=recent_history,
+        max_tool_rounds=3,
+    )
+
+    title = _choose_card_title(called_tools, q)
+    unique_tools = list(dict.fromkeys(called_tools))
+    tools_badge = f" ｜ 🛠️ 工具：`{', '.join(unique_tools)}`" if unique_tools else ""
+    display_reply = f"{clean_reply}\n\n---\n*🤖 模型：`{used_model}`{tools_badge}*"
+
+    # Persist clean assistant content (without footer!) so LLM never duplicates footers on multi-turn!
+    if persist_history and chat_id:
+        ops.append_chat_turn(chat_id, "user", q, tool_context=audit_log, model=used_model)
+        ops.append_chat_turn(chat_id, "assistant", clean_reply, tool_context="", model=used_model)
+        if run_bg_memory:
+            schedule_background_memory_tasks(chat_id, q, clean_reply)
+
+    return title, display_reply
+
+
+def _acquire_single_instance_lock() -> object | None:
+    """Prevent duplicate Feishu WebSocket bots from colliding on the same machine."""
+    lock_path = get_warehouse_dir() / ".feishu_bot.lock"
+    f = open(lock_path, "w", encoding="utf-8")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        f.write(f"{os.getpid()}\n")
+        f.flush()
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+class FeishuAIBotRunner:
+    def __init__(self, app_id: str, app_secret: str):
+        self.app_id = app_id
+        self.app_secret = app_secret
+        self.api_client = (
+            lark.Client.builder()
+            .app_id(app_id)
+            .app_secret(app_secret)
+            .log_level(lark.LogLevel.INFO)
+            .build()
+        )
+
+    def _reply_card(self, message_id: str, title: str, markdown_body: str, header_color: str = "blue") -> str | None:
+        """Reply with Feishu Card JSON 2.0 (auto-fallback to Card 1.0) and return reply message_id."""
+        card = build_feishu_card_v2(title, markdown_body, header_color=header_color)
+        req = (
+            ReplyMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(
+                ReplyMessageRequestBody.builder()
+                .msg_type("interactive")
+                .content(json.dumps(card, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        resp = self.api_client.im.v1.message.reply(req)
+        if resp.success():
+            return getattr(getattr(resp, "data", None), "message_id", None)
+
+        log.warning("Card v2 reply failed (code=%s msg=%s), falling back to Card v1", resp.code, resp.msg)
+        fallback_md = re.sub(r"^#{1,6}\s+(.+)$", r"**\1**", markdown_body, flags=re.MULTILINE)
+        card_v1 = {
+            "config": {"wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": header_color},
+            "elements": [{"tag": "markdown", "content": fallback_md[:3800]}],
+        }
+        req_v1 = (
+            ReplyMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(
+                ReplyMessageRequestBody.builder()
+                .msg_type("interactive")
+                .content(json.dumps(card_v1, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        resp2 = self.api_client.im.v1.message.reply(req_v1)
+        if not resp2.success():
+            log.error("Failed to reply Feishu message (v1 fallback): code=%s msg=%s", resp2.code, resp2.msg)
+            return None
+        return getattr(getattr(resp2, "data", None), "message_id", None)
+
+    def _patch_card(self, reply_msg_id: str, title: str, markdown_body: str, header_color: str = "blue") -> bool:
+        """Update an existing placeholder Feishu card in-place via PATCH."""
+        card = build_feishu_card_v2(title, markdown_body, header_color=header_color)
+        req = (
+            PatchMessageRequest.builder()
+            .message_id(reply_msg_id)
+            .request_body(
+                PatchMessageRequestBody.builder()
+                .content(json.dumps(card, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        resp = self.api_client.im.v1.message.patch(req)
+        if not resp.success():
+            log.warning("Patch card failed (code=%s msg=%s)", resp.code, resp.msg)
+            return False
+        return True
+
+    def _is_instant_local_command(self, text: str) -> bool:
+        q = re.sub(r"@_user_\d+", "", text).strip()
+        if not q or q in (
+            "/clear", "清空记忆", "重置对话", "清空全部记忆", "/clear_all",
+            "查看记忆", "我的记忆", "/memory", "记忆", "帮助", "help", "菜单", "你能做什么",
+        ):
+            return True
+        return bool(re.match(r"^(请)?(帮我)?(记住|忘掉|忘记|删除记忆)[：:\s#]+", q))
+
+    def _handle_async(self, message_id: str, text: str, sender_open_id: str | None, chat_id: str | None) -> None:
+        placeholder_id: str | None = None
+        try:
+            # Instant 200ms placeholder card so users never feel a 15-30s silent freeze!
+            if not self._is_instant_local_command(text):
+                placeholder_id = self._reply_card(
+                    message_id,
+                    "⏳ 正在调取数仓与实时行情...",
+                    "AI 投研助理正在并行查询本地量化数仓、实时盘口与筹码数据，预计 **5–15 秒** 内原地刷新研判结果...",
+                    header_color="wathet",
+                )
+            title, reply_md = route_and_answer(text, sender_open_id=sender_open_id, chat_id=chat_id, persist_history=True)
+            if placeholder_id:
+                if not self._patch_card(placeholder_id, title, reply_md, header_color="blue"):
+                    self._reply_card(message_id, title, reply_md, header_color="blue")
+            else:
+                self._reply_card(message_id, title, reply_md, header_color="blue")
+        except Exception:
+            log.exception("Error processing message %s", message_id)
+            err_md = "本地处理时遇到临时错误，详细日志已记录到服务端，请稍后重试。"
+            if placeholder_id:
+                self._patch_card(placeholder_id, "⚠️ 处理异常", err_md, header_color="red")
+            else:
+                self._reply_card(message_id, "⚠️ 处理异常", err_md, header_color="red")
+
+    def on_message(self, data: P2ImMessageReceiveV1) -> None:
+        msg = data.event.message
+        msg_id = msg.message_id
+        chat_id = getattr(msg, "chat_id", None)
+        with _SEEN_LOCK:
+            if msg_id in _SEEN_MSG_IDS:
+                return
+            _SEEN_MSG_IDS.append(msg_id)
+
+        if msg.message_type != "text":
+            return
+        if getattr(msg, "chat_type", "") == "group" and not getattr(msg, "mentions", None):
+            return
+
+        sender_open_id = None
+        try:
+            sender_open_id = data.event.sender.sender_id.open_id
+        except Exception:
+            pass
+
+        try:
+            content_obj = json.loads(msg.content or "{}")
+            text = str(content_obj.get("text") or "").strip()
+        except Exception:
+            text = ""
+        if not text:
+            return
+        log.info("Received Feishu message (%s, chat=%s): %s", msg_id, chat_id, text[:80])
+        _WORKER_POOL.submit(self._handle_async, msg_id, text, sender_open_id, chat_id)
+
+    def start(self) -> None:
+        handler = (
+            lark.EventDispatcherHandler.builder("", "")
+            .register_p2_im_message_receive_v1(self.on_message)
+            .build()
+        )
+        ws_client = lark.ws.Client(
+            self.app_id,
+            self.app_secret,
+            event_handler=handler,
+            log_level=lark.LogLevel.INFO,
+        )
+        log.info("Starting Feishu Long-Connection AI Quant Bot (app_id=%s...)...", self.app_id[:8])
+        ws_client.start()
+
+
+def main() -> None:
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        os.environ.pop(k, None)
+    app_id = (os.getenv("FEISHU_APP_ID") or "").strip()
+    app_secret = (os.getenv("FEISHU_APP_SECRET") or "").strip()
+    if not app_id or not app_secret:
+        raise SystemExit("请先在 d:\\repos\\makemerich\\.env 中填入 FEISHU_APP_ID 和 FEISHU_APP_SECRET！")
+
+    lock_handle = _acquire_single_instance_lock()
+    if lock_handle is None:
+        log.warning("Another makemerich Feishu AI Bot instance is already running; exiting cleanly.")
+        return
+
+    backoff = 5
+    while True:
+        try:
+            runner = FeishuAIBotRunner(app_id, app_secret)
+            runner.start()
+            backoff = 5
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:
+            log.warning("Feishu WS disconnected (%s), reconnecting in %ds...", exc, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+
+if __name__ == "__main__":
+    main()

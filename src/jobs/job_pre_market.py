@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import uuid
+
+import pandas as pd
+
+from src.collectors.em_announcements import fetch_announcements_for_codes
+from src.infra.config import load_settings
+from src.infra.logger import get_logger
+from src.infra.storage import DuckDBWarehouse, OpsDB
+
+log = get_logger("jobs.pre_market")
+
+
+def run_pre_market(next_trade_date: str | None = None) -> dict:
+    """08:45 Pre-market job (~10s):
+      1. Catch overnight announcements on Action Card & open positions
+      2. Freeze <= 80-stock focused watchlist for ultra-fast 09:25:10 batch auction check
+    """
+    ops = OpsDB()
+    wh = DuckDBWarehouse()
+    cfg = load_settings()["auction"]
+    run_id = f"pre_mkt_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    last_sig_row = ops.query_df("SELECT MAX(trade_date) AS d FROM daily_signals")
+    prev_td = str(last_sig_row["d"].iloc[0]) if not last_sig_row.empty and last_sig_row["d"].iloc[0] else None
+    target_td = next_trade_date or datetime.now().strftime("%Y-%m-%d")
+
+    if not prev_td:
+        log.warning("No daily_signals found to freeze watchlist.")
+        return {"trade_date": target_td, "watchlist": 0}
+
+    sigs = ops.query_df("SELECT * FROM daily_signals WHERE trade_date = ? AND neg_flag = 0", (prev_td,))
+    pos = ops.query_df("SELECT code, name, track FROM positions WHERE status = 'OPEN'")
+
+    # Re-check overnight negative announcements for candidates
+    if not sigs.empty:
+        ann = fetch_announcements_for_codes(sigs["code"].tolist(), workers=4, page_size=10)
+        if not ann.empty:
+            fresh_neg = ann[(ann["publish_ts"].str[:10] >= prev_td) & (ann["is_neg_veto"] == 1)]["code"].unique()
+            for c in fresh_neg:
+                ops.execute("UPDATE daily_signals SET neg_flag = 1 WHERE trade_date = ? AND code = ?", (prev_td, c))
+            sigs = sigs[~sigs["code"].isin(fresh_neg)].copy()
+
+    # Load prev_amount & is_yizi from daily_bars
+    bars = wh.query("SELECT code, close_raw, amount, is_yizi_up FROM daily_bars WHERE trade_date = ?", [prev_td]) if wh.has_table("daily_bars") else pd.DataFrame()
+    bar_map = bars.set_index("code").to_dict("index") if not bars.empty else {}
+
+    wl_rows = []
+    seen = set()
+    for _, r in sigs.iterrows():
+        c = r["code"]
+        seen.add(c)
+        b = bar_map.get(c, {})
+        is_yizi = int(b.get("is_yizi_up", 0))
+        if r["track"] == "TRACK1_RELAY":
+            omin = float(cfg["track1_yizi_open_min"] if is_yizi else cfg["track1_turnover_open_min"])
+            omax = float(cfg["track1_yizi_open_max"] if is_yizi else cfg["track1_turnover_open_max"])
+        else:
+            omin, omax = float(cfg["track2_open_min"]), float(cfg["track2_open_max"])
+        wl_rows.append(
+            {
+                "trade_date": target_td,
+                "code": c,
+                "name": r["name"],
+                "role": r["role"],
+                "track": r["track"],
+                "prev_close": float(b.get("close_raw", r["price_raw"])),
+                "prev_amount": float(b.get("amount", 0.0)),
+                "pit_free_yi": float(r["pit_free_yi"]),
+                "main_theme": r["main_theme"],
+                "is_yizi_prev": is_yizi,
+                "open_min_pct": omin,
+                "open_max_pct": omax,
+            }
+        )
+
+    # Also monitor open positions & theme leaders from yesterday's pool (for nuclear veto!)
+    for _, r in pos.iterrows():
+        if r["code"] in seen:
+            continue
+        seen.add(r["code"])
+        b = bar_map.get(r["code"], {})
+        wl_rows.append(
+            {
+                "trade_date": target_td,
+                "code": r["code"],
+                "name": r["name"],
+                "role": "POSITION",
+                "track": "POSITION_MONITOR",
+                "prev_close": float(b.get("close_raw", 0.0)),
+                "prev_amount": float(b.get("amount", 0.0)),
+                "pit_free_yi": 0.0,
+                "main_theme": "",
+                "is_yizi_prev": 0,
+                "open_min_pct": -10.0,
+                "open_max_pct": 10.0,
+            }
+        )
+
+    if wh.has_table("limit_up_pool") and len(wl_rows) < int(cfg["watchlist_max_size"]):
+        from src.features.theme_cluster import cluster_daily_themes
+
+        pool = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [prev_td])
+        if not pool.empty:
+            clustered, _ = cluster_daily_themes(pool)
+            for _, r in clustered.head(int(cfg["watchlist_max_size"]) - len(wl_rows)).iterrows():
+                if r["code"] in seen:
+                    continue
+                seen.add(r["code"])
+                b = bar_map.get(r["code"], {})
+                wl_rows.append(
+                    {
+                        "trade_date": target_td,
+                        "code": r["code"],
+                        "name": r["name"],
+                        "role": str(r.get("role", "MID_ACTIVE")),
+                        "track": "PEER_MONITOR",
+                        "prev_close": float(b.get("close_raw", 0.0)),
+                        "prev_amount": float(b.get("amount", 0.0)),
+                        "pit_free_yi": 0.0,
+                        "main_theme": str(r.get("main_theme", "独立/无主线")),
+                        "is_yizi_prev": int(b.get("is_yizi_up", 0)),
+                        "open_min_pct": -10.0,
+                        "open_max_pct": 10.0,
+                    }
+                )
+
+    wl_df = pd.DataFrame(wl_rows)
+    ops.execute("DELETE FROM watchlist_0925 WHERE trade_date = ?", (target_td,))
+    if not wl_df.empty:
+        ops.upsert_df("watchlist_0925", wl_df)
+
+    ops.execute(
+        "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",
+        (run_id, "pre_market", target_td, started, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "OK", 0, len(wl_df), f"frozen {len(wl_df)} watchlist codes"),
+    )
+    log.info("Pre-market %s froze %d stocks into watchlist_0925", target_td, len(wl_df))
+    return {"trade_date": target_td, "watchlist": len(wl_df)}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--date", type=str, default=None)
+    args = parser.parse_args()
+    run_pre_market(args.date)
+
+
+if __name__ == "__main__":
+    main()
