@@ -92,11 +92,12 @@ def scan_reversal_candidates(
         )
         return pd.DataFrame()
 
-    # 2. Pre-filter today's affordable (<=25元 for 25k lots!), liquid, non-limit-down Main-Board universe
+    # 2. Pre-filter today's liquid, non-limit-down Main-Board universe
+    #    Primary pool: <=25元 (8-year 25k verified); High-price watch tier: 25~100元 (tagged, never silently dropped!)
     today_rows = work[work["trade_date"] == trade_date].copy()
     pre_mask = (
         (today_rows["close_raw"] >= 3.5)
-        & (today_rows["close_raw"] <= 25.0)
+        & (today_rows["close_raw"] <= 100.0)
         & (today_rows["mktcap_float_yi"] >= 15.0)
         & (today_rows["mktcap_float_yi"] <= 300.0)
         & (today_rows["amount"] >= 0.8e8)
@@ -155,7 +156,8 @@ def scan_reversal_candidates(
         if not ((ret60 >= 0.0) and (ret5 <= -10.0) and (rsi6 <= 18.0)):
             continue
 
-        pattern = "冰点低机构活跃股错杀(H6+PIT)"
+        is_high_px = c_now > 25.0
+        pattern = "冰点低机构活跃股错杀(H6+PIT|🏷️高价观察)" if is_high_px else "冰点低机构活跃股错杀(H6+PIT)"
         prev5_amt = float(g["amount"].iloc[-6:-1].mean())
         vol_ratio = amt_now / max(prev5_amt, 1.0)
 
@@ -172,9 +174,15 @@ def scan_reversal_candidates(
         rr_ratio = round((target_px - c_now) / max(c_now - stop_px, 0.01), 2)
 
         # Audit-verified ranking: favor lower price (cheaper lots + higher OOS alpha) & cleaner 60d strength (NOT deepest freefall!)
-        score = round(10.0 - (c_now / 25.0) * 4.0 + min(2.5, ret60 / 30.0) + max(0.0, (18.0 - rsi6) * 0.12), 2)
+        px_penalty = min(4.5, (c_now / 25.0) * 4.0) if not is_high_px else 4.2
+        score = round(10.0 - px_penalty + min(2.5, ret60 / 30.0) + max(0.0, (18.0 - rsi6) * 0.12), 2)
         locked = float(locked_map.get(code, 30.0))
         pit_free = round(mcap * (1.0 - min(90.0, max(0.0, locked)) / 100.0), 2)
+        high_px_note = (
+            f"【🏷️高价单手观察：1手需{c_now*100:.0f}元，超过常规25元小资金主池但标的形态达标，若现金充裕且极看好可评估买1手并严控仓位】"
+            if is_high_px
+            else ""
+        )
 
         scored_rows.append(
             {
@@ -203,7 +211,7 @@ def scan_reversal_candidates(
                 "pos_cap": pos_cap,
                 "neg_flag": 0,
                 "action_note": (
-                    f"{pattern}｜机构{inst_pct:.2f}%<1%·大盘冰点(涨占比{up_ratio*100:.0f}%/3日中位{ret3_med:+.1f}%)·5日{ret5:.1f}%；"
+                    f"{high_px_note}{pattern}｜机构{inst_pct:.2f}%<1%·大盘冰点(涨占比{up_ratio*100:.0f}%/3日中位{ret3_med:+.1f}%)·5日{ret5:.1f}%；"
                     f"次日开盘<= {entry_max:.2f}单笔下单(忌拆分多笔吃5元最低佣金)，严禁用-5%/-8%盘中止损洗出，持有满5交易日反抽兑现(极端-15%黑天鹅止损{stop_px:.2f})"
                 ),
             }
@@ -212,7 +220,11 @@ def scan_reversal_candidates(
     if not scored_rows:
         return pd.DataFrame()
 
-    df = pd.DataFrame(scored_rows).sort_values("score", ascending=False).head(max(12, top_n * 3)).reset_index(drop=True)
+    raw_df = pd.DataFrame(scored_rows)
+    # Preserve top affordable (<=25元) pool first, and keep up to 2 high-quality high-price (>25元) watch candidates separately!
+    aff_df = raw_df[raw_df["close_raw"] <= 25.0].sort_values("score", ascending=False).head(max(10, top_n * 2))
+    hi_df = raw_df[raw_df["close_raw"] > 25.0].sort_values("score", ascending=False).head(3)
+    df = pd.concat([aff_df, hi_df], ignore_index=True)
 
     if enrich_live_apis and not df.empty:
         td_dt = pd.to_datetime(trade_date)
@@ -263,10 +275,13 @@ def scan_reversal_candidates(
 
     now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     df["created_at"] = now_s
-    df = df.sort_values("score", ascending=False).reset_index(drop=True)
+    # 1. Pick up to top_n primary affordable (<=25元) candidates (industry-diversified, max 2/industry)
+    aff_pool = df[df["close_raw"] <= 25.0].sort_values("score", ascending=False).reset_index(drop=True)
+    hi_pool = df[df["close_raw"] > 25.0].sort_values("score", ascending=False).reset_index(drop=True)
+
     picked_rows = []
     ind_counts: dict[str, int] = {}
-    for _, r in df.iterrows():
+    for _, r in aff_pool.iterrows():
         ind = str(r["industry"])
         if ind_counts.get(ind, 0) >= 2:
             continue
@@ -275,13 +290,22 @@ def scan_reversal_candidates(
         if len(picked_rows) >= top_n:
             break
 
+    # 2. Separately append up to 2 high-quality high-price (>25元) watch candidates (clearly tagged, never silently dropped!)
+    hi_picked = 0
+    for _, r in hi_pool.iterrows():
+        picked_rows.append(r.to_dict())
+        hi_picked += 1
+        if hi_picked >= 2:
+            break
+
     res = pd.DataFrame(picked_rows)
     log.info(
-        "Reversal panic scan %s (H6+PIT inst<1%%+px<=25 | up=%.1f%%, ret3=%+.2f%%): shortlisted %d -> picked %d",
+        "Reversal panic scan %s (H6+PIT inst<1%% | up=%.1f%%, ret3=%+.2f%%): shortlisted %d -> picked %d (incl. %d high-px watch)",
         trade_date,
         up_ratio * 100.0,
         ret3_med,
         len(df),
         len(res),
+        hi_picked,
     )
     return res

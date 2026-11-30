@@ -473,8 +473,16 @@ def get_action_card_and_auction_context() -> str:
             total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
             px_raw = float(r["price_raw"] or 0.0)
             cap_yuan = total_yuan * float(r["pos_cap"] or 0.12)
-            max_lots = int(cap_yuan // (px_raw * 100.0)) if px_raw > 0 else 0
-            afford_str = f"可买≤{max_lots}手({max_lots*100}股)" if max_lots >= 1 else f"⚠️1手需{px_raw*100:.0f}元>单票预算{cap_yuan:.0f}元(小资金超限)"
+            one_lot_yuan = px_raw * 100.0
+            max_lots = int(cap_yuan // one_lot_yuan) if one_lot_yuan > 0 else 0
+            if max_lots >= 1:
+                afford_str = f"可买≤{max_lots}手({max_lots*100}股)"
+            else:
+                lot_pct = (one_lot_yuan / total_yuan * 100.0) if total_yuan > 0 else 0.0
+                afford_str = (
+                    f"🏷️高价标的-单手略超比例上限(1手需{one_lot_yuan:.0f}元≈占总资金{lot_pct:.1f}% > 建议上限{cap_yuan:.0f}元；"
+                    f"请单独列出并正常评估股票本身质量，勿仅因高价直接一票否决)"
+                )
             px_lbl = "今日收盘" if str(td) == today else "信号日收盘"
             parts.append(
                 f"- {status_tag} {c} {r['name']}（{r['track']}｜{role_s}｜{r['stage']}）\n"
@@ -537,7 +545,7 @@ def get_action_card_and_auction_context() -> str:
     return "\n".join(parts) if parts else "当前尚无作战卡或竞价记录。"
 
 
-def get_reversal_candidates_context(limit: int = 5) -> str:
+def get_reversal_candidates_context(limit: int = 7) -> str:
     """Tool: read Track 3 Main-Board panic-reversal candidates (strictly aligned to latest closed trade_date)."""
     ops = OpsDB()
     latest_td = get_latest_trade_date()
@@ -547,22 +555,28 @@ def get_reversal_candidates_context(limit: int = 5) -> str:
     )
     if revs.empty:
         return (
-            f"【轨三·冰点错杀反转候选池 ({latest_td})】今日 0 只候选（非冰点日按纪律空等）。\n"
-            "8年2.5万实盘组合回测证明：仅在大盘恐慌冰点（全市场涨占比≤18% 或 3日中位≤-3.5%）买入"
-            "「60日活跃趋势股(ret60≥0) + 5日急跌超跌(RSI6≤18) + PIT机构<1% + 股价≤25元（H6+PIT）」，"
-            "2019–2026年8年全部正收益（2.5万→5.39万，年化+10.7%，回撤-18.0%，样本外24–26年+30.3%）。非冰点日绝不强行开仓！"
+            f"【轨三（大盘大跌时抄底反弹波段）候选池 ({latest_td})】今日 0 只候选（非冰点日按纪律空等）。\n"
+            "8年2.5万实盘组合回测证明：仅在大盘冰点（全市场恐慌普跌日：涨占比≤18% 或 3日中位≤-3.5%）买入"
+            "「60日活跃趋势股(ret60≥0) + 5日急跌超跌(RSI6≤18) + PIT机构<1%（H6+PIT）」，"
+            "2019–2026年洗净数仓复验 2.5万→5.55万（+121.8%，单笔净均值+1.72%）。非冰点日绝不强行开仓！"
         )
-    lines = [f"【轨三·冰点错杀反转波段候选 ({latest_td})】共 {len(revs)} 只（H6+PIT机构<1%+股价≤25元，8年2.5万实盘组合验证通过）："]
+    lines = [f"【轨三（大盘大跌时抄底反弹波段）候选 ({latest_td})】共 {len(revs)} 只（主池≤25元，优质高价票单独标注呈现）："]
     total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
     for _, r in revs.iterrows():
         n3 = float(r.get("main_net_3d_yi") or 0.0)
         px = float(r["close_raw"] or 0.0)
         cap_yuan = total_yuan * float(r["pos_cap"] or 0.25)
-        lots = int(cap_yuan // (px * 100.0)) if px > 0 else 0
+        one_lot = px * 100.0
+        lots = int(cap_yuan // one_lot) if one_lot > 0 else 0
+        lot_hint = (
+            f"预算≤`{cap_yuan:.0f}`元≈`{lots}`手"
+            if lots >= 1
+            else f"🏷️高价标的：1手需`{one_lot:.0f}`元(占总资金`{one_lot/total_yuan*100:.1f}%`，略超建议单票上限`{cap_yuan:.0f}`元，破例买1手需更严守风控)"
+        )
         lines.append(
             f"- **{r['code']} {r['name']}**（{r['industry']}｜形态：`{r['pattern_tag']}`｜综合分 `{float(r['score']):.1f}`）\n"
             f"  收盘 `{px:.2f}`（当日 `{float(r['pct']):+.2f}%`｜60日回撤 `{float(r['drawdown_60d']):.1f}%`｜RSI14 `{float(r['rsi14']):.1f}`｜近3日主力 `{n3:+.2f}亿`）\n"
-            f"  执行计划：次日开盘 ≤ **`{float(r['entry_max_px']):.2f}`** 单笔下单（预算≤`{cap_yuan:.0f}`元≈`{lots}`手，忌分批吃5元最低佣金）｜持有满 5 交易日收割｜极端-15%黑天鹅线 `{float(r['stop_loss_px']):.2f}`\n"
+            f"  执行计划：次日开盘 ≤ **`{float(r['entry_max_px']):.2f}`** 单笔下单（{lot_hint}，忌分批吃5元最低佣金）｜持有满 5 交易日收割｜极端-15%黑天鹅线 `{float(r['stop_loss_px']):.2f}`\n"
             f"  纪律：{r['action_note']}"
         )
     return "\n".join(lines)
@@ -1033,7 +1047,7 @@ def manage_portfolio_and_watchlist_context(
         al = ops.list_price_alerts(active_only=True)
         if al.empty:
             return "【盘中自动盯盘价格提醒】当前 0 条激活提醒。"
-        lines = [f"【盘中自动盯盘价格提醒（共 {len(al)} 条，交易时段每 2 分钟自动扫描并推飞书卡片）】"]
+        lines = [f"【盘中自动盯盘价格提醒（共 {len(al)} 条，开盘 09:25–10:00 / 尾盘 14:35–14:58 每 30 秒、盘中每 90 秒自动扫描并推飞书卡片）】"]
         for _, r in al.iterrows():
             sym = "≥" if str(r["direction"]).upper() == "GTE" else "≤"
             lines.append(f"- `#{int(r['alert_id'])}` `{r['code']} {r['name']}` **{sym} {float(r['trigger_px']):.2f}元**（{r['alert_type']}）｜{r['action_text']}")
