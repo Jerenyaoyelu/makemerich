@@ -294,6 +294,51 @@ CREATE TABLE IF NOT EXISTS bot_predictions (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bot_pred_date ON bot_predictions(pred_date DESC, code);
+
+CREATE TABLE IF NOT EXISTS reversal_signals (
+    trade_date TEXT NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT,
+    industry TEXT,
+    close_raw REAL,
+    pct REAL,
+    drawdown_60d REAL,
+    vol_ratio REAL,
+    turnover REAL,
+    rsi14 REAL,
+    ma5 REAL,
+    ma20 REAL,
+    ma60 REAL,
+    pit_free_yi REAL,
+    main_net_3d_yi REAL DEFAULT 0.0,
+    score REAL,
+    pattern_tag TEXT,
+    entry_min_px REAL,
+    entry_max_px REAL,
+    stop_loss_px REAL,
+    target_px REAL,
+    rr_ratio REAL,
+    pos_cap REAL DEFAULT 0.15,
+    neg_flag INTEGER DEFAULT 0,
+    action_note TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (trade_date, code)
+);
+
+CREATE TABLE IF NOT EXISTS price_alerts (
+    alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    alert_type TEXT NOT NULL DEFAULT 'CUSTOM',
+    direction TEXT NOT NULL DEFAULT 'LTE',
+    trigger_px REAL NOT NULL,
+    action_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    one_shot INTEGER NOT NULL DEFAULT 1,
+    triggered_at TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_price_alerts_active ON price_alerts(status, code);
 """
 
 
@@ -519,6 +564,68 @@ class OpsDB:
 
     def list_watchlist(self) -> pd.DataFrame:
         return self.query_df("SELECT * FROM bot_watchlist ORDER BY bucket ASC, added_at DESC")
+
+    def add_price_alert(
+        self,
+        code: str,
+        trigger_px: float,
+        direction: str = "LTE",
+        alert_type: str = "CUSTOM",
+        action_text: str = "",
+        name: str = "",
+        one_shot: bool = True,
+    ) -> int:
+        from datetime import datetime
+
+        dir_norm = "GTE" if str(direction).upper() in ("GTE", ">=", "UP", "ABOVE", "TAKE_PROFIT", "PROFIT") else "LTE"
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Avoid exact duplicate active alert on same (code, direction, trigger_px)
+        dup = self.query_df(
+            "SELECT alert_id FROM price_alerts WHERE code = ? AND direction = ? AND ABS(trigger_px - ?) < 0.005 AND status = 'ACTIVE' LIMIT 1",
+            (code, dir_norm, float(trigger_px)),
+        )
+        if not dup.empty:
+            aid = int(dup["alert_id"].iloc[0])
+            self.execute(
+                "UPDATE price_alerts SET alert_type = ?, action_text = ?, name = COALESCE(NULLIF(?, ''), name) WHERE alert_id = ?",
+                (str(alert_type).upper(), action_text.strip()[:200], name.strip(), aid),
+            )
+            return aid
+        with closing(self._connect()) as con:
+            cur = con.execute(
+                """
+                INSERT INTO price_alerts (code, name, alert_type, direction, trigger_px, action_text, status, one_shot, created_at)
+                VALUES (?,?,?,?,?,?, 'ACTIVE', ?, ?)
+                """,
+                (code, name.strip(), str(alert_type).upper(), dir_norm, round(float(trigger_px), 3), action_text.strip()[:200], int(one_shot), now_s),
+            )
+            con.commit()
+            return int(cur.lastrowid)
+
+    def list_price_alerts(self, active_only: bool = True, code: str | None = None) -> pd.DataFrame:
+        sql = "SELECT * FROM price_alerts WHERE 1=1"
+        params: list[Any] = []
+        if active_only:
+            sql += " AND status = 'ACTIVE'"
+        if code:
+            sql += " AND code = ?"
+            params.append(code)
+        sql += " ORDER BY code ASC, direction ASC, trigger_px ASC"
+        return self.query_df(sql, tuple(params))
+
+    def delete_price_alert(self, alert_id: int) -> int:
+        with closing(self._connect()) as con:
+            cur = con.execute("DELETE FROM price_alerts WHERE alert_id = ?", (int(alert_id),))
+            con.commit()
+            return int(cur.rowcount or 0)
+
+    def mark_price_alert_triggered(self, alert_id: int) -> None:
+        from datetime import datetime
+
+        self.execute(
+            "UPDATE price_alerts SET status = 'TRIGGERED', triggered_at = ? WHERE alert_id = ?",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), int(alert_id)),
+        )
 
     def cleanup_old_chat_tool_context(self, keep_days: int = 30) -> int:
         from datetime import datetime, timedelta

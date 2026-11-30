@@ -49,9 +49,15 @@ def record_predictions_from_turn(
     if not isinstance(parsed, dict) or not isinstance(parsed.get("predictions"), list):
         return 0
 
+    now_dt = datetime.now()
     reg = ops.query_df("SELECT MAX(trade_date) AS d FROM regime_history")
-    pred_date = str(reg["d"].iloc[0]) if not reg.empty and pd.notna(reg["d"].iloc[0]) else datetime.now().strftime("%Y-%m-%d")
-    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    latest_closed = str(reg["d"].iloc[0]) if not reg.empty and pd.notna(reg["d"].iloc[0]) else now_dt.strftime("%Y-%m-%d")
+    # During weekday active trading (>=09:25), record pred_date as TODAY rather than previous trading day!
+    if now_dt.weekday() < 5 and now_dt.strftime("%H:%M") >= "09:25":
+        pred_date = now_dt.strftime("%Y-%m-%d")
+    else:
+        pred_date = latest_closed
+    now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     saved = 0
     for item in parsed["predictions"][:5]:

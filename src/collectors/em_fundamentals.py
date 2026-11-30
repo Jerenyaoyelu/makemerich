@@ -13,6 +13,7 @@ log = get_logger("collectors.em_fundamentals")
 _CACHE_LOCK = threading.Lock()
 _FUND_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}  # code -> (ts, ttl, data)
 _FLOW_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
+_FLOW_LAST_GOOD: dict[str, tuple[float, dict[str, Any]]] = {}  # stale-on-error fallback
 _LHB_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
 
 
@@ -201,7 +202,7 @@ def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict
                     "fields1": "f1,f2,f3",
                     "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f62,f63",
                 },
-                max_retries=2,
+                max_retries=3,
                 timeout=8,
             ).json()
         klines = (r.get("data") or {}).get("klines") or []
@@ -232,12 +233,23 @@ def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict
         out["sum_super_yi"] = sum(x["super_yi"] for x in parsed)
     except Exception as exc:
         log.warning("Capital flow fetch failed for %s: %s", c, exc)
+        # Graceful stale-on-error fallback (within 12h) so transient RemoteDisconnected doesn't erase known history!
+        with _CACHE_LOCK:
+            last_good = _FLOW_LAST_GOOD.get(cache_key)
+            if last_good and (now - last_good[0]) < 43200.0 and last_good[1].get("days"):
+                fb = dict(last_good[1])
+                fb["stale_fallback"] = True
+                return fb
 
     effective_ttl = ttl_sec if out["days"] else 15.0
     with _CACHE_LOCK:
         if len(_FLOW_CACHE) > 500:
             _FLOW_CACHE.clear()
         _FLOW_CACHE[cache_key] = (now, effective_ttl, out)
+        if out["days"]:
+            if len(_FLOW_LAST_GOOD) > 500:
+                _FLOW_LAST_GOOD.clear()
+            _FLOW_LAST_GOOD[cache_key] = (now, out)
     return out
 
 

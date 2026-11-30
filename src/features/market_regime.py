@@ -78,6 +78,12 @@ def compute_market_regime_history(daily_bars: pd.DataFrame) -> pd.DataFrame:
     # Height drop 2 consecutive days
     h_drop = (reg["max_board"] < reg["max_board"].shift(1)).astype(int)
     h_drop2 = ((h_drop == 1) & (h_drop.shift(1) == 1)).astype(int)
+    # Multi-day climax exhaustion (audit proved Day-1 fb>=80 is bull ignition +1.00% net; only 2+ days exhaustion crashes!)
+    climax_fb = int(cfg.get("s2_climax_fb_cnt", 80))
+    climax_prem = float(cfg.get("s2_climax_zt_prem", 4.0))
+    climax_promo = float(cfg.get("s2_climax_promo_max", 0.40))
+    fb_high_3d = (reg["fb_cnt"] >= climax_fb).astype(int).rolling(3, min_periods=1).sum()
+    prem_high_2d = (reg["zt_prem_close"] >= climax_prem).astype(int).rolling(2, min_periods=1).sum()
 
     states = []
     t1_caps = []
@@ -97,9 +103,21 @@ def compute_market_regime_history(daily_bars: pd.DataFrame) -> pd.DataFrame:
             and r["zt_prem_close"] >= cfg["s2_min_zt_prem"]
             and r["nuclear_cnt"] <= 2
         ):
-            st = "S2_RELAY_BULL"
-            t1, t2 = 0.45, 0.30
-            why = f"高标={r['max_board']}板,2进3={r['promo_2to3']*100:.1f}%,溢价=+{r['zt_prem_close']}%"
+            # Trigger S2_CLIMAX_OVERHEAT ONLY on multi-day exhaustion (never single-day V-bottom ignition!)
+            is_climax = (int(fb_high_3d.iloc[i]) >= 2) or (
+                int(prem_high_2d.iloc[i]) >= 2 and r["promo_2to3"] < climax_promo
+            )
+            if is_climax:
+                st = "S2_CLIMAX_OVERHEAT"
+                t1, t2 = 0.15, 0.20
+                why = (
+                    f"连续高潮透支防强分歧: 高标={r['max_board']}板,首板={r['fb_cnt']}家(近3日{int(fb_high_3d.iloc[i])}次高潮),"
+                    f"溢价=+{r['zt_prem_close']}%,2进3={r['promo_2to3']*100:.1f}%"
+                )
+            else:
+                st = "S2_RELAY_BULL"
+                t1, t2 = 0.45, 0.30
+                why = f"高标={r['max_board']}板,2进3={r['promo_2to3']*100:.1f}%,溢价=+{r['zt_prem_close']}%"
         elif (
             (r["mkt_amt_tril"] >= cfg["s3_min_amt_tril"] or r["mkt_amt_tril"] >= r["amt_ma20"] * 1.2)
             and r["max_board"] <= cfg["s3_max_board_cap"]

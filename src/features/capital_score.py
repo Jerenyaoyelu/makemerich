@@ -77,6 +77,16 @@ def compute_pure_pit_capital_score(
     )
     score += np.where((amt_surge >= 1.5) & (pre5_gain <= 0.12), 0.6, 0.0)
 
+    # Overhead-trap / oversold-rebound first-board guard:
+    # Sharp drop in prior 5d (<= -7%) + limit-up close still below 10d high -> heavy fresh trapped supply!
+    if "high_10d" in out.columns:
+        high_10d = pd.to_numeric(out["high_10d"], errors="coerce")
+        is_rebound_trap = (pre5_gain <= -0.07) & high_10d.notna() & (price < high_10d * 0.995)
+    else:
+        is_rebound_trap = pre5_gain <= -0.10
+    out["is_rebound_trap"] = is_rebound_trap.astype(int)
+    score += np.where(is_rebound_trap, -1.0, 0.0)
+
     # Auxiliary Pillar 6: Nov-Feb earnings vacuum slight bonus
     score += np.where(month.isin([11, 12, 1, 2]), 0.4, 0.0)
 

@@ -152,6 +152,7 @@ def format_evening_card_markdown(
     dashboard_url: str = "",
     open_pos_lines: list[str] | None = None,
     watchlist_veto_lines: list[str] | None = None,
+    reversal_df: pd.DataFrame | None = None,
 ) -> tuple[str, str, str]:
     """Build (title, header_color, markdown) for 18:15 daily post-close Feishu push."""
     state = str(regime_row.get("state", "S1_NORMAL"))
@@ -159,6 +160,7 @@ def format_evening_card_markdown(
         "S0_MELTDOWN": "red",
         "S1_ICE_SWITCH": "orange",
         "S2_RELAY_BULL": "green",
+        "S2_CLIMAX_OVERHEAT": "orange",
         "S3_CAPACITY_TREND": "blue",
     }
     header_color = color_map.get(state, "wathet")
@@ -200,6 +202,17 @@ def format_evening_card_markdown(
         if not vetoed.empty:
             v_str = "、".join(f"{r['code']}{r['name']}" for _, r in vetoed.iterrows())
             lines.append(f"🚨 **晚间负面公告红牌否决**：{v_str}（明日禁买）")
+
+    if reversal_df is not None and not reversal_df.empty:
+        lines.append("---")
+        lines.append(f"**📈 底部/回踩反转波段候选（轨三 · 共 {len(reversal_df)} 只，适合回踩低吸收割一波）**：")
+        for _, rr in reversal_df.head(5).iterrows():
+            n3 = float(rr.get("main_net_3d_yi") or 0.0)
+            lines.append(
+                f"- **`{rr['code']}` {rr['name']}**（{rr['industry']} · `{rr['pattern_tag']}` · 评分 `{float(rr['score']):.1f}`）\n"
+                f"  收盘 `{float(rr['close_raw']):.2f}`（`{float(rr['pct']):+.2f}%`｜60日回撤 `{float(rr['drawdown_60d']):.1f}%`｜量比 `{float(rr['vol_ratio']):.2f}x`｜3日主力 `{n3:+.2f}亿`）\n"
+                f"  低吸区 **`{float(rr['entry_min_px']):.2f}~{float(rr['entry_max_px']):.2f}`** ｜ 止损 `{float(rr['stop_loss_px']):.2f}` ｜ 目标 `{float(rr['target_px']):.2f}`（盈亏比 `{float(rr['rr_ratio']):.1f}`）"
+            )
 
     lines.append("---")
     lines.append("⚠️ *纪律提醒：当前 0/41 机械开盘买点通过7年准入，严禁09:25盲目挂单，须等明日09:25推送后再结合09:30–10:30分时承接确认。*")

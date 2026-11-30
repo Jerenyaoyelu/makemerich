@@ -106,6 +106,7 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
     reg_df = ops.query_df("SELECT * FROM regime_history WHERE trade_date = ?", (trade_date,))
     if not reg_df.empty:
         final_sigs = ops.query_df("SELECT * FROM daily_signals WHERE trade_date = ? ORDER BY capital_score DESC", (trade_date,))
+        rev_sigs = ops.query_df("SELECT * FROM reversal_signals WHERE trade_date = ? ORDER BY score DESC", (trade_date,))
         dash_url = os.getenv("MAKEMERICH_DASHBOARD_URL", "").strip()
         title, color, md = format_evening_card_markdown(
             trade_date,
@@ -116,6 +117,7 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
             dashboard_url=dash_url,
             open_pos_lines=open_pos_lines,
             watchlist_veto_lines=watchlist_veto_lines,
+            reversal_df=rev_sigs,
         )
         send_feishu_card(title, md, header_color=color)
 

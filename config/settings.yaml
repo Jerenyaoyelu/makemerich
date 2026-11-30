@@ -38,6 +38,9 @@ market_regime:
   s2_min_max_board: 5        # 连板主升最低最高板高度
   s2_min_promo_2to3: 0.25
   s2_min_zt_prem: 1.5
+  s2_climax_fb_cnt: 80       # 极端高潮过热：主板首板>=80家
+  s2_climax_zt_prem: 4.0     # 极端高潮过热：昨涨停溢价>=+4.0%
+  s2_climax_promo_max: 0.40  # 高潮+2进3偏低(<40%)时次日强分歧风险高
   s3_min_amt_tril: 1.5       # 容量趋势期两市成交额(万亿)
   s3_max_board_cap: 4
   s3_min_cap_zt_cnt: 5
@@ -50,10 +53,12 @@ market_regime:
 
 # 资金与风控硬纪律
 risk:
+  account_total_yuan: 25000     # 默认账户总资产口径（用于清晰拆算双轨可买手数）
   max_daily_candidates: 3       # 每日作战卡硬截断 <= 3 只
   max_daily_new_buys: 2         # 每日最多新开仓 1-2 只
   track1_single_pos_cap: 0.12   # 轨一小盘连板单票上限 12%（兜底一字跌停卖不出）
   track2_single_pos_cap: 0.22   # 轨二主线容量中军单票上限 22%
+  track3_single_pos_cap: 0.25   # 轨三冰点错杀反转单票上限 25%（2.5万本金单票~6250元，避开5元最低佣金高损耗）
   intraday_cutoff_time: "10:30" # 10:30 后未触发买点强制关闸
 
 # 早盘 09:25 静态竞价过滤参数

@@ -65,6 +65,40 @@ def evaluate_live_position_exit(
             reason=f"长线底仓持有中(浮盈{pnl:+.1f}%)→按估值安全边际与财报逻辑管理，不适用短线MA5/-7%止损",
         )
 
+    if track == "TRACK3_REVERSAL":
+        # 8-year 25k portfolio backtest proved tight MA5 / -7%/-8% stops whipsaw out at trough!
+        # Only -15% catastrophe stop + 5-trading-day time-stop exit.
+        if pnl <= -15.0:
+            return ExitAdvice(
+                code=code,
+                action="SELL_OPEN",
+                urgency="HIGH",
+                reason=f"轨三冰点反转触发极端黑天鹅保护(浮盈{pnl:+.1f}%<=-15%)→风控离场",
+            )
+        entry_dt_str = str(pos.get("entry_date") or "")[:10]
+        hold_note = ""
+        if entry_dt_str:
+            try:
+                from datetime import datetime as _dt
+
+                cal_days = (_dt.now() - _dt.strptime(entry_dt_str, "%Y-%m-%d")).days
+                if cal_days >= 7:
+                    return ExitAdvice(
+                        code=code,
+                        action="SELL_TIME_STOP",
+                        urgency="MEDIUM",
+                        reason=f"轨三反转已满5个交易日时间窗(浮盈{pnl:+.1f}%)→按8年实证纪律收盘/反抽兑现离场",
+                    )
+                hold_note = f"（已持约{cal_days}自然日，5交易日满窗兑现）"
+            except Exception:
+                pass
+        return ExitAdvice(
+            code=code,
+            action="HOLD_SWING",
+            reason=f"轨三冰点反转持有期(浮盈{pnl:+.1f}%){hold_note}→禁止用MA5/-7%洗盘止损，耐心持有至T+5反抽兑现",
+            urgency="LOW",
+        )
+
     if track in ("TRACK1_RELAY", "TRACK1_SIM"):
         return ExitAdvice(
             code=code,

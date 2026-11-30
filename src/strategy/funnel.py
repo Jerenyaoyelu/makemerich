@@ -48,8 +48,11 @@ def build_daily_action_card(
         raw_tier = r.get("theme_tier", "单点")
         theme_tier = "单点" if pd.isna(raw_tier) or str(raw_tier).strip().lower() in ("", "nan", "none") else str(raw_tier).strip()
         theme_cnt = int(r.get("theme_cnt", 1)) if pd.notna(r.get("theme_cnt")) else 1
+        ind_lu_cnt = int(r.get("ind_lu_cnt", theme_cnt)) if pd.notna(r.get("ind_lu_cnt")) else theme_cnt
+        is_rebound_trap = int(r.get("is_rebound_trap", 0)) if pd.notna(r.get("is_rebound_trap")) else 0
         high_seal_trap = int(r.get("high_seal_trap", 0))
         boards = int(r.get("boards", 1))
+        boards_left = float(r.get("boards_left", 9.9)) if pd.notna(r.get("boards_left")) else 9.9
         catalyst = str(r.get("catalyst_tag", "NONE"))
         first_time = str(r.get("first_time") or "15:00:00")
         pit_free = float(r.get("pit_free_yi", 25.0))
@@ -64,6 +67,15 @@ def build_daily_action_card(
         if role == "SOLO" and not (has_fresh_l1 and boards >= 2):
             continue
         if boards == 1 and theme_cnt < 3 and not has_fresh_l1:
+            continue
+        # Concept-riding weak 1-board guard: if Shenwan industry itself has <= 2 limit-ups AND late seal (>10:00), veto!
+        if boards == 1 and ind_lu_cnt <= 2 and first_time > "10:00:00" and not has_fresh_l1:
+            continue
+        # Extreme climax overheat guard (e.g. fb_cnt >= 80 or zt_prem >= 4%): block ordinary 1-boards without L1 catalyst!
+        if state == "S2_CLIMAX_OVERHEAT" and boards == 1 and not has_fresh_l1:
+            continue
+        # Track 2 Capacity guardrail: never let high-board (5+) regulatory-edge monster stocks masquerade as Track 2 core!
+        if track == "TRACK2_CAPACITY" and boards >= 5 and boards_left <= 2.5 and not has_fresh_l1:
             continue
         if reg_status == "RED" and not has_fresh_l1:
             continue
@@ -83,7 +95,7 @@ def build_daily_action_card(
             else float(risk["track2_single_pos_cap"])
         )
         pos_cap = min(base_cap, t1_cap_total if track == "TRACK1_RELAY" else t2_cap_total)
-        if reg_status == "YELLOW" or (reg_status == "RED" and has_fresh_l1):
+        if reg_status == "YELLOW" or boards_left <= 2.5 or (reg_status == "RED" and has_fresh_l1):
             pos_cap *= 0.5
         if pos_cap <= 0.01:
             continue
@@ -104,7 +116,8 @@ def build_daily_action_card(
                 o_min_pct, o_max_pct = float(auc["track1_turnover_open_min"]), float(auc["track1_turnover_open_max"])
                 a_min_yi = round(max(0.15, prev_amt_yi * float(auc["auc_ratio_min"])), 2)
                 a_max_yi = round(max(a_min_yi + 0.10, prev_amt_yi * float(auc["auc_ratio_max"])), 2)
-                note = "弱转强/卡位确认;开盘15分回踩不破均线或10:30前换手首封;涨停锁仓,断板破均线走"
+                trap_prefix = "[反抽首板-连板晋级率偏低,侧重次日波段] " if is_rebound_trap == 1 else ""
+                note = f"{trap_prefix}弱转强/卡位确认;开盘15分回踩不破均线或10:30前换手首封;涨停锁仓,断板破均线走"
         else:
             o_min_pct, o_max_pct = float(auc["track2_open_min"]), float(auc["track2_open_max"])
             a_min_yi = round(max(0.20, prev_amt_yi * float(auc["auc_ratio_min"])), 2)
@@ -144,6 +157,7 @@ def build_daily_action_card(
                 # Helper fields for separate Track 1 / Track 2 ranking (dropped before return)
                 "_boards": boards,
                 "_theme_cnt": theme_cnt,
+                "_ind_lu_cnt": ind_lu_cnt,
                 "_amt_yi": prev_amt_yi,
                 "_first_time": first_time,
                 "_is_yizi": is_yizi,
@@ -163,12 +177,13 @@ def build_daily_action_card(
         # In S2 Relay Bull, if >= 2 genuine multi-board mainline stocks exist, prefer them over 1-board stocks
         board_bonus = np.minimum(t1["_boards"] - 1, 4) * 1.4
         theme_bonus = np.where(t1["_theme_cnt"] >= 10, 1.8, np.where(t1["_theme_cnt"] >= 5, 1.0, np.where(t1["_theme_cnt"] >= 3, 0.3, -1.5)))
+        ind_bonus = np.where(t1["_ind_lu_cnt"] >= 5, 0.9, np.where(t1["_ind_lu_cnt"] >= 3, 0.4, -0.8))
         role_bonus = t1["role"].map({"SPACE_LEADER": 2.8, "ELASTIC_20CM": 1.2, "MID_ACTIVE": 0.2, "SOLO": -3.0}).fillna(-1.5)
         cat_bonus = t1["catalyst_tag"].map({"L1_CONTROL_CHANGE": 2.5, "L1_RESTRUCTURE": 2.5, "L2_EQUITY_TRANSFER": 0.8}).fillna(0.0)
         yizi_pen = np.where(t1["_is_yizi"] == 1, -1.0, 0.0)
         # Soften small-cap/low-price penalty on boards >= 2 so real 2-6 board leaders aren't crushed!
         cap_term = np.where(t1["_boards"] >= 2, np.clip(t1["capital_score"], -1.5, 4.5) * 0.55, t1["capital_score"] * 0.85)
-        t1["_rank_score"] = cap_term + board_bonus + theme_bonus + role_bonus + cat_bonus + yizi_pen
+        t1["_rank_score"] = cap_term + board_bonus + theme_bonus + ind_bonus + role_bonus + cat_bonus + yizi_pen
         t1 = t1.sort_values("_rank_score", ascending=False)
 
     if not t2.empty:
@@ -180,13 +195,14 @@ def build_daily_action_card(
         t2_early = np.where(t2["_first_time"] <= "11:30:00", 0.8, 0.0)
         t2_cat = t2["catalyst_tag"].map({"L1_CONTROL_CHANGE": 2.0, "L1_RESTRUCTURE": 2.0, "L2_EQUITY_TRANSFER": 0.6}).fillna(0.0)
         t2_yizi_pen = np.where(t2["_is_yizi"] == 1, -1.0, 0.0)
-        t2["_rank_score"] = t2_theme + t2_liq + t2_role + t2_board + t2_early + t2_cat + t2_yizi_pen
+        t2_reg_pen = np.where(t2["boards_left"] <= 2.5, -2.5, 0.0)
+        t2["_rank_score"] = t2_theme + t2_liq + t2_role + t2_board + t2_early + t2_cat + t2_yizi_pen + t2_reg_pen
         t2 = t2.sort_values("_rank_score", ascending=False)
 
     # Dynamic slot quotas (total <= max_n = 3)
     if state == "S0_MELTDOWN":
         q1, q2 = 0, min(1, max_n)
-    elif state == "S3_CAPACITY_TREND":
+    elif state in ("S3_CAPACITY_TREND", "S2_CLIMAX_OVERHEAT"):
         q1, q2 = 1, max(1, max_n - 1)
     else:
         # S1 / S2: 2 Track 1 mainline leaders + 1 Track 2 capacity core (fill remaining if either side short)
@@ -200,6 +216,6 @@ def build_daily_action_card(
             rem_pool = rem_pool.sort_values("_rank_score", ascending=False)
             picked = pd.concat([picked, rem_pool.head(max_n - len(picked))], ignore_index=True)
 
-    drop_cols = [c for c in ("_rank_score", "_boards", "_theme_cnt", "_amt_yi", "_first_time", "_is_yizi") if c in picked.columns]
+    drop_cols = [c for c in ("_rank_score", "_boards", "_theme_cnt", "_ind_lu_cnt", "_amt_yi", "_first_time", "_is_yizi") if c in picked.columns]
     picked = picked.drop(columns=drop_cols).head(max_n).reset_index(drop=True)
     return picked

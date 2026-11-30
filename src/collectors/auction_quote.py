@@ -35,7 +35,10 @@ def _fetch_tencent_batch(codes: list[str], timeout: float = 2.5) -> pd.DataFrame
         pre_close = float(f[4] or 0.0)
         open_px = float(f[5] or 0.0)
         vol_hand = float(f[6] or 0.0)
+        high_px = float(f[33] or 0.0) if len(f) > 33 else 0.0
+        low_px = float(f[34] or 0.0) if len(f) > 34 else 0.0
         amount_wan = float(f[37] or 0.0)  # 万元
+        vwap = round((amount_wan * 100.0) / vol_hand, 3) if vol_hand > 0 and amount_wan > 0 else 0.0
         # Fallback if auction just finished and price == 0
         eff_open = open_px if open_px > 0 else price
         open_pct = ((eff_open / pre_close - 1.0) * 100.0) if pre_close > 0 and eff_open > 0 else float("nan")
@@ -46,6 +49,9 @@ def _fetch_tencent_batch(codes: list[str], timeout: float = 2.5) -> pd.DataFrame
                 "pre_close": pre_close,
                 "open_px": eff_open,
                 "last_px": price,
+                "high_px": high_px if high_px > 0 else price,
+                "low_px": low_px if low_px > 0 else price,
+                "vwap": vwap if vwap > 0 else price,
                 "open_pct": round(open_pct, 2),
                 "vol_hand": vol_hand,
                 "auc_amt_yi": round(amount_wan / 10000.0, 4),

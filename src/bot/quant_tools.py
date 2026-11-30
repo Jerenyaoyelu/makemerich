@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 
 from src.bot.knowledge_base import query_stock_knowledge
+from src.bot.live_guardian import build_holdings_brief_markdown, estimate_intraday_volume_projection
 from src.collectors.auction_quote import fetch_auction_batch
 from src.collectors.em_announcements import fetch_stock_announcements
 from src.collectors.em_fundamentals import (
@@ -20,7 +21,7 @@ from src.collectors.em_market import fetch_full_market_snapshot
 from src.features.reg_pressure import compute_reg_pressure_series
 from src.features.theme_cluster import cluster_daily_themes
 from src.infra.calendar import normalize_code
-from src.infra.config import get_parquet_dir
+from src.infra.config import get_parquet_dir, load_settings
 from src.infra.http_client import build_session
 from src.infra.logger import get_logger
 from src.infra.storage import DuckDBWarehouse, OpsDB
@@ -36,8 +37,34 @@ POLICY_KW_RE = re.compile(
 # Thread-safe in-memory TTL caches (eliminates 5s Eastmoney full-scan on every weekend/repeated query!)
 _CACHE_LOCK = threading.Lock()
 _MARKET_CACHE: tuple[float, str] = (0.0, "")
+_MARKET_LAST_GOOD_INTRADAY: tuple[float, str, str] = (0.0, "", "")  # (ts, ymd, snap_block)
 _NEWS_CACHE: tuple[float, str] = (0.0, "")
 _SNAP_META_CACHE: tuple[float, dict[str, str], set[str]] = (0.0, {}, set())  # (mtime, name->code, valid_codes)
+
+
+def _fetch_tencent_major_indices_line() -> str:
+    """Ultra-fast (<0.1s) Tencent fallback for Shanghai/Shenzhen/ChiNext indices when Eastmoney times out."""
+    try:
+        with build_session() as s:
+            r = s.get("https://qt.gtimg.cn/q=sh000001,sz399001,sz399006", timeout=4)
+            r.encoding = "gbk"
+            segs = []
+            for ln in r.text.strip().splitlines():
+                if '="' not in ln:
+                    continue
+                body = ln.split('="', 1)[1].rstrip('";')
+                p = body.split("~")
+                if len(p) > 37 and p[3]:
+                    nm = p[1]
+                    px = float(p[3])
+                    pct = float(p[32]) if p[32] else 0.0
+                    amt_yi = float(p[37]) / 1e4 if p[37] else 0.0  # 万元 -> 亿元
+                    segs.append(f"{nm} {px:.2f}({pct:+.2f}%, 额{amt_yi:.0f}亿)")
+            if segs:
+                return f"【实时指数兜底（腾讯 {datetime.now().strftime('%H:%M')}）】" + " ｜ ".join(segs)
+    except Exception:
+        pass
+    return ""
 
 
 def _is_trading_hours() -> bool:
@@ -220,15 +247,29 @@ def get_realtime_market_context() -> str:
         )
         top_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in top_ind.iterrows())
         bot_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in bot_ind.iterrows())
-        parts.append(
+        snap_block = (
             f"【{snap_label}】有效标的 {len(valid)} 只｜上涨 {up_cnt} 家 / 下跌 {dn_cnt} 家 / 平盘 {flat_cnt} 家｜"
             f"全市场中位涨跌幅 {med_pct:+.2f}%｜两市总成交额 {tot_amt_tril:.2f} 万亿｜"
             f"近似涨停 {lu_approx} 家 / 跌停 {ld_approx} 家\n"
             f"【领涨行业】{top_str}\n"
             f"【领跌行业】{bot_str}"
         )
+        parts.append(snap_block)
+        if _is_trading_hours():
+            with _CACHE_LOCK:
+                global _MARKET_LAST_GOOD_INTRADAY
+                _MARKET_LAST_GOOD_INTRADAY = (now_ts, datetime.now().strftime("%Y-%m-%d"), snap_block)
     except Exception as exc:
-        parts.append(f"【全市场快照】拉取失败({exc})")
+        idx_fb = _fetch_tencent_major_indices_line()
+        if idx_fb:
+            parts.append(idx_fb)
+        today_ymd = datetime.now().strftime("%Y-%m-%d")
+        with _CACHE_LOCK:
+            lg_ts, lg_ymd, lg_block = _MARKET_LAST_GOOD_INTRADAY
+        if lg_block and lg_ymd == today_ymd and (now_ts - lg_ts) <= 7200.0:
+            parts.append(f"【全市场广度降级缓存（东财瞬断，复用今日盘中最近成功快照）】\n{lg_block}")
+        else:
+            parts.append(f"【全市场快照】东财拉取超时({exc})，请结合上方腾讯实时指数参考")
 
     if not reg.empty:
         r = reg.iloc[0]
@@ -283,19 +324,23 @@ def get_stock_xray_context(code: str) -> str:
     parts = [f"【个股穿透诊断：{c}】"]
 
     # 1. Quote (accurately labeled when market is closed!)
-    q_label = "实时盘口" if _is_trading_hours() else "最近收盘盘口快照（当前休市，非今日实时交易）"
+    is_live = _is_trading_hours()
+    q_label = "实时盘口" if is_live else "最近收盘盘口快照（当前休市，非今日实时交易）"
+    amt_label = "今日累计成交额" if is_live else "收盘成交额"
+    live_amt_yi = 0.0
     try:
         q = fetch_auction_batch([c])
         if not q.empty:
             r = q.iloc[0]
+            live_amt_yi = float(r["auc_amt_yi"] or 0.0)
             parts.append(
                 f"【{q_label}】{r['name']}({c}) 收盘/现价 {r['last_px']} 元｜开盘 {r['open_px']}({r['open_pct']:+.2f}%)｜"
-                f"前收 {r['pre_close']}｜成交额 {r['auc_amt_yi']:.2f} 亿"
+                f"前收 {r['pre_close']}｜{amt_label} {live_amt_yi:.2f} 亿"
             )
     except Exception as exc:
         parts.append(f"【{q_label}】拉取失败({exc})")
 
-    # 2. Local Parquet history + exact RegPressureEngine
+    # 2. Local Parquet history + exact RegPressureEngine + explicit prev-day FULL volume & MA5/MA20
     if wh.has_table("daily_bars") and wh.has_table("index_bars"):
         bars = wh.query("SELECT * FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 70", [c])
         if not bars.empty:
@@ -304,10 +349,22 @@ def get_stock_xray_context(code: str) -> str:
             idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
             rp = compute_reg_pressure_series(bars, idx_maps)
             last = rp.iloc[-1]
-            c_prev = last["close_raw"] * last["adj_factor"]
+            cur_af = float(last["adj_factor"] or 1.0)
+            c_prev = last["close_raw"] * cur_af
             c_60_row = rp.iloc[-min(len(rp), 61)]
             c_60 = c_60_row["close_raw"] * c_60_row["adj_factor"]
             gain60 = (c_prev / c_60 - 1.0) * 100.0 if c_60 > 0 else 0.0
+            prev_amt_yi = float(last.get("amount") or 0.0) / 1e8
+            prev_turn = float(last.get("turnover") or 0.0)
+            amt5_avg_yi = float(rp["amount"].tail(5).mean() / 1e8) if "amount" in rp.columns else prev_amt_yi
+            ma5 = float((rp["close_raw"].tail(5) * rp["adj_factor"].tail(5)).mean() / cur_af) if len(rp) >= 5 else float(last["close_raw"])
+            ma20 = float((rp["close_raw"].tail(20) * rp["adj_factor"].tail(20)).mean() / cur_af) if len(rp) >= 20 else ma5
+            vol_proj_str = ""
+            if _is_trading_hours() and live_amt_yi > 0 and prev_amt_yi > 0:
+                proj_yi, mins = estimate_intraday_volume_projection(live_amt_yi)
+                if proj_yi is not None and mins > 0:
+                    vr = proj_yi / prev_amt_yi
+                    vol_proj_str = f"｜今日盘中折算全天量≈{proj_yi:.2f}亿（对比昨日全天量比={vr:.2f}x，严禁拿盘中累计额直接当全天量）"
             # Same-day Main-Board industry limit-up resonance (proven high-alpha filter in PIT A/B eval!)
             ind_res_str = ""
             try:
@@ -322,9 +379,13 @@ def get_stock_xray_context(code: str) -> str:
                     ind_res_str = f"｜同行业当日主板涨停={icnt}家(最高{imb}板·{rtag})"
             except Exception:
                 pass
+            today_ymd = datetime.now().strftime("%Y-%m-%d")
+            amt_day_label = "当日全天成交额" if str(last["trade_date"]) == today_ymd else "上一交易日全天成交额"
             parts.append(
                 f"【历史量价与监管异动 ({last['trade_date']})】申万行业={last['industry']}{ind_res_str}｜最新连板={int(last['streak_days'])}板｜"
                 f"近60日涨幅={gain60:+.1f}%｜流通市值={float(last['mktcap_float_yi']):.1f}亿｜"
+                f"{amt_day_label}={prev_amt_yi:.2f}亿(换手{prev_turn:.2f}%，5日均额{amt5_avg_yi:.2f}亿){vol_proj_str}｜"
+                f"均线 MA5={ma5:.2f} / MA20={ma20:.2f}｜"
                 f"监管异动状态={last['reg_status']}（10日偏离={float(last['dev_10d'] or 0)*100:+.1f}%，距10日+100%红线剩 {last['boards_left']} 板，"
                 f"10日内普通异动={int(last['normal_anom_10d'])}次，卸包袱窗口={bool(last['window_release_flag'])}）"
             )
@@ -408,34 +469,124 @@ def get_action_card_and_auction_context() -> str:
                 na = wh.query("SELECT publish_ts, title FROM announcements WHERE code = ? AND is_neg_veto = 1 ORDER BY publish_ts DESC LIMIT 2", [c])
                 if not na.empty:
                     neg_detail = "｜触发负面公告：" + "；".join(f"[{x['publish_ts'][:10]}]{x['title']}" for _, x in na.iterrows())
-            status_tag = "🚨[红牌一票否决-严禁买入]" if neg_flag == 1 else "✅[通过盘后门禁-待明日竞价确认]"
+            status_tag = "🚨[红牌一票否决-严禁买入]" if neg_flag == 1 else "✅[通过盘后门禁-待下交易日竞价确认]"
+            total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+            px_raw = float(r["price_raw"] or 0.0)
+            cap_yuan = total_yuan * float(r["pos_cap"] or 0.12)
+            max_lots = int(cap_yuan // (px_raw * 100.0)) if px_raw > 0 else 0
+            afford_str = f"可买≤{max_lots}手({max_lots*100}股)" if max_lots >= 1 else f"⚠️1手需{px_raw*100:.0f}元>单票预算{cap_yuan:.0f}元(小资金超限)"
+            px_lbl = "今日收盘" if str(td) == today else "信号日收盘"
             parts.append(
                 f"- {status_tag} {c} {r['name']}（{r['track']}｜{role_s}｜{r['stage']}）\n"
-                f"  题材：{tier_s}｜潜龙分：{r['capital_score']}｜真实自由盘：{r['pit_free_yi']}亿（{inst_str}）｜昨收：{r['price_raw']}元\n"
+                f"  题材：{tier_s}｜潜龙分：{r['capital_score']}｜真实自由盘：{r['pit_free_yi']}亿（{inst_str}）｜{px_lbl}：{px_raw:.2f}元\n"
                 f"  监管异动：{r['reg_status']}（距10日+100%红线剩 {r['boards_left']} 板）｜公告催化：{r['catalyst_tag']}{neg_detail}\n"
-                f"  明日09:25有效竞价区间：{r['open_min_px']}~{r['open_max_px']}元（竞价额 {r['auc_amt_min_yi']}~{r['auc_amt_max_yi']}亿）｜单票仓位上限：{float(r['pos_cap'])*100:.0f}%\n"
+                f"  下交易日09:25有效竞价区间：{r['open_min_px']}~{r['open_max_px']}元（竞价额 {r['auc_amt_min_yi']}~{r['auc_amt_max_yi']}亿）｜单票上限：{float(r['pos_cap'])*100:.0f}%（{afford_str}）\n"
                 f"  系统纪律备注：{r['action_note']}"
             )
     dec = ops.query_df(
         "SELECT * FROM auction_decisions WHERE trade_date = (SELECT MAX(trade_date) FROM auction_decisions WHERE trade_date <= ?)",
         (today,),
     )
-    if not dec.empty:
+    now_dt = datetime.now()
+    hhmm_now = now_dt.strftime("%H:%M")
+    sig_td = str(sigs["trade_date"].iloc[0]) if not sigs.empty else ""
+    if not dec.empty and (str(dec["trade_date"].iloc[0]) == today or now_dt.weekday() >= 5 or hhmm_now < "09:25"):
         td2 = dec["trade_date"].iloc[0]
         parts.append(f"【最近已发生的 09:25 竞价定盘 ({td2})】：")
         for _, r in dec.iterrows():
             parts.append(f"- [{r['decision']}] {r['code']} {r['name']} 开{r['open_px']}({r['open_pct']:+.2f}%)：{r['reason']}")
+    elif now_dt.weekday() < 5 and ("09:25" <= hhmm_now <= "15:10") and not sigs.empty and sig_td < today:
+        # Live Tencent fallback ONLY during active trading day for PRIOR-day's action card (NEVER post-close against tomorrow's card!)
+        try:
+            live_q = fetch_auction_batch(sigs["code"].astype(str).tolist())
+            if not live_q.empty:
+                qmap = live_q.set_index("code").to_dict("index")
+                parts.append(f"【今日 ({today} {hhmm_now}) 作战卡实时开盘对照（腾讯盘口直连）】：")
+                for _, sr in sigs.iterrows():
+                    c = str(sr["code"])
+                    q = qmap.get(c)
+                    if not q or float(q.get("open_px") or 0) <= 0:
+                        continue
+                    opx = float(q["open_px"])
+                    lpx = float(q["last_px"] or opx)
+                    opct = float(q["open_pct"] or 0.0)
+                    omin, omax = float(sr["open_min_px"]), float(sr["open_max_px"])
+                    in_win = (omin <= opx <= omax) and int(sr["neg_flag"]) == 0
+                    tag = "✅开盘落入有效区" if in_win else "❌开盘未达/超门槛(PASS)"
+                    parts.append(
+                        f"- [{tag}] {c} {sr['name']} 实际开盘 {opx:.2f}({opct:+.2f}%) / 现价 {lpx:.2f}（门槛 {omin:.2f}~{omax:.2f}）"
+                    )
+        except Exception:
+            parts.append("【今日 09:25 竞价定盘】暂未写入定盘表，可发送 `立刻拉竞价` 强制刷新。")
     else:
         parts.append("【下个交易日 09:25 竞价定盘】尚未开盘，暂无竞价结果（严禁编造或提前假设竞价已发生！）。")
+
+    # Strictly match latest regime_history trade_date so non-panic days NEVER serve weeks-old reversal signals!
+    latest_reg_td = get_latest_trade_date()
+    revs = ops.query_df(
+        "SELECT * FROM reversal_signals WHERE trade_date = ? AND neg_flag = 0 ORDER BY score DESC LIMIT 3",
+        (latest_reg_td,),
+    )
+    if not revs.empty:
+        r_items = [
+            f"{r['code']}{r['name']}({r['pattern_tag']}|开盘<={r['entry_max_px']}|5日收割)"
+            for _, r in revs.iterrows()
+        ]
+        parts.append(f"【轨三·冰点错杀反转候选预览 ({latest_reg_td})】" + "；".join(r_items) + "（完整计划请调 get_reversal_candidates）")
+
     return "\n".join(parts) if parts else "当前尚无作战卡或竞价记录。"
+
+
+def get_reversal_candidates_context(limit: int = 5) -> str:
+    """Tool: read Track 3 Main-Board panic-reversal candidates (strictly aligned to latest closed trade_date)."""
+    ops = OpsDB()
+    latest_td = get_latest_trade_date()
+    revs = ops.query_df(
+        "SELECT * FROM reversal_signals WHERE trade_date = ? AND neg_flag = 0 ORDER BY score DESC LIMIT ?",
+        (latest_td, int(limit)),
+    )
+    if revs.empty:
+        return (
+            f"【轨三·冰点错杀反转候选池 ({latest_td})】今日 0 只候选（非冰点日按纪律空等）。\n"
+            "8年2.5万实盘组合回测证明：仅在大盘恐慌冰点（全市场涨占比≤18% 或 3日中位≤-3.5%）买入"
+            "「60日活跃趋势股(ret60≥0) + 5日急跌超跌(RSI6≤18) + PIT机构<1% + 股价≤25元（H6+PIT）」，"
+            "2019–2026年8年全部正收益（2.5万→5.39万，年化+10.7%，回撤-18.0%，样本外24–26年+30.3%）。非冰点日绝不强行开仓！"
+        )
+    lines = [f"【轨三·冰点错杀反转波段候选 ({latest_td})】共 {len(revs)} 只（H6+PIT机构<1%+股价≤25元，8年2.5万实盘组合验证通过）："]
+    total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+    for _, r in revs.iterrows():
+        n3 = float(r.get("main_net_3d_yi") or 0.0)
+        px = float(r["close_raw"] or 0.0)
+        cap_yuan = total_yuan * float(r["pos_cap"] or 0.25)
+        lots = int(cap_yuan // (px * 100.0)) if px > 0 else 0
+        lines.append(
+            f"- **{r['code']} {r['name']}**（{r['industry']}｜形态：`{r['pattern_tag']}`｜综合分 `{float(r['score']):.1f}`）\n"
+            f"  收盘 `{px:.2f}`（当日 `{float(r['pct']):+.2f}%`｜60日回撤 `{float(r['drawdown_60d']):.1f}%`｜RSI14 `{float(r['rsi14']):.1f}`｜近3日主力 `{n3:+.2f}亿`）\n"
+            f"  执行计划：次日开盘 ≤ **`{float(r['entry_max_px']):.2f}`** 单笔下单（预算≤`{cap_yuan:.0f}`元≈`{lots}`手，忌分批吃5元最低佣金）｜持有满 5 交易日收割｜极端-15%黑天鹅线 `{float(r['stop_loss_px']):.2f}`\n"
+            f"  纪律：{r['action_note']}"
+        )
+    return "\n".join(lines)
 
 
 def get_positions_context() -> str:
     ops = OpsDB()
     wh = DuckDBWarehouse()
+    cfg_risk = load_settings().get("risk") or {}
+    total_yuan = float(cfg_risk.get("account_total_yuan", 25000))
     pos = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY entry_date DESC")
+    alerts = ops.list_price_alerts(active_only=True)
     if pos.empty:
-        return "【当前持仓】空仓（0 只 OPEN 持仓）。"
+        base = f"【当前持仓】空仓（0 只 OPEN 持仓｜参考总资产 {total_yuan:.0f} 元，可用现金 100%）。"
+        if not alerts.empty:
+            al_str = "；".join(
+                f"#{int(a['alert_id'])} {a['code']}{a['name']} {'≥' if a['direction']=='GTE' else '≤'}{a['trigger_px']}({a['action_text']})"
+                for _, a in alerts.head(6).iterrows()
+            )
+            base += f"\n【已激活的自动价格提醒】{al_str}"
+        return base
+
+    long_pct = 0.0
+    short_pct = 0.0
     lines = [f"【当前持仓】共 {len(pos)} 只："]
     for _, p in pos.iterrows():
         latest_bar = {"close_raw": float(p["entry_price"]), "is_limit_up": 0, "is_limit_down": 0}
@@ -450,13 +601,37 @@ def get_positions_context() -> str:
         adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5)
         acc = str(p.get("account_type") or p["track"])
         sh = int(p.get("shares") or 0)
+        pp = float(p.get("pos_pct") or 0.0)
+        if acc == "LONG_CORE" or str(p["track"]) == "LONG_CORE":
+            long_pct += pp
+        elif acc != "SIM_SHORT":
+            short_pct += pp
         sh_s = f"｜{sh}股" if sh > 0 else ""
         rnote = str(p.get("review_note") or "").strip()
         rn_s = f"｜备注：{rnote[:120]}" if rnote else ""
         lines.append(
             f"- #{int(p['pos_id'])} {p['code']} {p['name']} (账户:{acc} / 轨道:{p['track']}) "
-            f"成本{float(p['entry_price']):.2f}{sh_s} 仓位{float(p['pos_pct'])*100:.0f}%{rn_s} → 指令 `{adv.action}`：{adv.reason}"
+            f"成本{float(p['entry_price']):.2f}{sh_s} 仓位{pp*100:.0f}%{rn_s} → 指令 `{adv.action}`：{adv.reason}"
         )
+
+    # Explicit separated dual-track capital accounting (NEVER deduct LONG_CORE from TRACK1_RELAY cap!)
+    cash_pct = max(0.0, 1.0 - long_pct - short_pct)
+    cash_yuan = total_yuan * cash_pct
+    t1_single_yuan = min(cash_yuan, total_yuan * float(cfg_risk.get("track1_single_pos_cap", 0.12)))
+    t3_single_yuan = min(cash_yuan, total_yuan * float(cfg_risk.get("track3_single_pos_cap", 0.15)))
+    lines.append(
+        f"【双轨资金池独立核算（严禁把长线底仓从短线轨一上限里重复扣减！）】"
+        f"参考总资产≈{total_yuan:.0f}元｜长线底仓已用 {long_pct*100:.0f}%｜实盘短线已用 {short_pct*100:.0f}%｜"
+        f"剩余可用现金≈{cash_yuan:.0f}元({cash_pct*100:.0f}%)｜轨一单票上限≈{t1_single_yuan:.0f}元 / 轨三反转单票上限≈{t3_single_yuan:.0f}元"
+    )
+    if not alerts.empty:
+        al_lines = [
+            f"  - #{int(a['alert_id'])} {a['code']} {a['name']} [{'≥' if a['direction']=='GTE' else '≤'}{float(a['trigger_px']):.2f}元 · {a['alert_type']}] {a['action_text']}"
+            for _, a in alerts.head(10).iterrows()
+        ]
+        lines.append("【盘中自动盯盘价格提醒（已生效，触价自动推飞书卡片）】\n" + "\n".join(al_lines))
+    else:
+        lines.append("【盘中自动盯盘价格提醒】当前 0 条（可用 add_price_alert 为持仓设置真实盘中自动止损/止盈推送）。")
     return "\n".join(lines)
 
 
@@ -832,9 +1007,13 @@ def manage_portfolio_and_watchlist_context(
     shares: int = 0,
     pos_pct: float = 0.0,
     target_buy_px: float = 0.0,
+    trigger_px: float = 0.0,
+    direction: str = "LTE",
+    alert_type: str = "CUSTOM",
+    alert_id: int = 0,
     note: str = "",
 ) -> str:
-    """Tool: read/write live or simulated positions, 60-trade stats, and SHORT/LONG watchlists in ops.db."""
+    """Tool: read/write live or simulated positions, real-time intraday price alerts, 60-trade stats, and watchlists."""
     ops = OpsDB()
     act = (action or "list_positions").strip().lower()
     now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -845,6 +1024,28 @@ def manage_portfolio_and_watchlist_context(
 
     if act == "list_positions":
         return get_positions_context()
+
+    if act == "holdings_brief":
+        built = build_holdings_brief_markdown(stage="MANUAL", ops=ops)
+        return built[2] if built else "【当前持仓】空仓（0 只 OPEN 持仓）。"
+
+    if act == "list_price_alerts":
+        al = ops.list_price_alerts(active_only=True)
+        if al.empty:
+            return "【盘中自动盯盘价格提醒】当前 0 条激活提醒。"
+        lines = [f"【盘中自动盯盘价格提醒（共 {len(al)} 条，交易时段每 2 分钟自动扫描并推飞书卡片）】"]
+        for _, r in al.iterrows():
+            sym = "≥" if str(r["direction"]).upper() == "GTE" else "≤"
+            lines.append(f"- `#{int(r['alert_id'])}` `{r['code']} {r['name']}` **{sym} {float(r['trigger_px']):.2f}元**（{r['alert_type']}）｜{r['action_text']}")
+        return "\n".join(lines)
+
+    if act == "delete_price_alert":
+        if int(alert_id) <= 0:
+            return "删除提醒失败：请提供有效的 alert_id 编号。"
+        deleted = ops.delete_price_alert(int(alert_id))
+        if deleted <= 0:
+            return f"未找到编号为 `#{int(alert_id)}` 的价格提醒，无需删除。"
+        return f"🗑️ 已删除价格提醒 `#{int(alert_id)}`。"
 
     if act == "list_watchlist":
         wl = ops.list_watchlist()
@@ -860,6 +1061,77 @@ def manage_portfolio_and_watchlist_context(
     c, nm, is_inv = _resolve_single_stock(stock)
     if is_inv or not c:
         return f"操作失败：未识别到有效 A 股代码 `{stock}`。"
+
+    if act == "add_price_alert":
+        px = float(trigger_px or price or target_buy_px or 0.0)
+        if px <= 0:
+            return f"设置价格提醒失败：请提供有效的触发价 trigger_px（当前={px}）。"
+        raw_dir = str(direction or "").strip().upper()
+        raw_type = str(alert_type or "").strip().upper()
+        # Respect explicit direction ALWAYS (so LTE + TAKE_PROFIT works as trailing stop!), infer only when omitted!
+        if raw_dir in ("GTE", ">=", "UP", "ABOVE"):
+            dir_norm = "GTE"
+        elif raw_dir in ("LTE", "<=", "DOWN", "BELOW"):
+            dir_norm = "LTE"
+        else:
+            dir_norm = "GTE" if raw_type in ("TAKE_PROFIT", "PROFIT", "BREAKOUT") else "LTE"
+        eff_type = raw_type if raw_type and raw_type != "CUSTOM" else ("TAKE_PROFIT" if dir_norm == "GTE" else "STOP_LOSS")
+        aid = ops.add_price_alert(
+            code=c,
+            trigger_px=px,
+            direction=dir_norm,
+            alert_type=eff_type,
+            action_text=note or ("触及上方目标位，按计划分批兑现" if dir_norm == "GTE" else "跌破防守位，按纪律止损/减仓"),
+            name=nm,
+        )
+        sym = "≥" if dir_norm == "GTE" else "≤"
+        return f"✅ 已开通盘中自动价格提醒 `#{aid}`：`{c} {nm}` **{sym} `{px:.2f}` 元**（{eff_type}｜{note or '按纪律执行'}）。全天交易时段自动扫描，触价即刻主动推送飞书预警卡片！"
+
+    if act == "reduce_position":
+        if price <= 0 or int(shares) <= 0:
+            return f"部分减仓记录失败：请同时提供卖出价 price({price}) 与卖出股数 shares({shares})。"
+        open_pos = ops.query_df(
+            "SELECT * FROM positions WHERE code = ? AND status = 'OPEN' ORDER BY pos_id DESC LIMIT 1",
+            (c,),
+        )
+        if open_pos.empty:
+            return f"未找到 `{c} {nm}` 的 OPEN 持仓记录。"
+        row = open_pos.iloc[0]
+        pid = int(row["pos_id"])
+        cur_sh = int(row.get("shares") or 0)
+        sell_sh = int(shares)
+        entry_px = float(row["entry_price"])
+        pnl_pct = ((float(price) / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
+        if cur_sh <= 0 or sell_sh >= cur_sh:
+            ops.execute(
+                "UPDATE positions SET status='CLOSED', exit_date=?, exit_price=?, exit_reason=?, pnl_pct=?, updated_at=? WHERE pos_id=?",
+                (today, float(price), note or "全部减仓平仓", pnl_pct, now_s, pid),
+            )
+            return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）。"
+        rem_sh = cur_sh - sell_sh
+        old_pct = float(row.get("pos_pct") or 0.10)
+        new_pct = round(old_pct * (rem_sh / cur_sh), 4)
+        # Log partial closed leg for realized P&L & 60-trade stats, and update remaining OPEN holding
+        ops.execute(
+            """
+            INSERT INTO positions (code, name, track, account_type, entry_regime, entry_date, entry_price, shares, pos_pct, status, exit_date, exit_price, exit_reason, review_note, pnl_pct, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,'CLOSED',?,?,?,?,?,?)
+            """,
+            (
+                c, nm, str(row["track"]), str(row.get("account_type") or "LIVE_SHORT"),
+                str(row.get("entry_regime") or ""), str(row["entry_date"]), entry_px,
+                sell_sh, round(old_pct * (sell_sh / cur_sh), 4), today, float(price),
+                note or "分批减仓兑现", note or "", round(pnl_pct, 2), now_s,
+            ),
+        )
+        ops.execute(
+            "UPDATE positions SET shares = ?, pos_pct = ?, updated_at = ? WHERE pos_id = ?",
+            (rem_sh, new_pct, now_s, pid),
+        )
+        return (
+            f"✅ 已记录部分减仓：`{c} {nm}` 卖出 **`{sell_sh}` 股** @ `{price:.2f}`（成本 `{entry_px:.2f}`｜该笔盈亏 **`{pnl_pct:+.2f}%`**）。\n"
+            f"- 剩余持仓：`{rem_sh}` 股（估算仓位 `{new_pct*100:.0f}%`），已同步更新账本。"
+        )
 
     if act == "add_watchlist":
         b = "LONG" if str(bucket).upper() in ("LONG", "长线", "底仓") else "SHORT"
@@ -980,8 +1252,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_action_card",
-            "description": "【纯只读查询】读取makemerich系统数据库里已有的最新潜龙分作战卡、PIT机构占比、负面公告一票否决原因、明日09:25有效竞价区间及已发生的竞价定盘结果。注意：本工具不会重新拉取行情或重算筛选，严禁谎称“刚才已重新运行筛选”。",
+            "description": "【纯只读查询】读取makemerich系统数据库里已有的最新潜龙分作战卡、PIT机构占比、负面公告一票否决原因、明日09:25有效竞价区间、已发生的竞价定盘结果及轨三反转波段预览。注意：本工具不会重新拉取日线重算筛选，严禁谎称“刚才已重新运行筛选”。",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_reversal_candidates",
+            "description": "【轨三·冰点错杀反转波段选股（8年2.5万实盘组合验证通过 H6+PIT）】读取最新交易日主板大盘恐慌冰点错杀候选股（仅在大盘涨占比≤18%或3日中位≤-3.5%时触发，要求60日涨幅≥0、5日急跌≤-10%、RSI6≤18、PIT机构<1%、股价≤25元），非冰点日按纪律返回0只。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "返回标的数量，默认5"}
+                },
+                "required": [],
+            },
         },
     },
     {
@@ -1077,7 +1363,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_portfolio_and_watchlist",
-            "description": "查询或记录用户的实盘/模拟盘持仓（含开仓/修改轨道仓位股数/删除错记/平仓及MA5退出纪律检查）、查询60笔模拟盘胜率复盘统计，以及管理短线/长线自选池（支持设置长线目标低吸价）。修改已有持仓的轨道、仓位或股数时，必须用 update_position（不要重复 open_position！且只需传入要改的字段，未传字段会自动保留原值）。纯增删改持仓或自选操作完成后直接简洁确认即可，不要顺手额外调用 get_stock_xray / get_stock_fundamentals / get_capital_flow_and_lhb。",
+            "description": "查询或记录用户的实盘/模拟盘持仓（含开仓/修改轨道仓位股数/删除错记/平仓、实时持仓操作简报 holdings_brief、双轨资金池独立核算）、管理真实的盘中自动飞书价格提醒（add_price_alert / list_price_alerts / delete_price_alert，交易时段每2分钟自动扫描触价即推飞书卡片）、查询60笔模拟盘统计及自选池。修改已有持仓请用 update_position；纯增删改完成后直接简洁确认即可。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1085,25 +1371,34 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "string",
                         "enum": [
                             "list_positions",
+                            "holdings_brief",
                             "sim_stats",
                             "list_watchlist",
                             "add_watchlist",
                             "remove_watchlist",
                             "open_position",
                             "update_position",
+                            "reduce_position",
                             "delete_position",
                             "close_position",
+                            "add_price_alert",
+                            "list_price_alerts",
+                            "delete_price_alert",
                         ],
                     },
                     "stock": {"type": "string", "description": "股票代码或简称（写操作必填）"},
                     "bucket": {"type": "string", "enum": ["SHORT", "LONG"], "description": "自选池分类：SHORT(短线情绪) 或 LONG(长线底仓)"},
-                    "track": {"type": "string", "description": "持仓轨道：TRACK1_SIM(短线模拟盘) / TRACK1_RELAY(短线实盘) / LONG_CORE(长线底仓)；update_position 若不修改可留空"},
-                    "account_type": {"type": "string", "description": "账户类型：SIM_SHORT / LIVE_SHORT / LONG_CORE；update_position 若不修改可留空"},
+                    "track": {"type": "string", "description": "持仓轨道：TRACK1_SIM / TRACK1_RELAY / TRACK3_REVERSAL / LONG_CORE；update_position 不修改可留空"},
+                    "account_type": {"type": "string", "description": "账户类型：SIM_SHORT / LIVE_SHORT / LONG_CORE；update_position 不修改可留空"},
                     "price": {"type": "number", "description": "买入或卖出成交价"},
                     "shares": {"type": "integer", "description": "买入股数"},
-                    "pos_pct": {"type": "number", "description": "仓位占比(0-1)，如 0.44 表示 44%；update_position 若不修改可留空"},
+                    "pos_pct": {"type": "number", "description": "仓位占比(0-1)，如 0.44 表示 44%；update_position 不修改可留空"},
                     "target_buy_px": {"type": "number", "description": "可选，加自选时设置的目标低吸提醒价（元）"},
-                    "note": {"type": "string", "description": "备注或买卖/复盘理由"},
+                    "trigger_px": {"type": "number", "description": "设置盘中自动提醒时的触发价（元）"},
+                    "direction": {"type": "string", "enum": ["LTE", "GTE"], "description": "触发方向：LTE(跌破/<=，用于止损或低吸) 或 GTE(突破/>=，用于止盈或突破)"},
+                    "alert_type": {"type": "string", "enum": ["STOP_LOSS", "TAKE_PROFIT", "REDUCE", "BUY_DIP", "BREAKOUT", "CUSTOM"], "description": "提醒类型"},
+                    "alert_id": {"type": "integer", "description": "删除价格提醒时的 alert_id 编号"},
+                    "note": {"type": "string", "description": "备注、买卖/复盘理由，或触价时推送的提醒操作指令"},
                 },
                 "required": ["action"],
             },
@@ -1134,6 +1429,8 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
             res = get_realtime_market_context()
         elif name == "get_action_card":
             res = get_action_card_and_auction_context()
+        elif name == "get_reversal_candidates":
+            res = get_reversal_candidates_context(int(args.get("limit") or 5))
         elif name == "get_stock_xray":
             stock = str(args.get("stock") or "")
             c, _, inv = _resolve_single_stock(stock)
@@ -1165,6 +1462,10 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
                 shares=int(args.get("shares") or 0),
                 pos_pct=raw_pct,
                 target_buy_px=float(args.get("target_buy_px") or 0.0),
+                trigger_px=float(args.get("trigger_px") or 0.0),
+                direction=str(args.get("direction") or ""),
+                alert_type=str(args.get("alert_type") or ""),
+                alert_id=int(args.get("alert_id") or 0),
                 note=str(args.get("note") or ""),
             )
         elif name == "query_stock_knowledge":

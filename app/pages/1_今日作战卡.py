@@ -15,12 +15,15 @@ from src.infra.storage import OpsDB
 st.title("🎯 今日作战卡（反复杂 3-2-1 纪律）")
 ops = OpsDB()
 
-# P0 Guardrail: Global banner when 0 strategies have passed 7-year Bootstrap admission
-bt_pass = ops.query_df("SELECT COUNT(*) AS n_pass, (SELECT COUNT(*) FROM backtest_reports) AS n_tot FROM backtest_reports WHERE passed_admission = 1")
+# P0 Guardrail: Global banner strictly for Track 1/2 relay strategies (never masked by Track 3 rev_* passes!)
+bt_pass = ops.query_df(
+    "SELECT COUNT(*) AS n_pass, (SELECT COUNT(*) FROM backtest_reports WHERE report_id NOT LIKE 'rev_%') AS n_tot "
+    "FROM backtest_reports WHERE passed_admission = 1 AND report_id NOT LIKE 'rev_%'"
+)
 if not bt_pass.empty and int(bt_pass["n_pass"].iloc[0]) == 0:
     st.error(
-        f"🚨 **研究 / 模拟盘观察模式**：当前回测库中 `{int(bt_pass['n_pass'].iloc[0])} / {int(bt_pass['n_tot'].iloc[0])}` 组机械买点通过 7 年统计准入门禁。"
-        "**严禁按本页信号或 09:25 GO 标签机械实盘重仓跟单！** 仅作为容器缩小器 + 排雷雷达 + 09:30–10:30 人工盘口辅助。"
+        f"🚨 **轨一/轨二研究观察模式**：当前连板/接力回测库中 `{int(bt_pass['n_pass'].iloc[0])} / {int(bt_pass['n_tot'].iloc[0])}` 组机械买点通过 7 年统计准入门禁。"
+        "**严禁按轨一/轨二作战卡或 09:25 GO 标签机械实盘重仓跟单！** 仅作为容器缩小器 + 排雷雷达 + 09:30–10:30 人工盘口辅助（轨三冰点错杀反转 H6+PIT 已单独通过 8 年 2.5 万组合验证）。"
     )
 
 # 1. Top 30%: Big Traffic-Light Market Regime Banner
@@ -38,6 +41,7 @@ STATE_META = {
     "S1_ICE_SWITCH": ("warning", "🟡 S1 冰点试错 / 周期切换期 — 轻仓试错 Top 3 潜龙（轨一≤25% / 轨二≤20%）"),
     "S1_NORMAL": ("info", "⚪ S1 常态震荡期 — 严选龙头与容量中军（轨一≤20% / 轨二≤25%）"),
     "S2_RELAY_BULL": ("success", "🟢 S2 连板情绪主升期 — 轨一主攻窗口（轨一≤45% / 轨二≤30%）"),
+    "S2_CLIMAX_OVERHEAT": ("warning", "🟠 S2 极端高潮过热期 — 谨防次日强分歧！已自动封禁普通首板并压降仓位（轨一≤15% / 轨二≤20%）"),
     "S3_CAPACITY_TREND": ("info", "🔵 S3 放量容量趋势期 — 切轨二主线容量中军（轨一≤10% / 轨二≤55%）"),
 }
 box_type, banner = STATE_META.get(state, ("info", state))
@@ -112,3 +116,34 @@ else:
                     }
                 )
             st.dataframe(pd.DataFrame(veto_rows), use_container_width=True, hide_index=True)
+
+st.divider()
+
+# 3. Track 3: Imminent Reversal Swing Candidates (底部/回踩反转波段 — 收割一波)
+rev_df = ops.query_df(
+    "SELECT * FROM reversal_signals WHERE trade_date = ? AND neg_flag = 0 ORDER BY score DESC",
+    (td,),
+)
+st.subheader(f"📈 轨三 · 冰点低机构活跃股错杀反转（8年2.5万实盘组合验证通过 H6+PIT | 当前 {len(rev_df)} 只）")
+st.caption("2019–2026 实盘组合验证（含5元最低佣金+整百股）：仅在大盘恐慌冰点（涨占比≤18%或3日中位≤-3.5%）买入「60日涨幅≥0 + 5日急跌≤-10% + RSI6≤18 + PIT机构<1% + 股价≤25元」，8/8年正收益（2.5万→5.39万，年化+10.7%，回撤-18.0%，单票25%满5日收割）。非冰点日按纪律 0 候选。")
+if rev_df.empty:
+    st.info("今日非大盘恐慌冰点（或无符合错杀条件的主板标的），轨三保持 0 候选，耐心等待真正冰点出手。")
+else:
+    for _, rr in rev_df.iterrows():
+        with st.container(border=True):
+            r1, r2, r3 = st.columns([2.2, 2.4, 1.0])
+            r1.markdown(f"### `{rr['code']}` {rr['name']} — **{rr['industry']}**")
+            r2.markdown(f"**反转形态**：`{rr['pattern_tag']}` ｜ **综合评分**：`{float(rr['score']):.1f}` ｜ **盈亏比**：`{float(rr['rr_ratio']):.2f}`")
+            r3.markdown(f"**单票上限**：`{float(rr['pos_cap'])*100:.0f}%`")
+
+            d1, d2, d3 = st.columns(3)
+            d1.markdown(
+                f"**收盘**：`{float(rr['close_raw']):.2f} 元`（`{float(rr['pct']):+.2f}%`）｜ **60日回撤**：`{float(rr['drawdown_60d']):.1f}%`"
+            )
+            d2.markdown(
+                f"**低吸区**：`{float(rr['entry_min_px']):.2f} ~ {float(rr['entry_max_px']):.2f} 元` ｜ **止损**：`{float(rr['stop_loss_px']):.2f}` ｜ **目标**：`{float(rr['target_px']):.2f}`"
+            )
+            d3.markdown(
+                f"**量比**：`{float(rr['vol_ratio']):.2f}x` ｜ **RSI14**：`{float(rr['rsi14']):.1f}` ｜ **近3日主力**：`{float(rr.get('main_net_3d_yi') or 0.0):+.2f} 亿`"
+            )
+            st.caption(f"📌 波段纪律：{rr['action_note']}")

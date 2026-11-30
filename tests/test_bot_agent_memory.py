@@ -85,11 +85,12 @@ def test_lhb_classifier_and_knowledge_base_and_tool_schemas():
     kb3 = query_stock_knowledge("封单比5%陷阱与潜龙分")
     assert "0.735" in kb3
 
-    assert len(TOOL_SCHEMAS) == 10
+    assert len(TOOL_SCHEMAS) == 11
     names = {t["function"]["name"] for t in TOOL_SCHEMAS}
     assert {
         "get_market_regime_and_breadth",
         "get_action_card",
+        "get_reversal_candidates",
         "get_stock_xray",
         "compare_stocks",
         "get_stock_fundamentals",
@@ -159,9 +160,11 @@ def test_fast_auction_check_and_catchup_and_guardian_window(tmp_path: Path, monk
     t_bad, m_bad = fast_premarket_auction_check("002651", 15.00, 0.14)
     assert "异常" in m_bad or "核对" in m_bad or "涨停板" in m_bad
 
-    # Guardian window check
+    # Guardian window check (full A-share trading hours: 09:25-11:32 & 13:00-14:58 weekdays)
     assert _in_guardian_window(dt(2026, 11, 30, 9, 45))[0] is True  # Monday 09:45
-    assert _in_guardian_window(dt(2026, 11, 30, 11, 15))[0] is False  # Monday 11:15
+    assert _in_guardian_window(dt(2026, 11, 30, 11, 15))[0] is True  # Monday 11:15 (morning session active!)
+    assert _in_guardian_window(dt(2026, 11, 30, 12, 15))[0] is False  # Monday 12:15 (lunch break)
+    assert _in_guardian_window(dt(2026, 11, 30, 13, 30))[0] is True  # Monday 13:30 (afternoon session active!)
     assert _in_guardian_window(dt(2026, 11, 30, 14, 48))[0] is True  # Monday 14:48
     assert _in_guardian_window(dt(2026, 11, 29, 9, 45))[0] is False  # Sunday
 

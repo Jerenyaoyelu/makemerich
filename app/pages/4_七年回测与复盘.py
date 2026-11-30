@@ -64,6 +64,7 @@ STATE_CN = {
     "S1_ICE_SWITCH": "S1 冰点切换",
     "S1_NORMAL": "S1 常规震荡",
     "S2_RELAY_BULL": "S2 接力主升",
+    "S2_CLIMAX_OVERHEAT": "S2 连续高潮过热",
     "S3_CAPACITY_TREND": "S3 容量趋势",
 }
 reg = ops.query_df(

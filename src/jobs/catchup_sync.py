@@ -131,12 +131,52 @@ def run_catchup_sync(
             beg_dt = datetime.strptime(missing_bars[0], "%Y-%m-%d") - timedelta(days=25)
             beg_ymd = beg_dt.strftime("%Y%m%d")
             end_ymd = missing_bars[-1].replace("-", "")
-            codes = meta_df["code"].astype(str).tolist()
             meta_map = meta_df.set_index("code").to_dict("index")
 
-            kdf = fetch_kline_batch(codes, beg=beg_ymd, end=end_ymd, workers=10)
+            kdf = fetch_kline_batch(meta_df[["code", "name", "industry"]], beg=beg_ymd, end=end_ymd, workers=10)
             if not kdf.empty:
                 target_set = set(missing_bars)
+                # Anchor each stock's adj_factor seamlessly onto its latest existing bar BEFORE missing_bars[0]!
+                anchor_map: dict[str, tuple[float, float]] = {}
+                if wh.has_table("daily_bars"):
+                    prev_anchor = wh.query(
+                        """
+                        SELECT code, trade_date, close_raw, adj_factor
+                        FROM (
+                            SELECT code, trade_date, close_raw, adj_factor,
+                                   ROW_NUMBER() OVER (PARTITION BY code ORDER BY trade_date DESC) AS rn
+                            FROM daily_bars
+                            WHERE trade_date < ?
+                        )
+                        WHERE rn = 1
+                        """,
+                        [missing_bars[0]],
+                    )
+                    if not prev_anchor.empty:
+                        for _, ar in prev_anchor.iterrows():
+                            anchor_map[str(ar["code"])] = (
+                                str(ar["trade_date"]),
+                                float(ar["adj_factor"] or 1.0),
+                            )
+
+                if anchor_map:
+                    # Rescale each stock's local window adj_factor so its anchor date matches warehouse adj_factor
+                    scales: dict[str, float] = {}
+                    for code, grp in kdf.groupby("code", sort=False):
+                        anc = anchor_map.get(str(code))
+                        if not anc:
+                            continue
+                        anc_date, anc_af = anc
+                        match = grp[grp["trade_date"] == anc_date]
+                        if not match.empty and float(match["adj_factor"].iloc[0]) > 0:
+                            scales[str(code)] = anc_af / float(match["adj_factor"].iloc[0])
+                        else:
+                            pre = grp[grp["trade_date"] < missing_bars[0]]
+                            if not pre.empty and float(pre["adj_factor"].iloc[-1]) > 0:
+                                scales[str(code)] = anc_af / float(pre["adj_factor"].iloc[-1])
+                    if scales:
+                        kdf["adj_factor"] = kdf["adj_factor"] * kdf["code"].map(lambda c: scales.get(str(c), 1.0))
+
                 sub = kdf[kdf["trade_date"].isin(target_set)].copy()
                 if not sub.empty:
                     sub["name"] = sub["code"].map(lambda c: meta_map.get(c, {}).get("name", ""))

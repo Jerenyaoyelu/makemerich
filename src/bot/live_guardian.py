@@ -3,41 +3,326 @@ from __future__ import annotations
 from datetime import datetime
 import threading
 import time
+from typing import Any
 
 import pandas as pd
 
 from src.collectors.auction_quote import fetch_auction_batch
+from src.infra.http_client import build_session
 from src.infra.logger import get_logger
 from src.infra.notifier import send_feishu_card
-from src.infra.storage import OpsDB
+from src.infra.storage import DuckDBWarehouse, OpsDB
+from src.strategy.exit_engine import evaluate_live_position_exit
 
 log = get_logger("bot.live_guardian")
 
+# Shared execution lock imported by feishu_ai_bot.py to prevent concurrent post_close/pre_market races!
+JOB_EXEC_LOCK = threading.Lock()
+
 _GUARDIAN_STARTED = False
+_SCHEDULER_STARTED = False
 _GUARDIAN_LOCK = threading.Lock()
 _SENT_ALERTS: set[tuple[str, str, str]] = set()
+_RAN_SLOTS: set[tuple[str, str]] = set()
+_SLOT_FAIL_COUNTS: dict[tuple[str, str], int] = {}
+_TRADING_DAY_CACHE: tuple[str, float, bool] = ("", 0.0, False)
+
+# Empirical A-share U-shaped intraday cumulative turnover profile (elapsed trading minutes -> cumulative fraction)
+_ASHARE_VOL_CURVE: list[tuple[int, float]] = [
+    (0, 0.03),
+    (5, 0.09),
+    (15, 0.17),
+    (30, 0.27),
+    (60, 0.42),
+    (90, 0.51),
+    (120, 0.57),
+    (150, 0.67),
+    (180, 0.77),
+    (210, 0.87),
+    (240, 1.00),
+]
+
+
+def is_today_a_share_trading_day(now: datetime | None = None) -> bool:
+    """Verify via live Tencent sh000001 timestamp whether today is an actual A-share trading day.
+    Eliminates false alerts on Chinese weekday public holidays (Spring Festival / National Day / May Day)!
+    """
+    global _TRADING_DAY_CACHE
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    today_ymd = now.strftime("%Y%m%d")
+    hhmm = now.strftime("%H:%M")
+    if hhmm < "09:16":
+        return True
+    c_ymd, c_ts, c_open = _TRADING_DAY_CACHE
+    now_ts = time.time()
+    if c_ymd == today_ymd and (c_open or (now_ts - c_ts) < 180.0):
+        return c_open
+    try:
+        with build_session() as s:
+            r = s.get("https://qt.gtimg.cn/q=sh000001", timeout=4)
+            r.encoding = "gbk"
+            body = r.text.split('="', 1)[1].rstrip('";\r\n')
+            parts = body.split("~")
+            q_date = str(parts[30])[:8] if len(parts) > 30 else ""
+            is_open = q_date == today_ymd
+            _TRADING_DAY_CACHE = (today_ymd, now_ts, is_open)
+            return is_open
+    except Exception as exc:
+        log.warning("Trading-day probe failed (%s); conservatively skipping tick", exc)
+        return False
+
+
+def _slot_already_done(ops: OpsDB, today: str, slot_key: str) -> bool:
+    if (today, slot_key) in _RAN_SLOTS:
+        return True
+    val = ops.get_setting(f"sched_slot:{today}:{slot_key}", "")
+    if val:
+        _RAN_SLOTS.add((today, slot_key))
+        return True
+    return False
+
+
+def _mark_slot_done(ops: OpsDB, today: str, slot_key: str) -> None:
+    _RAN_SLOTS.add((today, slot_key))
+    try:
+        ops.set_setting(f"sched_slot:{today}:{slot_key}", datetime.now().strftime("%H:%M:%S"))
+    except Exception:
+        pass
 
 
 def _in_guardian_window(now: datetime | None = None) -> tuple[bool, int]:
-    """Return (is_active, sleep_seconds). Active during 09:30-10:35 (120s) and 14:40-14:56 (180s) weekdays."""
+    """Full A-share trading hours with fast 30s polling during 09:25-10:00 & 14:35-14:58 golden windows."""
     now = now or datetime.now()
     if now.weekday() >= 5:
         return False, 300
     hhmm = now.strftime("%H:%M")
-    if "09:30" <= hhmm <= "10:35":
-        return True, 120
-    if "14:40" <= hhmm <= "14:56":
-        return True, 180
-    return False, 60
+    if "09:25" <= hhmm <= "10:00":
+        return True, 30
+    if "10:00" < hhmm <= "11:32":
+        return True, 90
+    if "13:00" <= hhmm < "14:35":
+        return True, 90
+    if "14:35" <= hhmm <= "14:58":
+        return True, 30
+    return False, 45
+
+
+def _u_curve_fraction(elapsed_min: int) -> float:
+    m = max(0, min(240, int(elapsed_min)))
+    for i in range(1, len(_ASHARE_VOL_CURVE)):
+        m0, f0 = _ASHARE_VOL_CURVE[i - 1]
+        m1, f1 = _ASHARE_VOL_CURVE[i]
+        if m <= m1:
+            t = (m - m0) / max(1, (m1 - m0))
+            return f0 + t * (f1 - f0)
+    return 1.0
+
+
+def estimate_intraday_volume_projection(cur_amt_yi: float, now: datetime | None = None) -> tuple[float | None, int]:
+    """Estimate projected full-day turnover (亿元) using empirical A-share U-shaped volume curve (not naive linear!)."""
+    now = now or datetime.now()
+    if now.weekday() >= 5 or cur_amt_yi <= 0:
+        return None, 0
+    hhmm = now.hour * 60 + now.minute
+    if hhmm < 9 * 60 + 30:
+        return None, 0
+    if hhmm <= 11 * 60 + 30:
+        elapsed = max(1, hhmm - (9 * 60 + 30))
+    elif hhmm < 13 * 60:
+        elapsed = 120
+    elif hhmm <= 15 * 60:
+        elapsed = 120 + (hhmm - 13 * 60)
+    else:
+        elapsed = 240
+    frac = max(0.08, _u_curve_fraction(elapsed))
+    return round(cur_amt_yi / frac, 2), elapsed
+
+
+def build_holdings_brief_markdown(
+    stage: str = "OPEN_AUCTION",
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+) -> tuple[str, str, str] | None:
+    """Build actionable Feishu card (title, color, markdown) for all OPEN positions."""
+    ops = ops or OpsDB()
+    wh = DuckDBWarehouse()
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+
+    pos_df = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY account_type ASC, pos_id ASC")
+    if pos_df.empty:
+        return None
+
+    codes = list(dict.fromkeys(pos_df["code"].astype(str).tolist()))
+    quotes = fetch_auction_batch(codes)
+    qmap = quotes.set_index("code").to_dict("index") if (not quotes.empty and "code" in quotes.columns) else {}
+    alerts_df = ops.list_price_alerts(active_only=True)
+
+    stage_meta = {
+        "OPEN_AUCTION": ("🔔 持仓开盘操作指引（09:26 竞价定盘）", "blue"),
+        "MIDDAY": ("☀️ 午盘持仓量价体检（11:31）", "wathet"),
+        "PRE_CLOSE": ("⏰ 尾盘持仓决策提醒（14:45）", "orange"),
+        "MANUAL": ("🛡️ 持仓实时操作与监控简报", "blue"),
+    }
+    title, color = stage_meta.get(stage, stage_meta["MANUAL"])
+    has_urgent = False
+
+    lines: list[str] = [f"**时间**：`{now.strftime('%Y-%m-%d %H:%M')}` ｜ 当前 OPEN 持仓 `{len(pos_df)}` 只"]
+
+    for _, p in pos_df.iterrows():
+        c = str(p["code"])
+        nm = str(p.get("name") or c)
+        track = str(p.get("track") or "TRACK1_SIM")
+        acc = str(p.get("account_type") or track)
+        entry_px = float(p.get("entry_price") or 0.0)
+        shares = int(p.get("shares") or 0)
+        pos_pct = float(p.get("pos_pct") or 0.0)
+        rnote = str(p.get("review_note") or "").strip()
+        q = qmap.get(c, {})
+
+        last_px = float(q.get("last_px") or q.get("open_px") or entry_px)
+        open_px = float(q.get("open_px") or last_px)
+        high_px = float(q.get("high_px") or last_px)
+        vwap_px = float(q.get("vwap") or 0.0)
+        pre_c = float(q.get("pre_close") or entry_px)
+        cur_amt_yi = float(q.get("auc_amt_yi") or 0.0)
+
+        # Strictly query bars BEFORE today (trade_date < today) so post-close MANUAL brief never compares today against itself (1.00x)!
+        prev_amt_yi = 0.0
+        ma5 = None
+        ma20 = None
+        if wh.has_table("daily_bars"):
+            b_prev = wh.query(
+                "SELECT trade_date, close_raw, adj_factor, amount FROM daily_bars WHERE code = ? AND trade_date < ? ORDER BY trade_date DESC LIMIT 20",
+                [c, today],
+            )
+            if not b_prev.empty:
+                prev_amt_yi = float(b_prev["amount"].iloc[0] or 0.0) / 1e8
+            b_ma = wh.query(
+                "SELECT close_raw, adj_factor FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 20",
+                [c],
+            )
+            if not b_ma.empty:
+                cur_af = float(b_ma["adj_factor"].iloc[0] or 1.0)
+                if len(b_ma) >= 5:
+                    ma5 = float((b_ma["close_raw"].head(5) * b_ma["adj_factor"].head(5)).mean() / cur_af)
+                if len(b_ma) >= 20:
+                    ma20 = float((b_ma["close_raw"].head(20) * b_ma["adj_factor"].head(20)).mean() / cur_af)
+
+        chg_pct = ((last_px / pre_c) - 1.0) * 100.0 if pre_c > 0 else 0.0
+        pnl_pct = ((last_px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
+        pullback_from_hi = ((last_px / high_px) - 1.0) * 100.0 if high_px > 0 and last_px < high_px else 0.0
+
+        latest_bar = {
+            "close_raw": last_px,
+            "is_limit_up": int(chg_pct >= 9.7),
+            "is_limit_down": int(chg_pct <= -9.7),
+        }
+        adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5)
+
+        # Volume analysis (U-shaped intraday curve vs strict prior-day FULL turnover)
+        proj_yi, mins = estimate_intraday_volume_projection(cur_amt_yi, now)
+        if stage == "OPEN_AUCTION" or mins == 0:
+            auc_ratio_pct = (cur_amt_yi / prev_amt_yi * 100.0) if prev_amt_yi > 0 else 0.0
+            vol_str = f"竞价额 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`，占比 `{auc_ratio_pct:.1f}%`）"
+        elif proj_yi is not None and prev_amt_yi > 0:
+            vr = proj_yi / prev_amt_yi
+            vol_str = f"已成交 `{cur_amt_yi:.2f}亿`（U型曲线折算全天≈`{proj_yi:.1f}亿` vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{vr:.2f}x`）"
+        else:
+            vol_str = f"成交 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`）"
+
+        # Evaluate active price alerts with strict severity priority (never let mild alert overwrite severe stop!)
+        c_alerts = alerts_df[alerts_df["code"] == c] if not alerts_df.empty else pd.DataFrame()
+        alert_notes: list[str] = []
+        triggered_cues: list[tuple[int, str]] = []  # (severity_rank: lower is more urgent, text)
+        if not c_alerts.empty:
+            for _, al in c_alerts.iterrows():
+                tpx = float(al["trigger_px"])
+                dire = str(al["direction"]).upper()
+                dist_pct = ((tpx / last_px) - 1.0) * 100.0 if last_px > 0 else 0.0
+                if dire == "LTE" and last_px <= tpx:
+                    has_urgent = True
+                    # Lower trigger_px on LTE = deeper/more severe stop-loss -> higher priority (lower rank)!
+                    sev = int(tpx * 100)
+                    triggered_cues.append((sev, f"🚨 **已触发下方防守 `{tpx:.2f}`**：{al['action_text'] or '立即按防守纪律执行'}"))
+                    alert_notes.append(f"🔴 已破 `{tpx:.2f}`({al['action_text']})")
+                elif dire == "GTE" and last_px >= tpx:
+                    has_urgent = True
+                    # Higher trigger_px on GTE = higher take-profit tier -> higher priority among GTE
+                    sev = 1_000_000 - int(tpx * 100)
+                    triggered_cues.append((sev, f"🎯 **已触发上方止盈 `{tpx:.2f}`**：{al['action_text'] or '按阶梯兑现利润'}"))
+                    alert_notes.append(f"🟢 已达 `{tpx:.2f}`({al['action_text']})")
+                else:
+                    arrow = "↑" if dire == "GTE" else "↓"
+                    alert_notes.append(f"{arrow}`{tpx:.2f}`({dist_pct:+.1f}% · {str(al['action_text'])[:18]})")
+
+        # Always evaluate track-level urgency even when untriggered alerts exist!
+        if triggered_cues:
+            triggered_cues.sort(key=lambda x: x[0])
+            cue = triggered_cues[0][1]
+            if len(triggered_cues) > 1:
+                cue += f"（同时触发共 {len(triggered_cues)} 条价位）"
+        else:
+            cue = f"纪律指令 `{adv.action}`：{adv.reason}"
+            if track == "LONG_CORE":
+                if chg_pct <= -3.0:
+                    has_urgent = True
+                    cue = f"⚠️ **长线盘中偏弱（{chg_pct:+.2f}%）**，紧盯下方防守位与 30 分钟收回情况，禁止下跌加仓"
+                elif chg_pct >= 2.5:
+                    cue = f"📈 **盘中走强（{chg_pct:+.2f}%）**，对照上方止盈阶梯准备分批兑现"
+            elif track == "TRACK3_REVERSAL":
+                if pnl_pct <= -15.0 or adv.action == "SELL_TIME_STOP":
+                    has_urgent = True
+            else:
+                if chg_pct <= -4.0 or pnl_pct <= -6.0 or adv.urgency in ("HIGH", "CRITICAL"):
+                    has_urgent = True
+
+        vwap_str = ""
+        if vwap_px > 0 and last_px > 0:
+            v_tag = "均线上方" if last_px >= vwap_px else "⚠️跌破分时均线"
+            vwap_str = f" ｜ 分时均线 `{vwap_px:.2f}`({v_tag})"
+        pb_str = f" ｜ 距日高回落 `{pullback_from_hi:.1f}%`" if pullback_from_hi <= -2.5 else ""
+        ma_str = f"MA5 `{ma5:.2f}`" + (f" / MA20 `{ma20:.2f}`" if ma20 else "") if ma5 else "-"
+        sh_str = f"{shares}股 / " if shares > 0 else ""
+
+        lines.append(
+            f"\n### `{c}` {nm}（{acc} · {sh_str}{pos_pct*100:.0f}%）\n"
+            f"- **盘口**：现价 **`{last_px:.2f}`**（今日 `{chg_pct:+.2f}%`｜开 `{open_px:.2f}`｜昨收 `{pre_c:.2f}`｜成本 `{entry_px:.2f}` 浮盈 **`{pnl_pct:+.2f}%`**）{pb_str}\n"
+            f"- **量价与均线**：{vol_str} ｜ {ma_str}{vwap_str}\n"
+            f"- **今日操作建议**：{cue}"
+        )
+        if rnote:
+            lines.append(f"- **已定纪律备注**：{rnote[:180]}")
+        if alert_notes:
+            lines.append("- **已设监控价位**：" + " ｜ ".join(alert_notes[:5]))
+
+    if has_urgent:
+        color = "red"
+    return title, color, "\n".join(lines)
+
+
+def send_holdings_brief_card(
+    stage: str = "OPEN_AUCTION",
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+) -> bool:
+    built = build_holdings_brief_markdown(stage=stage, ops=ops, now=now)
+    if not built:
+        return False
+    title, color, md = built
+    return send_feishu_card(title, md, header_color=color)
 
 
 def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> list[dict[str, str]]:
-    """Single lightweight scan of OPEN positions + watchlist target dip-buy prices. Returns triggered alerts."""
+    """Single lightweight scan of OPEN positions + custom price_alerts + watchlist target dip-buy prices."""
     ops = ops or OpsDB()
     now = now or datetime.now()
     today = now.strftime("%Y-%m-%d")
 
     pos_df = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN'")
+    alerts_df = ops.list_price_alerts(active_only=True)
     wl_df = ops.list_watchlist()
     wl_targets = (
         wl_df[wl_df["target_buy_px"].notna() & (wl_df["target_buy_px"] > 0)]
@@ -48,6 +333,7 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
     codes = list(
         dict.fromkeys(
             (pos_df["code"].astype(str).tolist() if not pos_df.empty else [])
+            + (alerts_df["code"].astype(str).tolist() if not alerts_df.empty else [])
             + (wl_targets["code"].astype(str).tolist() if not wl_targets.empty else [])
         )
     )
@@ -55,29 +341,81 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
         return []
 
     quotes = fetch_auction_batch(codes)
-    if quotes.empty:
+    if quotes.empty or "code" not in quotes.columns:
         return []
     qmap = quotes.set_index("code").to_dict("index")
     triggered: list[dict[str, str]] = []
 
-    def _emit(code: str, alert_key: str, title: str, md: str, color: str = "red") -> None:
+    def _emit(code: str, alert_key: str, title: str, md: str, color: str = "red") -> bool:
         sig = (today, code, alert_key)
         if sig in _SENT_ALERTS:
-            return
+            return False
+        persist_k = f"guardian_sent:{today}:{code}:{alert_key}"
+        if ops.get_setting(persist_k, ""):
+            _SENT_ALERTS.add(sig)
+            return False
         _SENT_ALERTS.add(sig)
+        try:
+            ops.set_setting(persist_k, now.strftime("%H:%M:%S"))
+        except Exception:
+            pass
         send_feishu_card(title, md, header_color=color)
         triggered.append({"code": code, "key": alert_key, "title": title})
+        return True
 
-    # 1. Monitor OPEN positions
+    # 1. Monitor custom user-configured price_alerts
+    for _, al in alerts_df.iterrows():
+        aid = int(al["alert_id"])
+        c = str(al["code"])
+        q = qmap.get(c)
+        if not q:
+            continue
+        last_px = float(q.get("last_px") or q.get("open_px") or 0.0)
+        pre_c = float(q.get("pre_close") or 0.0)
+        tpx = float(al["trigger_px"])
+        dire = str(al["direction"]).upper()
+        if last_px <= 0 or tpx <= 0 or pd.isna(last_px):
+            continue
+        hit = (dire == "LTE" and last_px <= tpx) or (dire == "GTE" and last_px >= tpx)
+        if not hit:
+            continue
+
+        chg_pct = ((last_px / pre_c) - 1.0) * 100.0 if pre_c > 0 else 0.0
+        nm = str(al.get("name") or q.get("name") or c)
+        atype = str(al.get("alert_type") or "CUSTOM").upper()
+        act_txt = str(al.get("action_text") or "请按既定交易纪律执行")
+        if atype in ("STOP_LOSS", "REDUCE") or dire == "LTE":
+            icon, color, verb = "🚨", "red", "跌破/触及下方警戒位"
+        elif atype in ("TAKE_PROFIT", "PROFIT"):
+            icon, color, verb = "🎯", "green", "突破/触及上方止盈位"
+        elif atype == "BUY_DIP":
+            icon, color, verb = "💰", "green", "回踩触及目标低吸位"
+        else:
+            icon, color, verb = "🔔", "orange", "触及预设监控价位"
+
+        sent = _emit(
+            c,
+            f"CUSTOM_ALERT_{aid}",
+            f"{icon} 价格触发提醒 · {c} {nm}",
+            f"**现价**：**`{last_px:.2f}` 元**（今日 `{chg_pct:+.2f}%`），已{verb} **`{tpx:.2f}` 元**！\n"
+            f"- **预设指令**：**{act_txt}**\n"
+            f"- **触发时间**：`{now.strftime('%H:%M:%S')}`（提醒编号 `#{aid}`）",
+            color=color,
+        )
+        if sent and int(al.get("one_shot") or 1) == 1:
+            ops.mark_price_alert_triggered(aid)
+
+    # 2. Monitor OPEN positions built-in guardrails
     for _, p in pos_df.iterrows():
         c = str(p["code"])
         q = qmap.get(c)
         if not q:
             continue
         last_px = float(q.get("last_px") or 0.0)
+        high_px = float(q.get("high_px") or last_px)
         pre_c = float(q.get("pre_close") or 0.0)
         entry_px = float(p.get("entry_price") or 0.0)
-        if last_px <= 0 or pre_c <= 0 or entry_px <= 0:
+        if last_px <= 0 or pre_c <= 0 or entry_px <= 0 or pd.isna(last_px):
             continue
         chg_pct = (last_px / pre_c - 1.0) * 100.0
         pnl_pct = (last_px / entry_px - 1.0) * 100.0
@@ -96,7 +434,28 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 )
             continue
 
-        # Short-term positions (TRACK1 / TRACK2 / SIM)
+        if track == "TRACK3_REVERSAL":
+            # 8-year 25k backtest proved tight -4%/-7% intraday stops whipsaw Track 3 out at panic trough!
+            # Only catastrophe -15% alert + >=+10% upside harvest alert.
+            if pnl_pct <= -15.0:
+                _emit(
+                    c,
+                    "T3_CATASTROPHE_15",
+                    f"🚨 轨三反转黑天鹅止损警报 · {c} {nm}",
+                    f"现价 **`{last_px:.2f}`**（相对成本 `{entry_px:.2f}` 浮盈 **`{pnl_pct:+.1f}%`**），已触及 -15% 极端风控线！",
+                    color="red",
+                )
+            elif pnl_pct >= 10.0:
+                _emit(
+                    c,
+                    "T3_HARVEST_10",
+                    f"🎯 轨三反转波段达到 +10% 收割区 · {c} {nm}",
+                    f"现价 **`{last_px:.2f}`**（今日 `{chg_pct:+.2f}%`｜浮盈 **`{pnl_pct:+.1f}%`**），可结合分时承接考虑分批兑现或守满 5 交易日！",
+                    color="green",
+                )
+            continue
+
+        # Short-term relay / capacity positions (TRACK1 / TRACK2 / SIM)
         if chg_pct <= -9.5:
             _emit(
                 c,
@@ -112,7 +471,7 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 "INTRADAY_DROP_4",
                 f"🚨 持仓盘中急跌风控预警 · {c} {nm}",
                 f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜相对成本 `{entry_px:.2f}` 浮盈 `{pnl_pct:+.1f}%`）。\n"
-                f"**轨一纪律提醒**：开盘/盘中急跌 `<= -4%` 若 5 分钟内无法快速翻红承接，请果断按纪律减仓或止损，严禁硬扛大面！",
+                f"**短线纪律提醒**：开盘/盘中急跌 `<= -4%` 若 5 分钟内无法快速翻红承接，请果断按纪律减仓或止损，严禁硬扛大面！",
                 color="red",
             )
         elif pnl_pct <= -7.0:
@@ -124,8 +483,17 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 f"已触及短线硬止损红线，请严格执行风控离场，严禁下跌补仓摊低成本！",
                 color="red",
             )
+        # Upside profit-lock guardrail: hit limit-up then opened (炸板) or high-to-last drop >= 4% while profitable
+        if high_px > 0 and pre_c > 0 and ((high_px / pre_c - 1.0) * 100.0 >= 9.6) and (chg_pct <= 7.5):
+            _emit(
+                c,
+                "LIMIT_UP_BROKEN",
+                f"⚠️ 持仓炸板预警 · {c} {nm}",
+                f"日内曾触及涨停 `{high_px:.2f}`，现回落至 **`{last_px:.2f}`**（`{chg_pct:+.2f}%`｜浮盈 `{pnl_pct:+.1f}%`）。若 10 分钟无法回封，建议果断兑现利润！",
+                color="orange",
+            )
 
-    # 2. Monitor watchlist target dip-buy prices (especially LONG_CORE stocks!)
+    # 3. Monitor watchlist target dip-buy prices
     for _, w in wl_targets.iterrows():
         c = str(w["code"])
         q = qmap.get(c)
@@ -150,30 +518,132 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
     return triggered
 
 
-def start_intraday_guardian() -> None:
-    """Start the lightweight trading-hours background guardian thread inside Feishu bot (idempotent)."""
-    global _GUARDIAN_STARTED
-    with _GUARDIAN_LOCK:
-        if _GUARDIAN_STARTED:
+def _job_already_ran_today(ops: OpsDB, job_name: str, today: str) -> bool:
+    df = ops.query_df(
+        "SELECT 1 FROM job_runs WHERE job_name = ? AND substr(started_at, 1, 10) = ? AND status = 'OK' LIMIT 1",
+        (job_name, today),
+    )
+    return not df.empty
+
+
+def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) -> list[str]:
+    """Run due weekday scheduled jobs & holding check-ins inside the bot process (holiday-safe, lock-safe, retry-safe)."""
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return []
+    ops = ops or OpsDB()
+    today = now.strftime("%Y-%m-%d")
+    hhmmss = now.strftime("%H:%M:%S")
+    executed: list[str] = []
+
+    if hhmmss >= "09:16:00" and not is_today_a_share_trading_day(now):
+        return []
+
+    if _RAN_SLOTS and any(d != today for d, _ in _RAN_SLOTS):
+        _RAN_SLOTS.clear()
+        _SLOT_FAIL_COUNTS.clear()
+
+    def _once(slot_key: str, fn: Any, use_job_lock: bool = False) -> None:
+        if _slot_already_done(ops, today, slot_key):
             return
-        _GUARDIAN_STARTED = True
+        fail_key = (today, slot_key)
+        if _SLOT_FAIL_COUNTS.get(fail_key, 0) >= 3:
+            return
+        if use_job_lock:
+            if not JOB_EXEC_LOCK.acquire(blocking=False):
+                log.info("Built-in scheduler skipped [%s] because manual job holds JOB_EXEC_LOCK", slot_key)
+                return
+        try:
+            fn()
+            # Mark done ONLY after success so transient network errors can auto-retry up to 3 times!
+            _mark_slot_done(ops, today, slot_key)
+            executed.append(slot_key)
+            log.info("Built-in scheduler executed slot [%s] at %s", slot_key, hhmmss)
+        except Exception as exc:
+            _SLOT_FAIL_COUNTS[fail_key] = _SLOT_FAIL_COUNTS.get(fail_key, 0) + 1
+            log.warning(
+                "Built-in scheduler slot [%s] failed (attempt %d/3): %s",
+                slot_key,
+                _SLOT_FAIL_COUNTS[fail_key],
+                exc,
+            )
+        finally:
+            if use_job_lock:
+                JOB_EXEC_LOCK.release()
 
-    def _loop() -> None:
-        log.info("Intraday guardian watchdog started (active 09:30-10:35 & 14:40-14:56 weekdays).")
-        while True:
-            try:
-                now = datetime.now()
-                # Clear previous day's dedup cache cleanly
-                today = now.strftime("%Y-%m-%d")
-                if _SENT_ALERTS and any(x[0] != today for x in _SENT_ALERTS):
-                    _SENT_ALERTS.clear()
-                active, sleep_s = _in_guardian_window(now)
-                if active:
-                    run_guardian_tick(now=now)
-                time.sleep(sleep_s)
-            except Exception as exc:
-                log.warning("Intraday guardian tick error: %s", exc)
-                time.sleep(120)
+    if "08:45:00" <= hhmmss <= "09:10:00" and not _job_already_ran_today(ops, "pre_market", today):
+        from src.jobs.job_pre_market import run_pre_market
 
-    t = threading.Thread(target=_loop, daemon=True)
-    t.start()
+        _once("pre_market", lambda: run_pre_market(today), use_job_lock=True)
+
+    if "09:25:15" <= hhmmss <= "09:28:30" and not _job_already_ran_today(ops, "auction_0925", today):
+        from src.jobs.job_auction_0925 import run_auction_0925
+        from src.jobs.job_pre_market import run_pre_market
+
+        def _do_auc() -> None:
+            if not _job_already_ran_today(ops, "pre_market", today):
+                run_pre_market(today)
+            run_auction_0925(trade_date=today)
+
+        _once("auction_0925", _do_auc, use_job_lock=True)
+
+    if "09:26:30" <= hhmmss <= "09:34:00":
+        _once("holdings_open", lambda: send_holdings_brief_card("OPEN_AUCTION", ops=ops, now=now))
+
+    if "11:31:00" <= hhmmss <= "11:38:00":
+        _once("holdings_midday", lambda: send_holdings_brief_card("MIDDAY", ops=ops, now=now))
+
+    if "14:45:00" <= hhmmss <= "14:52:00":
+        _once("holdings_preclose", lambda: send_holdings_brief_card("PRE_CLOSE", ops=ops, now=now))
+
+    if "15:35:00" <= hhmmss <= "16:15:00" and not _job_already_ran_today(ops, "post_close", today):
+        from src.jobs.job_post_close import run_post_close
+
+        _once("post_close", run_post_close, use_job_lock=True)
+
+    if "18:15:00" <= hhmmss <= "19:00:00" and not _job_already_ran_today(ops, "evening_enrich", today):
+        from src.jobs.job_evening_enrich import run_evening_enrich
+
+        _once("evening_enrich", run_evening_enrich, use_job_lock=True)
+
+    return executed
+
+
+def start_intraday_guardian() -> None:
+    """Start full-session intraday guardian + built-in weekday job scheduler inside Feishu bot (idempotent)."""
+    global _GUARDIAN_STARTED, _SCHEDULER_STARTED
+    with _GUARDIAN_LOCK:
+        if not _GUARDIAN_STARTED:
+            _GUARDIAN_STARTED = True
+
+            def _guardian_loop() -> None:
+                log.info("Intraday guardian watchdog started (09:25-10:00 & 14:35-14:58 every 30s; mid-session every 90s; holiday & restart safe).")
+                while True:
+                    try:
+                        now = datetime.now()
+                        today = now.strftime("%Y-%m-%d")
+                        if _SENT_ALERTS and any(x[0] != today for x in _SENT_ALERTS):
+                            _SENT_ALERTS.clear()
+                        active, sleep_s = _in_guardian_window(now)
+                        if active and is_today_a_share_trading_day(now):
+                            run_guardian_tick(now=now)
+                        time.sleep(sleep_s)
+                    except Exception as exc:
+                        log.warning("Intraday guardian tick error: %s", exc)
+                        time.sleep(60)
+
+            threading.Thread(target=_guardian_loop, daemon=True).start()
+
+        if not _SCHEDULER_STARTED:
+            _SCHEDULER_STARTED = True
+
+            def _sched_loop() -> None:
+                log.info("Built-in weekday scheduler started (08:45 pre_market / 09:25 auction / 09:26&11:31&14:45 holdings brief / 15:35 post_close / 18:15 evening).")
+                while True:
+                    try:
+                        run_scheduler_tick()
+                    except Exception as exc:
+                        log.warning("Built-in scheduler tick error: %s", exc)
+                    time.sleep(25)
+
+            threading.Thread(target=_sched_loop, daemon=True).start()

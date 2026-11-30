@@ -23,6 +23,7 @@ from src.infra.config import get_parquet_dir, load_settings
 from src.infra.logger import get_logger
 from src.infra.storage import DuckDBWarehouse, OpsDB, write_parquet_atomic, write_partitioned_by_year
 from src.strategy.funnel import build_daily_action_card
+from src.strategy.reversal_scanner import scan_reversal_candidates
 
 log = get_logger("jobs.post_close")
 
@@ -42,10 +43,19 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
     degraded = False
 
     if not skip_fetch:
-        # 1. Refresh indices up to today (dynamic end date, never hardcoded to 2026)
+        # 1. Refresh indices up to today (graceful fallback to existing indices.parquet if push2his briefly drops)
         end_ymd = datetime.now().strftime("%Y%m%d")
-        idx_df = fetch_benchmark_indices(beg="20180901", end=end_ymd)
-        write_parquet_atomic(idx_df, get_parquet_dir("index_bars") / "indices.parquet")
+        idx_path = get_parquet_dir("index_bars") / "indices.parquet"
+        try:
+            idx_df = fetch_benchmark_indices(beg="20180901", end=end_ymd)
+            write_parquet_atomic(idx_df, idx_path)
+        except Exception as exc:
+            if idx_path.exists():
+                log.warning("fetch_benchmark_indices failed (%s); falling back to cached indices.parquet", exc)
+                idx_df = pd.read_parquet(idx_path)
+                degraded = True
+            else:
+                raise
         sh_dates = sorted(idx_df[idx_df["index_key"] == "sh_main"]["trade_date"].unique().tolist())
         td = trade_date or sh_dates[-1]
 
@@ -75,8 +85,21 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
                     except Exception as exc:
                         log.warning("Intermediate gap auto-heal failed (continuing with today): %s", exc)
             prev_map = {}
-            if prev_td:
-                prev_bars = wh.query("SELECT code, close_raw, adj_factor, streak_days FROM daily_bars WHERE trade_date = ?", [prev_td])
+            # Query EACH stock's latest prior bar (not just trade_date = prev_td) so suspended-resumed stocks never reset adj_factor to 1.0!
+            prev_bars = wh.query(
+                """
+                SELECT code, close_raw, adj_factor, streak_days, trade_date AS prev_date
+                FROM (
+                    SELECT code, close_raw, adj_factor, streak_days, trade_date,
+                           ROW_NUMBER() OVER (PARTITION BY code ORDER BY trade_date DESC) AS rn
+                    FROM daily_bars
+                    WHERE trade_date < ?
+                )
+                WHERE rn = 1
+                """,
+                [td],
+            )
+            if not prev_bars.empty:
                 prev_map = prev_bars.set_index("code").to_dict("index")
 
             from src.infra.calendar import limit_down_price, limit_pct_threshold, limit_up_price
@@ -89,20 +112,35 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
                 pc = float(r["pre_close_raw"]) if pd.notna(r["pre_close_raw"]) and r["pre_close_raw"] > 0 else float(r["close_raw"])
                 o, h, l, c = float(r["open_raw"]), float(r["high_raw"]), float(r["low_raw"]), float(r["close_raw"])
                 pct = float(r["pct"]) if pd.notna(r["pct"]) else 0.0
+                vol_val = float(r["vol"]) if pd.notna(r["vol"]) else 0.0
                 thresh = limit_pct_threshold(board, is_st) * 100.0 - 0.35
                 up_px = limit_up_price(pc, board, is_st)
                 dn_px = limit_down_price(pc, board, is_st)
-                hit_up = (c >= up_px - 0.011 and abs(c - h) <= 0.011) or (pct >= thresh and abs(c - h) <= 0.011)
-                hit_dn = (c <= dn_px + 0.011 and abs(c - l) <= 0.011) or (pct <= -thresh and abs(c - l) <= 0.011)
+                # Strict half-cent tolerance + vol > 0 prevents blown boards (e.g. 2.01 vs 2.02) and zombie 0-vol stocks from false is_limit_up!
+                hit_up = (vol_val > 0) and (
+                    (c >= up_px - 0.005 and abs(c - h) <= 0.005)
+                    or (pct >= thresh and abs(c - h) <= 0.005)
+                )
+                hit_dn = (vol_val > 0) and (
+                    (c <= dn_px + 0.005 and abs(c - l) <= 0.005)
+                    or (pct <= -thresh and abs(c - l) <= 0.005)
+                )
                 prev_info = prev_map.get(code, {})
-                prev_streak = int(prev_info.get("streak_days", 0))
-                prev_adj_c = float(prev_info.get("close_raw", pc)) * float(prev_info.get("adj_factor", 1.0))
-                new_adj_c = prev_adj_c * max(0.1, 1.0 + pct / 100.0)
-                af = (new_adj_c / c) if c > 0 else 1.0
+                prev_streak = int(prev_info.get("streak_days", 0)) if prev_info.get("prev_date") == prev_td else 0
+                prev_c = float(prev_info.get("close_raw") or 0.0)
+                prev_af = float(prev_info.get("adj_factor") or 1.0)
+                if prev_c > 0 and pc > 0 and abs(pc - prev_c) > 0.005:
+                    # Official exchange ex-rights / ex-dividend / split / rights-issue day!
+                    af = prev_af * (prev_c / pc)
+                elif prev_c > 0:
+                    # Normal trading day: strictly constant adj_factor (zero rounding drift!)
+                    af = prev_af
+                else:
+                    af = 1.0
                 lu_list.append(int(hit_up))
                 ld_list.append(int((not hit_up) and hit_dn))
-                yu_list.append(int(hit_up and abs(o - h) <= 0.011 and abs(l - h) <= 0.011))
-                yd_list.append(int((not hit_up) and hit_dn and abs(o - l) <= 0.011 and abs(h - l) <= 0.011))
+                yu_list.append(int(hit_up and abs(o - h) <= 0.005 and abs(l - h) <= 0.005))
+                yd_list.append(int((not hit_up) and hit_dn and abs(o - l) <= 0.005 and abs(h - l) <= 0.005))
                 st_list.append(prev_streak + 1 if hit_up else 0)
                 af_list.append(af)
 
@@ -222,6 +260,14 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
         for k, grp in idx_df.groupby("index_key")
     }
 
+    # Same-day Shenwan industry Main-Board limit-up counts (aligns screening resonance with X-ray diagnosis!)
+    ind_lu_counts = (
+        today_main_lu[today_main_lu["industry"].notna() & (today_main_lu["industry"] != "UNKNOWN")]
+        .groupby("industry")["code"]
+        .nunique()
+        .to_dict()
+    )
+
     feat_rows = []
     for code, g in sub_bars.groupby("code"):
         g = g.reset_index(drop=True)
@@ -232,17 +278,24 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
         n = len(g)
         c_prev = g["adj_c"].iloc[-2] if n >= 2 else last["adj_c"]
         c_61 = g["adj_c"].iloc[max(0, n - 61)]
-        c_6 = g["adj_c"].iloc[max(0, n - 6)]
+        c_7 = g["adj_c"].iloc[max(0, n - 7)]
         gain60_pre = (c_prev / c_61 - 1.0) if c_61 > 0 else 0.0
-        pre5_gain = (c_prev / c_6 - 1.0) if c_6 > 0 else 0.0
+        pre5_gain = (c_prev / c_7 - 1.0) if c_7 > 0 else 0.0
         amt5_yi = g["amt_yi"].iloc[max(0, n - 6) : max(1, n - 1)].mean() if n >= 2 else last["amt_yi"]
         amt60_yi = g["amt_yi"].iloc[max(0, n - 61) : max(1, n - 1)].mean() if n >= 2 else last["amt_yi"]
+        # Prior 10-day raw high (in today's unadjusted coordinate) to catch oversold-rebound overhead traps
+        af_now = float(last["adj_factor"]) or 1.0
+        high_10d = float((g["high_raw"] * g["adj_factor"]).iloc[max(0, n - 11) : max(1, n - 1)].max() / af_now) if n >= 2 else float(last["high_raw"])
+        ind_name = str(last.get("industry") or "UNKNOWN")
         feat_rows.append(
             {
                 "code": code,
                 "name": last["name"],
                 "board": last["board"],
+                "industry": ind_name,
+                "ind_lu_cnt": int(ind_lu_counts.get(ind_name, 1)),
                 "close_raw": last["close_raw"],
+                "high_10d": high_10d,
                 "amount": last["amount"],
                 "turnover": last["turnover"],
                 "mktcap_float_yi": last["mktcap_float_yi"],
@@ -358,6 +411,36 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
     if not action_card.empty:
         ops.upsert_df("daily_signals", action_card)
 
+    # Track 3: Scan Main-Board imminent reversal swing candidates (8-year 25k verified H6 + PIT inst<1% + px<=25!)
+    rev_df = pd.DataFrame()
+    try:
+        all_h_pit = pd.DataFrame()
+        if wh.has_table("holders_pit"):
+            all_h_pit = wh.query(
+                f"""
+                SELECT code, free_float_locked_pct, inst_ratio_pct
+                FROM (
+                    SELECT code, free_float_locked_pct, inst_ratio_pct,
+                           ROW_NUMBER() OVER (PARTITION BY code ORDER BY effective_date DESC, end_date DESC) AS rn
+                    FROM holders_pit
+                    WHERE effective_date <= '{td}'
+                ) h
+                WHERE h.rn = 1
+                """
+            )
+        rev_df = scan_reversal_candidates(
+            trade_date=td,
+            bars=bars,
+            holders_df=all_h_pit,
+            top_n=5,
+            enrich_live_apis=not skip_fetch,
+        )
+        ops.execute("DELETE FROM reversal_signals WHERE trade_date = ?", (td,))
+        if not rev_df.empty:
+            ops.upsert_df("reversal_signals", rev_df)
+    except Exception as exc:
+        log.warning("Track 3 reversal swing scan skipped: %s", exc)
+
     ops.execute(
         "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",
         (
@@ -369,10 +452,10 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
             "OK",
             int(degraded),
             len(action_card),
-            f"regime={today_reg['state']}, lu={len(cand)}, card={len(action_card)}",
+            f"regime={today_reg['state']}, lu={len(cand)}, card={len(action_card)}, rev={len(rev_df)}",
         ),
     )
-    log.info("Post-close %s done: regime=%s, limit_ups=%d, action_card=%d", td, today_reg["state"], len(cand), len(action_card))
+    log.info("Post-close %s done: regime=%s, limit_ups=%d, action_card=%d, reversals=%d", td, today_reg["state"], len(cand), len(action_card), len(rev_df))
 
     # Auto-grade live AI stock predictions (T+1 / T+3 / T+5 real returns!)
     try:
@@ -383,7 +466,14 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
     except Exception as exc:
         log.warning("Live AI prediction grading skipped: %s", exc)
 
-    return {"trade_date": td, "regime": today_reg["state"], "candidates": len(action_card), "card": action_card}
+    return {
+        "trade_date": td,
+        "regime": today_reg["state"],
+        "candidates": len(action_card),
+        "reversals": len(rev_df),
+        "card": action_card,
+        "reversal_card": rev_df,
+    }
 
 
 def main() -> None:

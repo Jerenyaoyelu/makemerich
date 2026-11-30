@@ -94,12 +94,18 @@ with st.expander("➕ 登记新开仓（支持短线模拟盘 / 短线实盘 / �
         )
         track_label = c4.selectbox(
             "退出纪律轨道",
-            ["轨一短线模拟 (TRACK1_SIM)", "轨一短线实盘 (TRACK1_RELAY)", "轨二容量趋势 (TRACK2_CAPACITY)", "长线底仓 (LONG_CORE)"],
+            [
+                "轨一短线模拟 (TRACK1_SIM)",
+                "轨一短线实盘 (TRACK1_RELAY)",
+                "轨二容量趋势 (TRACK2_CAPACITY)",
+                "轨三冰点反转 (TRACK3_REVERSAL)",
+                "长线底仓 (LONG_CORE)",
+            ],
         )
         b1, b2, b3, b4 = st.columns(4)
         entry_px = b1.number_input("买入均价(元)", min_value=0.01, value=prefill_px, step=0.01)
-        shares = b2.number_input("买入股数(整百股)", min_value=0, value=1000, step=100)
-        pos_pct = b3.number_input("仓位占比(0.10=10%)", min_value=0.01, max_value=0.50, value=min(0.50, prefill_cap), step=0.02)
+        shares = b2.number_input("买入股数(整百股)", min_value=0, value=100, step=100)
+        pos_pct = b3.number_input("仓位占比(0.10=10%)", min_value=0.01, max_value=1.00, value=min(1.00, prefill_cap), step=0.02)
         entry_date = b4.text_input("建仓交易日", value=latest_td)
 
         if st.form_submit_button("确认登记开仓", type="primary"):
@@ -205,6 +211,60 @@ with t2:
     _render_open_bucket(open_pos[open_pos["account_type"] == "LIVE_SHORT"] if not open_pos.empty else pd.DataFrame(), "当前无短线实盘持仓。")
 with t3:
     _render_open_bucket(open_pos[open_pos["account_type"] == "LONG_CORE"] if not open_pos.empty else pd.DataFrame(), "当前无长线底仓持仓。")
+
+# --- 3.5 Intraday Price Alerts & Proactive Feishu Monitoring Console ---
+st.divider()
+st.subheader("🔔 盘中自动盯盘价格提醒（09:25–11:32 & 13:00–14:58 每 2 分钟自动扫描并推飞书）")
+al_c1, al_c2 = st.columns([3.5, 1.2])
+with al_c2:
+    if st.button("📨 立即推送持仓操作简报到飞书", use_container_width=True):
+        from src.bot.live_guardian import send_holdings_brief_card
+
+        ok = send_holdings_brief_card("MANUAL", ops=ops)
+        if ok:
+            st.success("已推送最新持仓操作简报到飞书！")
+        else:
+            st.warning("当前无 OPEN 持仓或未配置飞书 Webhook。")
+
+active_alerts = ops.list_price_alerts(active_only=True)
+with al_c1:
+    if active_alerts.empty:
+        st.info("当前无激活的价格提醒。可在下方或飞书群里直接说“给中兴通讯设 26.67 止损和 28.60 止盈提醒”添加。")
+    else:
+        for _, al in active_alerts.iterrows():
+            sym = "≥" if str(al["direction"]).upper() == "GTE" else "≤"
+            a1, a2, a3 = st.columns([3.2, 1.5, 0.8])
+            a1.markdown(
+                f"**`#{int(al['alert_id'])}` `{al['code']}` {al['name']}** — **{sym} `{float(al['trigger_px']):.2f} 元`**（`{al['alert_type']}`）｜ {al['action_text']}"
+            )
+            a2.caption(f"创建于 {al['created_at']}")
+            if a3.button("删除", key=f"del_al_{al['alert_id']}", use_container_width=True):
+                ops.delete_price_alert(int(al["alert_id"]))
+                st.rerun()
+
+with st.expander("➕ 新增盘中自动价格提醒"):
+    with st.form("add_price_alert_form"):
+        fa1, fa2, fa3, fa4 = st.columns(4)
+        al_code = fa1.text_input("股票代码", value=str(open_pos["code"].iloc[0]) if not open_pos.empty else "")
+        al_name = fa2.text_input("名称", value=str(open_pos["name"].iloc[0]) if not open_pos.empty else "")
+        al_dir = fa3.selectbox("触发条件", ["LTE (跌破/<=)", "GTE (突破/>=)"])
+        al_px_default = float(open_pos["entry_price"].iloc[0]) if not open_pos.empty else 10.0
+        al_px = fa4.number_input("触发价(元)", min_value=0.01, value=al_px_default, step=0.01)
+        fb1, fb2 = st.columns([1.2, 3.0])
+        al_type = fb1.selectbox("类型", ["STOP_LOSS", "TAKE_PROFIT", "REDUCE", "BUY_DIP", "BREAKOUT"])
+        al_act = fb2.text_input("触价操作指令", placeholder="如：跌破26.67减200股 / 突破28.60第一档止盈减100股")
+        if st.form_submit_button("启用自动提醒", type="primary"):
+            if al_code.strip():
+                ops.add_price_alert(
+                    code=normalize_code(al_code),
+                    trigger_px=float(al_px),
+                    direction="GTE" if al_dir.startswith("GTE") else "LTE",
+                    alert_type=al_type,
+                    action_text=al_act.strip() or "按既定纪律执行",
+                    name=al_name.strip(),
+                )
+                st.success("已启用盘中自动提醒！")
+                st.rerun()
 
 # --- 4. Closed Trades Ledger ---
 closed_all = ops.query_df(

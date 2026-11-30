@@ -20,7 +20,7 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
-from src.bot.live_guardian import start_intraday_guardian
+from src.bot.live_guardian import JOB_EXEC_LOCK, build_holdings_brief_markdown, start_intraday_guardian
 from src.bot.memory_manager import (
     build_memory_prompt_block,
     format_memories_for_user,
@@ -57,20 +57,27 @@ log = get_logger("bot.feishu_ai_bot")
 BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（深度集成在 makemerich v2 量化与投研平台中）。
 
 【核心工作流：先调工具查真数据，绝不凭记忆编造】
-- 你拥有 10 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、个股X光、多股横向对比、基本面财务排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选管理、A股投研知识库）。
-- **任何涉及股票行情、筛选名单、连板高度、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
-- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 可同时并行调 `get_stock_xray` + `get_capital_flow_and_lhb`（若涉及长线/估值/排雷再加 `get_stock_fundamentals`）；问筛选出的潜龙股/作战卡/下周能不能进 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问专业规则/战法/估值方法 → 可调 `query_stock_knowledge`。
+- 你拥有 11 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段候选、个股X光、多股横向对比、基本面财务排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
+- **任何涉及股票行情、筛选名单、连板高度、反转波段标的、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
+- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 可同时并行调 `get_stock_xray` + `get_capital_flow_and_lhb`（若涉及长线/估值/排雷再加 `get_stock_fundamentals`）；问筛选出的潜龙股/作战卡/下周能不能进 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“近期即将反转/回调企稳可以收割一波的股票” → 必调 `get_reversal_candidates`；问“持仓现在怎么操作/监控提醒” → 调 `manage_portfolio_and_watchlist(action='holdings_brief')` 或 `list_price_alerts`；问专业规则/战法/估值方法 → 可调 `query_stock_knowledge`。
 
 【核心投研纪律】
 1. **绝对忠实于真实时钟与实证数据**：
    - 严格以【当前真实时间】为准：周末/休市/盘前绝不能把上个交易日说成“今日1板”或实时成交，必须明确写成“上个交易日/周五”；绝不能编造“下个交易日竞价已发生”。
+   - **量价核对硬纪律**：判断盘中是否“放量滞涨/缩量洗盘”时，**严禁拿盘中累计成交额直接与上一轮盘中成交额当成昨日全天量去比！** 必须以 `get_stock_xray` 给出的「上一交易日全天成交额」和「今日盘中折算全天量比」为唯一基准！
+   - **双轨资金池独立核算**：`LONG_CORE`（长线底仓）与短线 `TRACK1_RELAY` / 轨三 `TRACK3_REVERSAL` 分池管理，**严禁把长线底仓占用的仓位从短线轨一上限（如 45%）里直接相减**；必须以 `get_positions_context` 返回的「剩余可用现金」和「单票可买上限（元）」为准！
+   - **盘中自动价格提醒已正式开通**：当用户同意设置止损价/止盈价/低吸价提醒时，**必须真正调用 `manage_portfolio_and_watchlist(action='add_price_alert', ...)` 入库**（系统盘中守护线程会在交易时段自动扫描并主动推送飞书卡片），绝不能口头承诺却不入库或谎称“未开通”！部分减仓（如400股卖100股）必须用 `reduce_position`！
+   - **A股 T+1 止损与5元最低佣金红线（严禁编造当日止损或低效拆单！）**：
+     - 对任何**新开仓建议**，**绝对禁止**给出“买 6.52、跌破 6.44 止损、最大亏 1.2%”这类违背 A 股 T+1 规则的当日止损！必须按 T+1 锁仓次日极端风险（-7%~-10% 折算具体亏损元数）提示真实风险；
+     - 2.5 万小资金单笔买入**严禁建议 < 2,000 元的“试1手”**或把 3,000~4,000 元预算拆成多笔（每笔最低 5 元佣金会导致单笔手续费损耗高达 0.8%~1.6%！）；
+     - 若标的已触发 09:25 `PASS` 或未过共振/监管门禁，即便用户追问“我资金够挂什么价”，也**坚决不妥协给买点**！
    - 严格核对财报数字趋势方向（如净利同比 `-46.6% → -23.7%` 属于**降幅收窄**，严禁误写成“降幅扩大”！）。
-   - **严禁谎称执行写操作**：`get_action_card` / `get_market_regime_and_breadth` 均为**纯只读查询工具**，绝不会重新拉取行情或重算筛选！若用户要求“重跑筛选/更新数据”而未触发后台任务，必须如实说明当前只是读取历史记录，并提示用户发送 `立刻跑盘后` 或 `重跑潜龙筛选`，**绝不允许编造“刚才已重新运行”**！
+   - **严禁谎称执行写操作**：`get_action_card` / `get_reversal_candidates` / `get_market_regime_and_breadth` 均为**纯只读查询工具**，绝不会重新拉取行情或重算筛选！若用户要求“重跑筛选/更新数据”而未触发后台任务，必须如实说明当前只是读取历史记录，并提示用户发送 `立刻跑盘后` 或 `立刻拉竞价`，**绝不允许编造“刚才已重新运行”**！
    - 凡系统作战卡已给出的 `09:25 有效竞价价格区间` 与 `竞价额区间`，必须原样引用作基准锚点；若你给出更严格的个人风控子区间，须明示“（加严参考）”，绝不可前后轮次自相矛盾。
    - 严格尊重 makemerich 7 年实证与 PIT 盲测纪律：
      - 高封单比（>=5%）可买子集是逆向选择陷阱；机械 T+1 开盘盲买为负期望，必须结合 09:25 竞价门槛与 09:30–10:30 分时承接确认；
      - **板块共振硬门槛（PIT A/B 实证通过）**：仅靠“低价+小盘+低机构+高潜龙分”但所属行业当日主板涨停 **≤ 2 家（孤立单点无梯队）** 且无 L1 重大硬催化的票，**严禁给 `🟢 重点盯盘`**（最高只能标 `🟡 谨慎观察` 或 `❌ 不能进`）；
-     - **高潮/退潮硬控**：`S0_MELTDOWN` 退潮期严禁给任何 `🟢`；情绪高潮日（主板首板 ≥ 60 或昨涨停溢价 ≥ +4%）严禁对 1–2 板普通涨停给 `🟢`；同时提醒用户盲测显示平庸 `🟡` 标的 T+3 下跌率超 65%，小资金宁可空仓也绝不买平庸中庸票。
+     - **高潮/退潮硬控**：`S0_MELTDOWN` 退潮期严禁给任何 `🟢`；`S2_CLIMAX_OVERHEAT` 或情绪高潮日（主板首板 ≥ 80 或昨涨停溢价 ≥ +4%）严禁对 1–2 板普通涨停给 `🟢`；同时提醒用户盲测显示平庸 `🟡` 标的 T+3 下跌率超 65%，小资金宁可空仓也绝不买平庸中庸票。
 2. **贴合用户的双轨交易定位与账户权限红线**：
    - **账户权限硬红线**：用户目前**仅开通沪深主板（60/00开头）权限**，暂未开通创业板（30开头）、科创板（688开头）与北交所权限。**严禁向用户推荐买入 300/688/北交所标的**（分析板块整体热度时若提到龙头属于双创，必须显式标注“⚠️属双创/你暂未开通权限，仅作板块情绪风向标”）。
    - **短线主轨（默认优先级最高）**：用户当前资金偏小、以小博大，分析短线标的时重点落脚在 **情绪周期位置 + 主线身位 + 筹码结构/龙虎榜席位 + 监管异动空间 + 精确次日买卖点与风控止损**；
@@ -83,7 +90,7 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
 
 _SEEN_MSG_IDS: deque[str] = deque(maxlen=500)
 _SEEN_LOCK = threading.Lock()
-_JOB_EXEC_LOCK = threading.Lock()
+_JOB_EXEC_LOCK = JOB_EXEC_LOCK
 _WORKER_POOL = ThreadPoolExecutor(max_workers=6)
 _TOOL_POOL = ThreadPoolExecutor(max_workers=6)
 
@@ -92,11 +99,22 @@ AVAILABLE_LLM_MODELS = [
     "deepseek-v4-1-flash-economy-261017",
 ]
 
-EXACT_AUCTION_CMDS = {"/run_auction", "立刻拉竞价", "手动拉竞价", "重跑竞价"}
+EXACT_AUCTION_CMDS = {
+    "/run_auction",
+    "立刻拉竞价",
+    "手动拉竞价",
+    "重跑竞价",
+    "拉取竞价数据并更新",
+    "读取最新竞价数据并更新",
+    "更新竞价数据",
+    "拉竞价",
+}
 EXACT_POSTCLOSE_CMDS = {
     "/run_post_close",
     "立刻跑盘后",
     "立刻跑盘后更新",
+    "盘后更新",
+    "跑盘后",
     "重跑盘后",
     "重跑潜龙筛选",
     "重新跑一下潜龙股筛选",
@@ -106,11 +124,21 @@ EXACT_POSTCLOSE_CMDS = {
 EXACT_CATCHUP_CMDS = {"/catchup", "补齐数据", "补齐缺日数据"}
 
 _QUESTION_GUARD_RE = re.compile(r"[?？]|吗|没有|怎么|为什么|啥|什么|是不是|能否|可以|要不要|有没有")
-_IMPERATIVE_POSTCLOSE_RE = re.compile(r"^(?:请)?(?:帮我|给我)?(?:立刻|立即|马上|重新|重|手动|再)(?:去|给)?(?:跑|刷|算|更新|筛选|执行).{0,10}(?:盘后|潜龙|作战卡|选股)")
+_IMPERATIVE_POSTCLOSE_RE = re.compile(r"^(?:请)?(?:帮我|给我)?(?:立刻|立即|马上|重新|重|手动|再)(?:去|给)?(?:跑|刷|算|更新|筛选|执行).{0,10}(?:盘后|潜龙|作战卡|选股|反转)")
+_IMPERATIVE_AUCTION_RE = re.compile(r"^(?:请)?(?:帮我|给我)?(?:立刻|立即|马上|重新|手动|拉取|读取|刷新|更新).{0,8}竞价(?:数据)?(?:并更新)?$")
 _FAST_AUCTION_RE = re.compile(
     r"^竞价\s+([^\s]+)\s+(\d+(?:\.\d+)?)(?:\s*元)?(?:\s+(\d+(?:\.\d+)?)\s*(万|万元|亿|亿元)?)?$"
 )
 _DSML_LEAK_RE = re.compile(r"<[｜|]+\s*DSML\s*[｜|]+|<[｜|]+\s*function_calls\s*[｜|]+|<[｜|]+\s*invoke\b")
+
+
+def _is_auction_command(q: str) -> bool:
+    s = (q or "").strip()
+    if s in EXACT_AUCTION_CMDS:
+        return True
+    if len(s) <= 20 and not _QUESTION_GUARD_RE.search(s) and _IMPERATIVE_AUCTION_RE.search(s):
+        return True
+    return False
 
 
 def _is_postclose_command(q: str) -> bool:
@@ -168,6 +196,8 @@ def _choose_card_title(called_tools: list[str], user_query: str) -> str:
     if ("诊断" in q or "分析" in q) and ("get_stock_xray" in s or "get_capital_flow_and_lhb" in s) and not any(k in q for k in ("作战卡", "潜龙", "筛选", "候选")):
         c, inv = resolve_stock_code_from_text(user_query)
         return f"🔍 个股深度诊断 · {c}" if (c and not inv) else "🔍 个股深度诊断"
+    if "get_reversal_candidates" in s:
+        return "📈 轨三·近期反转波段候选（收割一波）"
     if "get_action_card" in s:
         return "🎯 筛选标的研判与进场条件"
     if "get_stock_fundamentals" in s and "get_stock_xray" not in s:
@@ -273,7 +303,7 @@ def call_agent_with_tools(
                 payload: dict[str, Any] = {
                     "model": model,
                     "temperature": 0.25,
-                    "max_tokens": 4096,
+                    "max_tokens": 8192,
                     "messages": messages,
                 }
                 # Allow tool calls during first max_tool_rounds; proactively instruct final synthesis on last round
@@ -465,24 +495,35 @@ def route_and_answer(
         msg = manual_forget_memory(q, ops=ops)
         return "🗑️ 记忆删除结果", msg
 
+    if q in ("持仓简报", "持仓操作", "我的持仓操作", "/holdings"):
+        if not is_owner:
+            return "🔒 隐私保护", "仅限本人可查看实盘持仓操作简报。"
+        built = build_holdings_brief_markdown(stage="MANUAL", ops=ops)
+        if not built:
+            return "🛡️ 当前空仓", "目前没有 OPEN 状态的持仓记录。"
+        return built[0], built[2]
+
     if not q or q in ("帮助", "help", "菜单", "你能做什么"):
         help_md = (
-            "**我是你的专属 A 股 AI 投研助理（主板聚焦 + 自主工具编排 + 三层记忆清洗）：**\n"
-            "1. **短线情绪与潜龙作战卡**：`筛选出来的潜龙股下周能不能进` / `今天主线板块和龙头是谁`\n"
-            "2. **盘前 3 秒极速竞价体检**：`竞价 002331 6.72 0.14亿`（09:20 黄金窗免等待直出裁决）\n"
-            "3. **个股全方位穿透与对比**：`分析 002651` / `查冰山冷热龙虎榜` / `对比皖通科技和利君股份`\n"
-            "4. **持仓、60笔模拟盘与自选**：`把中兴通讯加入长线自选，目标价25元` / `模拟盘 6.72 买 2000 股皖通科技` / `模拟盘复盘统计`\n"
-            "5. **记忆透明管理**：`查看记忆` ｜ `记住：xxx` ｜ `忘掉 3` ｜ `整理记忆` ｜ `清空记忆`\n"
-            "6. **管理员运维指令**：`立刻拉竞价` ｜ `立刻跑盘后` ｜ `补齐数据`"
+            "**我是你的专属 A 股 AI 投研助理（三轨选股 + 盘中自动盯盘提醒 + 三层记忆）：**\n"
+            "1. **短线情绪与潜龙作战卡**：`筛选出来的潜龙股能不能进` / `今天主线板块和龙头是谁`\n"
+            "2. **轨三·近期反转波段选股**：`最近有哪些即将反转可以收割一波的股票`\n"
+            "3. **盘前 3 秒极速竞价体检**：`竞价 002331 6.72 0.14亿`（09:20 黄金窗免等待直出裁决）\n"
+            "4. **持仓实时指引与自动盯盘提醒**：`持仓简报` / `给中兴通讯设 26.67 止损和 28.60 止盈提醒`（全天交易时段每 2 分钟自动巡检 + 09:26/11:31/14:45 定时推送）\n"
+            "5. **个股全方位穿透与对比**：`分析 002651` / `查中兴通讯资金流` / `对比皖通科技和利君股份`\n"
+            "6. **记忆与运维指令**：`查看记忆` ｜ `记住：xxx` ｜ `立刻拉竞价` ｜ `立刻跑盘后` ｜ `补齐数据`"
         )
         return "🤖 makemerich AI 投研助理 · 能力菜单", help_md
 
     # --- Strict Exact Remote Execution Commands ---
-    if q in EXACT_AUCTION_CMDS:
+    if _is_auction_command(q):
         if not _is_admin_sender(sender_open_id):
             return "🔒 无权限", "远程写库指令仅限管理员（`.env` 中 `FEISHU_ADMIN_OPEN_IDS`）执行。"
-        if datetime.now().weekday() >= 5:
+        now_a = datetime.now()
+        if now_a.weekday() >= 5:
             return "⏸️ 周末休市保护", "当前为周末休市，已禁止写入虚拟竞价记录以免污染 `ops.db`。"
+        if now_a.strftime("%H:%M") < "09:20":
+            return "⏸️ 尚未到集合竞价有效窗口", "请于 **09:25** 竞价撮合定盘后再拉取，系统也会在 09:25:15 自动推送。"
         if not _JOB_EXEC_LOCK.acquire(blocking=False):
             return "⏳ 任务执行中", "后台已有写库任务正在运行，请稍后再试。"
         try:
@@ -522,7 +563,7 @@ def route_and_answer(
             r2 = run_evening_enrich(r1["trade_date"])
             return (
                 "📦 已远程完成每日盘后增量更新",
-                f"交易日 `{r1['trade_date']}`｜情绪状态 `{r1['regime']}`｜作战卡 `{r1['candidates']}` 只｜龙虎榜 `{r2['lhb']}` 只｜晚间负面否决 `{r2['vetoed']}` 只。",
+                f"交易日 `{r1['trade_date']}`｜情绪状态 `{r1['regime']}`｜潜龙作战卡 `{r1['candidates']}` 只｜轨三反转波段 `{r1.get('reversals', 0)}` 只｜龙虎榜 `{r2['lhb']}` 只｜晚间负面否决 `{r2['vetoed']}` 只。",
             )
         finally:
             _JOB_EXEC_LOCK.release()
@@ -676,6 +717,8 @@ class FeishuAIBotRunner:
             "/clear", "清空记忆", "重置对话", "清空全部记忆", "/clear_all",
             "查看记忆", "我的记忆", "/memory", "记忆", "帮助", "help", "菜单", "你能做什么",
             "AI战绩", "预测战绩", "预测校准", "/predictions",
+            "持仓简报", "持仓操作", "我的持仓操作", "/holdings",
+            "整理记忆", "清洗记忆", "/consolidate",
         ):
             return True
         if _FAST_AUCTION_RE.match(q):

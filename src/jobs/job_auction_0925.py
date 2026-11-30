@@ -23,8 +23,10 @@ def run_auction_0925(trade_date: str | None = None, push_feishu: bool = True) ->
     started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     if not trade_date:
-        r = ops.query_df("SELECT MAX(trade_date) AS d FROM watchlist_0925")
-        trade_date = str(r["d"].iloc[0]) if not r.empty and r["d"].iloc[0] else datetime.now().strftime("%Y-%m-%d")
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        # Never silently fall back to yesterday's stale watchlist_0925 and overwrite yesterday's auction_decisions!
+        r = ops.query_df("SELECT MAX(trade_date) AS d FROM watchlist_0925 WHERE trade_date = ?", (today_str,))
+        trade_date = str(r["d"].iloc[0]) if not r.empty and r["d"].iloc[0] else today_str
 
     wl = ops.query_df("SELECT * FROM watchlist_0925 WHERE trade_date = ?", (trade_date,))
     if wl.empty:
@@ -37,11 +39,16 @@ def run_auction_0925(trade_date: str | None = None, push_feishu: bool = True) ->
         except Exception as exc:
             log.warning("Auto-recovery pre_market failed: %s", exc)
     if wl.empty:
-        send_feishu_card(
-            f"[makemerich 09:25 竞价定盘 {trade_date}] 今日空仓观望",
-            "⚪ 今日监控白名单为空（昨日无通过硬门禁的候选标的），09:25 无需操作，空仓观望。",
-            header_color="grey",
+        ops.execute(
+            "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",
+            (run_id, "auction_0925", trade_date, started, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "OK", 0, 0, "empty watchlist (0 candidates)"),
         )
+        if push_feishu:
+            send_feishu_card(
+                f"[makemerich 09:25 竞价定盘 {trade_date}] 今日空仓观望",
+                "⚪ 今日监控白名单为空（昨日无通过硬门禁的候选标的），09:25 无需操作，空仓观望。",
+                header_color="grey",
+            )
         return {"trade_date": trade_date, "go": 0, "pass": 0}
 
     quotes = fetch_auction_batch(wl["code"].tolist())
