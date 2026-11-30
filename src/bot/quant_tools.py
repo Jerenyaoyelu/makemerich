@@ -471,22 +471,38 @@ def get_action_card_and_auction_context() -> str:
                     neg_detail = "｜触发负面公告：" + "；".join(f"[{x['publish_ts'][:10]}]{x['title']}" for _, x in na.iterrows())
             status_tag = "🚨[红牌一票否决-严禁买入]" if neg_flag == 1 else "✅[通过盘后门禁-待下交易日竞价确认]"
             total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+            # Compute actual available cash dynamically so LLM never falsely rejects affordable high-price stocks!
+            open_df = ops.query_df("SELECT shares, entry_price, pos_pct FROM positions WHERE status = 'OPEN'")
+            used_yuan = 0.0
+            if not open_df.empty:
+                for _, pr in open_df.iterrows():
+                    sh = int(pr.get("shares") or 0)
+                    ep = float(pr.get("entry_price") or 0.0)
+                    used_yuan += (sh * ep) if (sh > 0 and ep > 0) else (total_yuan * float(pr.get("pos_pct") or 0.0))
+            avail_cash_yuan = max(0.0, total_yuan - used_yuan)
             px_raw = float(r["price_raw"] or 0.0)
             cap_yuan = total_yuan * float(r["pos_cap"] or 0.12)
             one_lot_yuan = px_raw * 100.0
             max_lots = int(cap_yuan // one_lot_yuan) if one_lot_yuan > 0 else 0
             if max_lots >= 1:
                 afford_str = f"可买≤{max_lots}手({max_lots*100}股)"
-            else:
+            elif one_lot_yuan <= avail_cash_yuan:
                 lot_pct = (one_lot_yuan / total_yuan * 100.0) if total_yuan > 0 else 0.0
                 afford_str = (
-                    f"🏷️高价标的-单手略超比例上限(1手需{one_lot_yuan:.0f}元≈占总资金{lot_pct:.1f}% > 建议上限{cap_yuan:.0f}元；"
-                    f"请单独列出并正常评估股票本身质量，勿仅因高价直接一票否决)"
+                    f"🏷️高价标的（1手需{one_lot_yuan:.0f}元，当前可用现金约{avail_cash_yuan:.0f}元完全买得起！仅略超建议单票比例上限{cap_yuan:.0f}元/占总资金{lot_pct:.1f}%；"
+                    f"【严禁仅因高价或单票比例上限直接判❌不能进】，请单独保留并按股票自身质量如实给裁决，同时提示单手集中度风险）"
                 )
+            else:
+                afford_str = f"⚠️超当前可用现金(1手需{one_lot_yuan:.0f}元 > 可用现金约{avail_cash_yuan:.0f}元)"
+            track_hint = (
+                "｜【轨二大盘中军评分说明：潜龙分按小盘妖股公式设计，大盘中军潜龙分天然偏低/为负，严禁拿潜龙分低否决轨二中军，应看主线涨停家数、2板换手质量与竞价承接】"
+                if str(r["track"]) == "TRACK2_CAPACITY"
+                else ""
+            )
             px_lbl = "今日收盘" if str(td) == today else "信号日收盘"
             parts.append(
                 f"- {status_tag} {c} {r['name']}（{r['track']}｜{role_s}｜{r['stage']}）\n"
-                f"  题材：{tier_s}｜潜龙分：{r['capital_score']}｜真实自由盘：{r['pit_free_yi']}亿（{inst_str}）｜{px_lbl}：{px_raw:.2f}元\n"
+                f"  题材：{tier_s}｜潜龙分：{r['capital_score']}｜真实自由盘：{r['pit_free_yi']}亿（{inst_str}）｜{px_lbl}：{px_raw:.2f}元{track_hint}\n"
                 f"  监管异动：{r['reg_status']}（距10日+100%红线剩 {r['boards_left']} 板）｜公告催化：{r['catalyst_tag']}{neg_detail}\n"
                 f"  下交易日09:25有效竞价区间：{r['open_min_px']}~{r['open_max_px']}元（竞价额 {r['auc_amt_min_yi']}~{r['auc_amt_max_yi']}亿）｜单票上限：{float(r['pos_cap'])*100:.0f}%（{afford_str}）\n"
                 f"  系统纪律备注：{r['action_note']}"
