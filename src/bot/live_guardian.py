@@ -227,6 +227,9 @@ def build_holdings_brief_markdown(
         if stage == "OPEN_AUCTION" or mins == 0:
             auc_ratio_pct = (cur_amt_yi / prev_amt_yi * 100.0) if prev_amt_yi > 0 else 0.0
             vol_str = f"竞价额 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`，占比 `{auc_ratio_pct:.1f}%`）"
+        elif mins >= 240 and prev_amt_yi > 0:
+            vr = cur_amt_yi / prev_amt_yi
+            vol_str = f"全天成交 `{cur_amt_yi:.2f}亿`（vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{vr:.2f}x`）"
         elif proj_yi is not None and prev_amt_yi > 0:
             vr = proj_yi / prev_amt_yi
             vol_str = f"已成交 `{cur_amt_yi:.2f}亿`（U型曲线折算全天≈`{proj_yi:.1f}亿` vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{vr:.2f}x`）"

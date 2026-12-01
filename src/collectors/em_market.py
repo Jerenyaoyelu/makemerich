@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import math
+import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -18,6 +20,10 @@ EM_CLIST_URL = "https://push2.eastmoney.com/api/qt/clist/get"
 EM_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 EM_FIELDS = "f12,f14,f2,f3,f5,f6,f8,f15,f16,f17,f18,f20,f21,f100"
 TX_QUOTE_URL = "https://qt.gtimg.cn/q="
+
+_EM_CB_LOCK = threading.Lock()
+_EM_CLIST_COOLDOWN_UNTIL = 0.0
+_EM_CLIST_COOLDOWN_SEC = 180.0
 
 
 def _to_float(val: Any) -> float:
@@ -187,7 +193,16 @@ def _fetch_page(pn: int, pz: int = 100) -> tuple[int, list[dict[str, Any]]]:
 
 
 def fetch_full_market_snapshot(trade_date: str, workers: int = 4) -> pd.DataFrame:
-    """Fetch full A-share EOD/live snapshot (~5,500 stocks); auto-falls back to Tencent batch if Eastmoney drops."""
+    """Fetch full A-share EOD/live snapshot (~5,500 stocks); auto-falls back to Tencent batch if Eastmoney drops.
+    Uses a 180s circuit breaker after Eastmoney failures so intraday queries stay fast (~1.3s via Tencent).
+    """
+    global _EM_CLIST_COOLDOWN_UNTIL
+    now_ts = time.time()
+    with _EM_CB_LOCK:
+        in_cooldown = now_ts < _EM_CLIST_COOLDOWN_UNTIL
+    if in_cooldown:
+        return fetch_full_market_snapshot_tencent(trade_date, workers=6)
+
     try:
         pz = 100
         total, first_rows = _fetch_page(1, pz=pz)
@@ -252,5 +267,7 @@ def fetch_full_market_snapshot(trade_date: str, workers: int = 4) -> pd.DataFram
         log.info("Fetched full market snapshot %s: total=%d, valid_price=%d", trade_date, len(df), valid_cnt)
         return df
     except Exception as exc:
-        log.warning("Eastmoney full snapshot failed (%s); switching to Tencent batch fallback...", exc)
+        with _EM_CB_LOCK:
+            _EM_CLIST_COOLDOWN_UNTIL = time.time() + _EM_CLIST_COOLDOWN_SEC
+        log.warning("Eastmoney full snapshot failed (%s); switching to Tencent batch fallback (180s cooldown)...", exc)
         return fetch_full_market_snapshot_tencent(trade_date, workers=6)

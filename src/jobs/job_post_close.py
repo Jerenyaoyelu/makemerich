@@ -48,11 +48,15 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
         idx_path = get_parquet_dir("index_bars") / "indices.parquet"
         try:
             idx_df = fetch_benchmark_indices(beg="20180901", end=end_ymd)
+            if idx_df.empty or "index_key" not in idx_df.columns or int((idx_df["index_key"] == "sh_main").sum()) < 200:
+                raise RuntimeError(f"fetch_benchmark_indices returned incomplete data (rows={len(idx_df)})")
             write_parquet_atomic(idx_df, idx_path)
         except Exception as exc:
             if idx_path.exists():
                 log.warning("fetch_benchmark_indices failed (%s); falling back to cached indices.parquet", exc)
                 idx_df = pd.read_parquet(idx_path)
+                if idx_df.empty or "index_key" not in idx_df.columns:
+                    raise RuntimeError("Cached indices.parquet is also empty/corrupted") from exc
                 degraded = True
             else:
                 raise

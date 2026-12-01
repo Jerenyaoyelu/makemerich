@@ -37,28 +37,44 @@ def _secid_to_tencent_sym(secid: str) -> str:
 def _fetch_tencent_kline_raw(
     secid: str, beg: str, end: str, session=None
 ) -> list[str]:
-    """Fallback daily raw K-line fetcher via Tencent web.ifzq.gtimg.cn (immune to push2his drops)."""
+    """Fallback daily raw K-line fetcher via Tencent web.ifzq.gtimg.cn (immune to push2his drops).
+    Automatically chunks multi-year ranges because Tencent rejects single-request counts > 2000.
+    """
     s = session or build_session()
     sym = _secid_to_tencent_sym(secid)
     beg_fmt = f"{beg[:4]}-{beg[4:6]}-{beg[6:8]}" if "-" not in beg else beg[:10]
     end_fmt = f"{end[:4]}-{end[4:6]}-{end[6:8]}" if "-" not in end else end[:10]
-    resp = request_with_retry(
-        s,
-        TENCENT_KLINE_URL,
-        params={"param": f"{sym},day,{beg_fmt},{end_fmt},2500,"},
-        timeout=12,
-        max_retries=2,
-    )
-    node = (resp.json().get("data") or {}).get(sym) or {}
-    bars = node.get("day") or []
+
+    # Split into <=4-year chunks (each <=1000 trading days, strictly below Tencent's 2000-bar hard cap)
+    start_yr = int(beg_fmt[:4])
+    end_yr = int(end_fmt[:4])
+    raw_by_date: dict[str, list[Any]] = {}
+    yr = start_yr
+    while yr <= end_yr:
+        chunk_end_yr = min(end_yr, yr + 3)
+        c_beg = beg_fmt if yr == start_yr else f"{yr}-01-01"
+        c_end = end_fmt if chunk_end_yr == end_yr else f"{chunk_end_yr}-12-31"
+        resp = request_with_retry(
+            s,
+            TENCENT_KLINE_URL,
+            params={"param": f"{sym},day,{c_beg},{c_end},1500,"},
+            timeout=12,
+            max_retries=2,
+        )
+        node = (resp.json().get("data") or {}).get(sym) or {}
+        bars = node.get("day") or []
+        for b in bars:
+            if len(b) < 6:
+                continue
+            td = str(b[0])[:10]
+            if beg_fmt <= td <= end_fmt:
+                raw_by_date[td] = b
+        yr = chunk_end_yr + 1
+
     out: list[str] = []
     prev_c = None
-    for b in bars:
-        if len(b) < 6:
-            continue
-        td = str(b[0])[:10]
-        if td < beg_fmt or td > end_fmt:
-            continue
+    for td in sorted(raw_by_date.keys()):
+        b = raw_by_date[td]
         o, cl, hi, lo = float(b[1]), float(b[2]), float(b[3]), float(b[4])
         vol = float(b[5])
         # Tencent index/stock day bars report volume in lots (手); amount may be absent -> estimate if missing

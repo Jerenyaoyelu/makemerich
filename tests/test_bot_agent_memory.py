@@ -348,3 +348,92 @@ def test_audit_regressions_bot_and_funnel(tmp_path: Path, monkeypatch):
         {"state": "S2_ACCELERATE", "track1_cap": 0.30, "track2_cap": 0.30},
     )
     assert list(card_df["code"]) == ["002651"]
+
+
+def test_intraday_freshness_dual_track_and_parquet_guard(tmp_path, monkeypatch):
+    """Regression tests for BUG-1201-A/B (intraday freshness & live sector limit-ups) and indices.parquet corruption guard."""
+    import pandas as pd
+    import pytest
+
+    from src.bot import quant_tools as qt
+    from src.infra.storage import write_parquet_atomic
+
+    # 1) write_parquet_atomic must refuse 0-column empty DataFrames so existing parquet is never corrupted
+    target_pq = tmp_path / "indices.parquet"
+    with pytest.raises(ValueError, match="schema-less"):
+        write_parquet_atomic(pd.DataFrame(), target_pq)
+    assert not target_pq.exists()
+
+    # 2) Intraday real-time Shenwan industry limit-up stats & Track B meltdown sentiment
+    mock_rows = [
+        {"code": "000063", "name": "中兴通讯", "board": "sz_main", "is_st": 0, "industry": "通信设备", "close_raw": 27.80, "pre_close_raw": 28.18, "pct": -1.35, "amount": 5e8},
+        {"code": "002001", "name": "通信甲", "board": "sz_main", "is_st": 0, "industry": "通信设备", "close_raw": 11.00, "pre_close_raw": 10.00, "pct": 10.00, "amount": 3e8},
+        {"code": "600001", "name": "通信乙", "board": "sh_main", "is_st": 0, "industry": "通信设备", "close_raw": 22.00, "pre_close_raw": 20.00, "pct": 10.00, "amount": 2e8},
+        {"code": "300001", "name": "通信创", "board": "gem", "is_st": 0, "industry": "通信设备", "close_raw": 12.00, "pre_close_raw": 10.00, "pct": 20.00, "amount": 4e8},
+        {"code": "002999", "name": "ST通信", "board": "sz_main", "is_st": 1, "industry": "通信设备", "close_raw": 5.25, "pre_close_raw": 5.00, "pct": 5.00, "amount": 1e7},
+    ]
+    # Add 3800 declining stocks to trigger Track B meltdown warning
+    for i in range(100, 3905):
+        mock_rows.append(
+            {
+                "code": f"60{i:04d}",
+                "name": f"跌股{i}",
+                "board": "sh_main",
+                "is_st": 0,
+                "industry": "半导体",
+                "close_raw": 9.80,
+                "pre_close_raw": 10.00,
+                "pct": -2.00,
+                "amount": 1e7,
+            }
+        )
+    mock_snap = pd.DataFrame(mock_rows)
+    stats = qt._compute_snapshot_breadth_and_industries(mock_snap)
+    assert stats["lu_main_non_st"] == 2  # ST excluded, gem excluded
+    assert stats["lu_all"] == 3  # 2 main + 1 gem, ST excluded
+    assert "盘中退潮" in stats["intraday_sentiment"]
+    comm_row = stats["ind_lu_df"][stats["ind_lu_df"]["industry"] == "通信设备"].iloc[0]
+    assert int(comm_row["lu_main_cnt"]) == 2
+    assert int(comm_row["lu_all_cnt"]) == 3
+
+    # 3) Intraday get_sector_rotation_and_leaders_context shows live Shenwan count (2) & fences T-1 as intraday_available=false
+    monkeypatch.setattr(qt, "_is_trading_hours", lambda: True)
+    monkeypatch.setattr(
+        qt,
+        "_get_live_market_snapshot_bundle",
+        lambda latest_td=None, force_fresh=False: (mock_snap, "2026-12-01 10:02:00", "INTRADAY", False),
+    )
+    monkeypatch.setattr(qt, "_get_live_ths_intraday_pool", lambda td: (pd.DataFrame(), ""))
+    sec_out = qt.get_sector_rotation_and_leaders_context(theme_keyword="通信")
+    assert "session_status=INTRADAY" in sec_out
+    assert "今日盘中主板实时涨停 **2** 家" in sec_out
+    assert "申万行业" in sec_out
+
+    # 4) Intraday get_capital_flow_and_lhb_context flags T-1 capital flow & LHB as intraday_available=false
+    monkeypatch.setattr(qt, "_resolve_single_stock", lambda s: ("000063", "中兴通讯", False))
+    monkeypatch.setattr(
+        qt,
+        "fetch_capital_flow",
+        lambda c, days=5: {
+            "code": c,
+            "sum_main_yi": 1.46,
+            "sum_super_yi": 1.90,
+            "days": [{"date": "2026-11-30", "close": 28.18, "pct": 3.03, "main_yi": 1.87, "main_ratio_pct": 6.1, "super_yi": 1.49}],
+        },
+    )
+    monkeypatch.setattr(
+        qt,
+        "fetch_stock_lhb_seats",
+        lambda c: {
+            "code": c,
+            "latest_date": "2026-11-30",
+            "buys": [{"tag": "🐉知名游资", "dept": "测试营业部", "buy_wan": 1000, "sell_wan": 0, "net_wan": 1000}],
+            "sells": [],
+            "seat_summary": "常规游资/营业部博弈格局",
+        },
+    )
+    flow_out = qt.get_capital_flow_and_lhb_context("000063")
+    assert "session_status=INTRADAY" in flow_out
+    assert "intraday_available=false" in flow_out
+    assert "不含今日盘中分单" in flow_out
+    assert "仅盘后18:00+公布" in flow_out

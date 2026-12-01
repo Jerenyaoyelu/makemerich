@@ -18,6 +18,8 @@ _INITIALIZED_DBS: set[str] = set()
 
 def write_parquet_atomic(df: pd.DataFrame, target_path: Path) -> Path:
     """Write Parquet atomically via unique temp file + os.replace to prevent concurrent collisions."""
+    if df is None or len(df.columns) == 0:
+        raise ValueError(f"Refusing to write schema-less empty DataFrame to {target_path}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(f"{target_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.parquet")
     try:

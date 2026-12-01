@@ -40,7 +40,7 @@ def detect_missing_trade_dates(
             from src.collectors.em_kline import fetch_benchmark_indices
 
             idx_df = fetch_benchmark_indices(beg="20180901", end=now.strftime("%Y%m%d"))
-            if not idx_df.empty:
+            if not idx_df.empty and "index_key" in idx_df.columns and int((idx_df["index_key"] == "sh_main").sum()) >= 200:
                 write_parquet_atomic(idx_df, get_parquet_dir("index_bars") / "indices.parquet")
         except Exception as exc:
             log.warning("Refresh benchmark indices failed during catch-up check: %s", exc)

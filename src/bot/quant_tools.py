@@ -18,9 +18,10 @@ from src.collectors.em_fundamentals import (
     fetch_stock_lhb_seats,
 )
 from src.collectors.em_market import fetch_full_market_snapshot
+from src.collectors.ths_pool import fetch_ths_limit_up_pool
 from src.features.reg_pressure import compute_reg_pressure_series
 from src.features.theme_cluster import cluster_daily_themes
-from src.infra.calendar import normalize_code
+from src.infra.calendar import limit_down_price, limit_pct_threshold, limit_up_price, normalize_code
 from src.infra.config import get_parquet_dir, load_settings
 from src.infra.http_client import build_session
 from src.infra.logger import get_logger
@@ -34,10 +35,16 @@ POLICY_KW_RE = re.compile(
     r"政策|降准|降息|消费|以旧换新|补贴|规划|指导意见|算力|半导体|芯片|人工智能|AI|机器人|商业航天|低空|并购重组|地产|化债|关税|美联储"
 )
 
-# Thread-safe in-memory TTL caches (eliminates 5s Eastmoney full-scan on every weekend/repeated query!)
+# Thread-safe in-memory caches:
+# - Off-hours text cache (600s) avoids repeated disk reads on weekends/evenings
+# - Intraday uses an 8s in-turn snapshot lock so parallel tools within ONE user turn share one exact as_of timestamp,
+#   while EVERY new user message fetches brand-new live data (never stale 45s cache!).
 _CACHE_LOCK = threading.Lock()
-_MARKET_CACHE: tuple[float, str] = (0.0, "")
-_MARKET_LAST_GOOD_INTRADAY: tuple[float, str, str] = (0.0, "", "")  # (ts, ymd, snap_block)
+_LIVE_SNAP_FETCH_LOCK = threading.Lock()
+_MARKET_CLOSED_CACHE: tuple[float, str] = (0.0, "")
+_LIVE_SNAP_CACHE: tuple[float, pd.DataFrame, str] = (0.0, pd.DataFrame(), "")  # (ts, df, as_of)
+_LIVE_SNAP_LAST_GOOD: tuple[float, str, pd.DataFrame, str] = (0.0, "", pd.DataFrame(), "")  # (ts, ymd, df, as_of)
+_LIVE_THS_POOL_CACHE: tuple[float, str, pd.DataFrame, str] = (0.0, "", pd.DataFrame(), "")  # (ts, ymd, df, as_of)
 _NEWS_CACHE: tuple[float, str] = (0.0, "")
 _SNAP_META_CACHE: tuple[float, dict[str, str], set[str]] = (0.0, {}, set())  # (mtime, name->code, valid_codes)
 
@@ -194,107 +201,316 @@ def get_latest_policy_news_context(limit: int = 16) -> str:
     return res
 
 
-def get_realtime_market_context() -> str:
-    """Gather full-market breadth + S0-S3 regime + THS mainline themes.
-    Uses local snapshot on weekends/off-hours (instant <50ms) and 45s TTL cache during trading hours!
+def _get_live_market_snapshot_bundle(
+    latest_td: str | None = None,
+    force_fresh: bool = False,
+) -> tuple[pd.DataFrame, str, str, bool]:
+    """Unified full-market snapshot provider returning (df, as_of_str, session_status, is_degraded).
+    - INTRADAY: uses a short 8s in-turn lock so parallel tool calls in ONE user turn share the exact
+      same point-in-time snapshot (no conflicting numbers within a single reply), while every new user
+      turn fetches fresh real-time market data stamped with today's date & HH:MM:SS!
+    - CLOSED: reads local latest_snapshot.parquet (<50ms) stamped with latest closed trade_date.
     """
-    global _MARKET_CACHE
-    ttl = 45.0 if _is_trading_hours() else 600.0
+    global _LIVE_SNAP_CACHE, _LIVE_SNAP_LAST_GOOD
+    now = datetime.now()
+    today_ymd = now.strftime("%Y-%m-%d")
+    is_live = _is_trading_hours()
+
+    if not is_live:
+        td = latest_td or get_latest_trade_date()
+        snap_path = get_parquet_dir("daily_bars").parent / "latest_snapshot.parquet"
+        if snap_path.exists():
+            snap = pd.read_parquet(snap_path)
+            snap_td = (
+                str(snap["trade_date"].iloc[0])
+                if (not snap.empty and "trade_date" in snap.columns and pd.notna(snap["trade_date"].iloc[0]))
+                else td
+            )
+            return snap, snap_td, "CLOSED", False
+        snap = fetch_full_market_snapshot(td, workers=6)
+        return snap, td, "CLOSED", False
+
+    # Serialize intraday live snapshot fetch so parallel tools in the SAME round fetch ONCE and share exact as_of!
+    with _LIVE_SNAP_FETCH_LOCK:
+        now_ts = time.time()
+        if not force_fresh:
+            with _CACHE_LOCK:
+                c_ts, c_df, c_as_of = _LIVE_SNAP_CACHE
+                if (now_ts - c_ts) < 8.0 and not c_df.empty:
+                    return c_df, c_as_of, "INTRADAY", False
+
+        try:
+            snap = fetch_full_market_snapshot(today_ymd, workers=6)
+            as_of = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with _CACHE_LOCK:
+                _LIVE_SNAP_CACHE = (time.time(), snap, as_of)
+                _LIVE_SNAP_LAST_GOOD = (time.time(), today_ymd, snap, as_of)
+            return snap, as_of, "INTRADAY", False
+        except Exception:
+            with _CACHE_LOCK:
+                lg_ts, lg_ymd, lg_df, lg_as_of = _LIVE_SNAP_LAST_GOOD
+            if not lg_df.empty and lg_ymd == today_ymd and (now_ts - lg_ts) <= 7200.0:
+                return lg_df, lg_as_of, "INTRADAY", True
+            raise
+
+
+def _get_live_ths_intraday_pool(today_ymd: str) -> tuple[pd.DataFrame, str]:
+    """Fetch live intraday THS limit-up pool (15s dedup) for real-time concept theme clustering."""
+    global _LIVE_THS_POOL_CACHE
     now_ts = time.time()
     with _CACHE_LOCK:
-        if now_ts - _MARKET_CACHE[0] < ttl and _MARKET_CACHE[1]:
-            return _MARKET_CACHE[1]
+        c_ts, c_ymd, c_df, c_as_of = _LIVE_THS_POOL_CACHE
+        if c_ymd == today_ymd and (now_ts - c_ts) < 15.0:
+            return c_df, c_as_of
+    try:
+        df = fetch_ths_limit_up_pool(today_ymd)
+        as_of = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with _CACHE_LOCK:
+            _LIVE_THS_POOL_CACHE = (time.time(), today_ymd, df, as_of)
+        return df, as_of
+    except Exception as exc:
+        log.warning("Intraday THS limit-up pool fetch failed (%s); falling back to Shenwan-only live stats", exc)
+        return pd.DataFrame(), ""
+
+
+def _compute_snapshot_breadth_and_industries(snap: pd.DataFrame) -> dict[str, Any]:
+    """Compute exact full-market breadth, intraday sentiment proxy (Track B), and Shenwan industry limit-up counts."""
+    valid = snap[snap["close_raw"].notna() & (snap["close_raw"] > 0)].copy()
+    if valid.empty:
+        return {
+            "valid_cnt": 0,
+            "up_cnt": 0,
+            "dn_cnt": 0,
+            "flat_cnt": 0,
+            "med_pct": 0.0,
+            "tot_amt_tril": 0.0,
+            "lu_all": 0,
+            "ld_all": 0,
+            "lu_main_non_st": 0,
+            "ld_main_non_st": 0,
+            "intraday_sentiment": "数据暂缺",
+            "top_ind_gain": pd.DataFrame(),
+            "bot_ind_gain": pd.DataFrame(),
+            "ind_lu_df": pd.DataFrame(),
+            "lu_stocks_df": pd.DataFrame(),
+        }
+
+    up_cnt = int((valid["pct"] > 0).sum())
+    dn_cnt = int((valid["pct"] < 0).sum())
+    flat_cnt = int((valid["pct"] == 0).sum())
+    med_pct = float(valid["pct"].median())
+    tot_amt_tril = float(valid["amount"].fillna(0.0).sum()) / 1e12
+
+    # Exact A-share board-aware limit-up / limit-down detection
+    is_lu_list: list[int] = []
+    is_ld_list: list[int] = []
+    for r in valid[["board", "is_st", "close_raw", "pre_close_raw", "pct"]].itertuples(index=False, name=None):
+        board, is_st_val, c_px, pc_px, pct_val = r
+        row_st = bool(is_st_val)
+        b_str = str(board or "sz_main")
+        thresh = limit_pct_threshold(b_str, row_st) * 100.0 - 0.35
+        hit_up = False
+        hit_dn = False
+        if pd.notna(pc_px) and float(pc_px) > 0:
+            up_px = limit_up_price(float(pc_px), b_str, row_st)
+            dn_px = limit_down_price(float(pc_px), b_str, row_st)
+            hit_up = (float(c_px) >= up_px - 0.005) or (pd.notna(pct_val) and float(pct_val) >= thresh)
+            hit_dn = (float(c_px) <= dn_px + 0.005) or (pd.notna(pct_val) and float(pct_val) <= -thresh)
+        elif pd.notna(pct_val):
+            hit_up = float(pct_val) >= thresh
+            hit_dn = float(pct_val) <= -thresh
+        is_lu_list.append(int(hit_up))
+        is_ld_list.append(int((not hit_up) and hit_dn))
+
+    valid["is_lu_live"] = is_lu_list
+    valid["is_ld_live"] = is_ld_list
+    non_st = valid[valid["is_st"].fillna(0).astype(int) == 0]
+    main_non_st = non_st[non_st["board"].isin(["sh_main", "sz_main"])]
+
+    lu_all = int(non_st["is_lu_live"].sum())
+    ld_all = int(non_st["is_ld_live"].sum())
+    lu_main_non_st = int(main_non_st["is_lu_live"].sum())
+    ld_main_non_st = int(main_non_st["is_ld_live"].sum())
+
+    # Track B: Intraday live sentiment proxy (guards against blindly trusting T-1 S2_RELAY_BULL on meltdown days!)
+    if dn_cnt >= 3800 or (ld_all >= 15 and med_pct <= -1.0):
+        intraday_sentiment = "🔴 盘中退潮/普跌恐慌（T+0实时转弱，严禁按昨日高潮状态机盲目追高或给🟢！）"
+    elif dn_cnt >= 3000 or (ld_all >= 8 and med_pct <= -0.5):
+        intraday_sentiment = "🟠 盘中分歧退潮偏弱（赚钱效应收缩，严禁照搬昨日S2高潮基准激进开仓！）"
+    elif up_cnt >= 3800 and med_pct >= 1.0 and ld_all <= 5:
+        intraday_sentiment = "🟢 盘中普涨修复/多头占优"
+    elif up_cnt >= 3000 and med_pct >= 0.3 and ld_all <= 8:
+        intraday_sentiment = "🟡 盘中偏暖修复（结构性多头）"
+    else:
+        intraday_sentiment = "⚖️ 盘中结构分化轮动（精选核心、忌追杂毛）"
+
+    valid_ind = valid[valid["industry"].notna() & (valid["industry"] != "UNKNOWN")]
+    ind_gain = (
+        valid_ind.groupby("industry")
+        .agg(n=("code", "size"), avg_pct=("pct", "mean"))
+        .query("n >= 8")
+    )
+    top_ind_gain = ind_gain.sort_values("avg_pct", ascending=False).head(6)
+    bot_ind_gain = ind_gain.sort_values("avg_pct", ascending=True).head(4)
+
+    # Real-time Shenwan industry limit-up aggregation (non-ST)
+    non_st_ind = non_st[non_st["industry"].notna() & (non_st["industry"] != "UNKNOWN")].copy()
+    non_st_ind["is_lu_main"] = (
+        (non_st_ind["is_lu_live"] == 1) & non_st_ind["board"].isin(["sh_main", "sz_main"])
+    ).astype(int)
+    ind_lu_rows: list[dict[str, Any]] = []
+    for ind_name, grp in non_st_ind.groupby("industry"):
+        lu_m = int(grp["is_lu_main"].sum())
+        lu_a = int(grp["is_lu_live"].sum())
+        avg_p = float(grp["pct"].mean())
+        lu_sub = grp[grp["is_lu_live"] == 1].sort_values(["is_lu_main", "amount"], ascending=[False, False])
+        leaders = [
+            f"{x['code']}{x['name']}({'主板' if x['board'] in ('sh_main', 'sz_main') else '双创/北交'})"
+            for _, x in lu_sub.head(4).iterrows()
+        ]
+        ind_lu_rows.append(
+            {
+                "industry": str(ind_name),
+                "n": int(len(grp)),
+                "avg_pct": avg_p,
+                "lu_main_cnt": lu_m,
+                "lu_all_cnt": lu_a,
+                "leaders": leaders,
+            }
+        )
+    ind_lu_df = (
+        pd.DataFrame(ind_lu_rows)
+        .sort_values(["lu_main_cnt", "lu_all_cnt", "avg_pct"], ascending=[False, False, False])
+        .reset_index(drop=True)
+        if ind_lu_rows
+        else pd.DataFrame(columns=["industry", "n", "avg_pct", "lu_main_cnt", "lu_all_cnt", "leaders"])
+    )
+    lu_stocks_df = non_st[non_st["is_lu_live"] == 1].sort_values("amount", ascending=False).copy()
+
+    return {
+        "valid_cnt": len(valid),
+        "up_cnt": up_cnt,
+        "dn_cnt": dn_cnt,
+        "flat_cnt": flat_cnt,
+        "med_pct": med_pct,
+        "tot_amt_tril": tot_amt_tril,
+        "lu_all": lu_all,
+        "ld_all": ld_all,
+        "lu_main_non_st": lu_main_non_st,
+        "ld_main_non_st": ld_main_non_st,
+        "intraday_sentiment": intraday_sentiment,
+        "top_ind_gain": top_ind_gain,
+        "bot_ind_gain": bot_ind_gain,
+        "ind_lu_df": ind_lu_df,
+        "lu_stocks_df": lu_stocks_df,
+    }
+
+
+def get_realtime_market_context() -> str:
+    """Gather dual-track market context:
+    - Track B (INTRADAY real-time): full-market breadth, intraday sentiment proxy, real-time Shenwan industry limit-up counts & gainers
+    - Track A (CLOSED T-1 benchmark): S0-S3 closed regime state machine & T-1 clustered themes (explicitly fenced off as intraday_available=false!)
+    """
+    global _MARKET_CLOSED_CACHE
+    is_live = _is_trading_hours()
+    now_ts = time.time()
+    if not is_live:
+        with _CACHE_LOCK:
+            if now_ts - _MARKET_CLOSED_CACHE[0] < 600.0 and _MARKET_CLOSED_CACHE[1]:
+                return _MARKET_CLOSED_CACHE[1]
 
     ops = OpsDB()
     wh = DuckDBWarehouse()
+    today_ymd = datetime.now().strftime("%Y-%m-%d")
     reg = ops.query_df("SELECT * FROM regime_history ORDER BY trade_date DESC LIMIT 1")
-    latest_td = str(reg["trade_date"].iloc[0]) if not reg.empty else datetime.now().strftime("%Y-%m-%d")
+    latest_td = str(reg["trade_date"].iloc[0]) if not reg.empty else today_ymd
     parts: list[str] = []
 
     try:
-        snap_path = get_parquet_dir("daily_bars").parent / "latest_snapshot.parquet"
-        if not _is_trading_hours() and snap_path.exists():
-            snap = pd.read_parquet(snap_path)
-            snap_label = f"最近收盘行情快照（对应 {latest_td}，当前休市读取本地高速快照）"
+        snap, as_of, session_status, is_degraded = _get_live_market_snapshot_bundle(latest_td=latest_td)
+        stats = _compute_snapshot_breadth_and_industries(snap)
+        parts.append(
+            f"【数据时效头】as_of={as_of}｜session_status={session_status}｜"
+            f"intraday_realtime={'true' if session_status == 'INTRADAY' else 'false'}｜stale_fallback={'true' if is_degraded else 'false'}"
+        )
+        if session_status == "INTRADAY":
+            deg_note = "（⚠️网络降级复用今日稍早快照）" if is_degraded else ""
+            snap_label = f"今日盘中实时全市场广度（{as_of} 实时主证据{deg_note}）"
         else:
-            snap = fetch_full_market_snapshot(latest_td, workers=6)
-            snap_label = f"实时全市场广度（{datetime.now().strftime('%H:%M')}）"
+            snap_label = f"最近已收盘全市场广度（{as_of} 收盘快照 · 当前休市）"
 
-        valid = snap[snap["close_raw"].notna() & (snap["close_raw"] > 0)]
-        up_cnt = int((valid["pct"] > 0).sum())
-        dn_cnt = int((valid["pct"] < 0).sum())
-        flat_cnt = int((valid["pct"] == 0).sum())
-        med_pct = float(valid["pct"].median())
-        tot_amt_tril = float(valid["amount"].sum()) / 1e12
-        lu_approx = int(((valid["pct"] >= 9.7) & (valid["board"].isin(["sh_main", "sz_main"]))).sum() + ((valid["pct"] >= 19.5) & (valid["board"].isin(["gem", "star"]))).sum())
-        ld_approx = int(((valid["pct"] <= -9.7) & (valid["board"].isin(["sh_main", "sz_main"]))).sum() + ((valid["pct"] <= -19.5) & (valid["board"].isin(["gem", "star"]))).sum())
+        top_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in stats["top_ind_gain"].iterrows())
+        bot_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in stats["bot_ind_gain"].iterrows())
+        ind_lu_hot = stats["ind_lu_df"][stats["ind_lu_df"]["lu_all_cnt"] >= 1].head(8)
+        lu_ind_str = (
+            "、".join(
+                f"{r['industry']}(主板{int(r['lu_main_cnt'])}家/全{int(r['lu_all_cnt'])}家)"
+                for _, r in ind_lu_hot.iterrows()
+            )
+            if not ind_lu_hot.empty
+            else "暂无非ST涨停行业"
+        )
 
-        top_ind = (
-            valid[valid["industry"] != "UNKNOWN"]
-            .groupby("industry")
-            .agg(n=("code", "size"), avg_pct=("pct", "mean"))
-            .query("n >= 8")
-            .sort_values("avg_pct", ascending=False)
-            .head(6)
-        )
-        bot_ind = (
-            valid[valid["industry"] != "UNKNOWN"]
-            .groupby("industry")
-            .agg(n=("code", "size"), avg_pct=("pct", "mean"))
-            .query("n >= 8")
-            .sort_values("avg_pct", ascending=True)
-            .head(4)
-        )
-        top_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in top_ind.iterrows())
-        bot_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in bot_ind.iterrows())
         snap_block = (
-            f"【{snap_label}】有效标的 {len(valid)} 只｜上涨 {up_cnt} 家 / 下跌 {dn_cnt} 家 / 平盘 {flat_cnt} 家｜"
-            f"全市场中位涨跌幅 {med_pct:+.2f}%｜两市总成交额 {tot_amt_tril:.2f} 万亿｜"
-            f"近似涨停 {lu_approx} 家 / 跌停 {ld_approx} 家\n"
-            f"【领涨行业】{top_str}\n"
-            f"【领跌行业】{bot_str}"
+            f"【{snap_label}】有效标的 {stats['valid_cnt']} 只｜上涨 {stats['up_cnt']} 家 / 下跌 {stats['dn_cnt']} 家 / 平盘 {stats['flat_cnt']} 家｜"
+            f"全市场中位涨跌幅 {stats['med_pct']:+.2f}%｜两市总成交额 {stats['tot_amt_tril']:.2f} 万亿｜"
+            f"非ST涨停 {stats['lu_all']} 家（主板 {stats['lu_main_non_st']} 家） / 非ST跌停 {stats['ld_all']} 家（主板 {stats['ld_main_non_st']} 家）"
+        )
+        if session_status == "INTRADAY":
+            snap_block += f"\n【轨B · 盘中实时情绪粗判 ({as_of} · 主证据)】{stats['intraday_sentiment']}"
+        snap_block += (
+            f"\n【申万行业涨停家数 Top8 ({as_of} · 口径：申万行业)】{lu_ind_str}"
+            f"\n【领涨行业 ({as_of} · 申万行业)】{top_str}"
+            f"\n【领跌行业 ({as_of} · 申万行业)】{bot_str}"
         )
         parts.append(snap_block)
-        if _is_trading_hours():
-            with _CACHE_LOCK:
-                global _MARKET_LAST_GOOD_INTRADAY
-                _MARKET_LAST_GOOD_INTRADAY = (now_ts, datetime.now().strftime("%Y-%m-%d"), snap_block)
     except Exception as exc:
         idx_fb = _fetch_tencent_major_indices_line()
         if idx_fb:
             parts.append(idx_fb)
-        today_ymd = datetime.now().strftime("%Y-%m-%d")
-        with _CACHE_LOCK:
-            lg_ts, lg_ymd, lg_block = _MARKET_LAST_GOOD_INTRADAY
-        if lg_block and lg_ymd == today_ymd and (now_ts - lg_ts) <= 7200.0:
-            parts.append(f"【全市场广度降级缓存（东财瞬断，复用今日盘中最近成功快照）】\n{lg_block}")
-        else:
-            parts.append(f"【全市场快照】东财拉取超时({exc})，请结合上方腾讯实时指数参考")
+        parts.append(f"【全市场实时快照】拉取失败({exc})，请结合上方腾讯实时指数参考")
 
     if not reg.empty:
         r = reg.iloc[0]
-        parts.append(
-            f"【最新收盘情绪状态机 ({r['trade_date']})】状态={r['state']}｜最高连板={int(r['max_board'])}板｜"
-            f"主板首板={int(r['fb_cnt'])}家｜3日2进3晋级率={float(r['promo_2to3'])*100:.1f}%｜"
-            f"昨涨停今日溢价={float(r['zt_prem_close']):+.2f}%｜核按钮={int(r['nuclear_cnt'])}｜跌停={int(r['dt_cnt'])}｜"
-            f"轨一上限={float(r['track1_cap'])*100:.0f}% / 轨二上限={float(r['track2_cap'])*100:.0f}%｜依据：{r['reason']}"
-        )
+        reg_td = str(r["trade_date"])
+        if is_live and reg_td < today_ymd:
+            parts.append(
+                f"【⚠️ 轨A · 上一已收盘交易日情绪状态机 ({reg_td} · 仅收盘有效 / intraday_available=false，仅作T-1参照基准，严禁当作今日实时结论！）】"
+                f"状态={r['state']}｜最高连板={int(r['max_board'])}板｜"
+                f"主板首板={int(r['fb_cnt'])}家｜3日2进3晋级率={float(r['promo_2to3'])*100:.1f}%｜"
+                f"昨涨停溢价={float(r['zt_prem_close']):+.2f}%｜核按钮={int(r['nuclear_cnt'])}｜跌停={int(r['dt_cnt'])}｜"
+                f"轨一上限={float(r['track1_cap'])*100:.0f}% / 轨二上限={float(r['track2_cap'])*100:.0f}%｜依据：{r['reason']}"
+            )
+        else:
+            parts.append(
+                f"【最新已收盘情绪状态机 ({reg_td} · CLOSED)】状态={r['state']}｜最高连板={int(r['max_board'])}板｜"
+                f"主板首板={int(r['fb_cnt'])}家｜3日2进3晋级率={float(r['promo_2to3'])*100:.1f}%｜"
+                f"昨涨停今日溢价={float(r['zt_prem_close']):+.2f}%｜核按钮={int(r['nuclear_cnt'])}｜跌停={int(r['dt_cnt'])}｜"
+                f"轨一上限={float(r['track1_cap'])*100:.0f}% / 轨二上限={float(r['track2_cap'])*100:.0f}%｜依据：{r['reason']}"
+            )
 
     if wh.has_table("limit_up_pool"):
         latest_pd = wh.query("SELECT MAX(trade_date) AS d FROM limit_up_pool")["d"].iloc[0]
         if latest_pd:
-            pool = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [latest_pd])
+            latest_pd_s = str(latest_pd)
+            pool = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [latest_pd_s])
             _, summary = cluster_daily_themes(pool)
             if not summary.empty:
                 th_str = "；".join(
                     f"{r['theme']}[{int(r['theme_cnt'])}家|梯队{r['ladder']}|封单{r['total_seal_yi']}亿]"
                     for _, r in summary.head(6).iterrows()
                 )
-                parts.append(f"【最近涨停主线题材聚类 ({latest_pd})】{th_str}")
+                if is_live and latest_pd_s < today_ymd:
+                    parts.append(
+                        f"【⚠️ 仅收盘有效 · 上一已收盘交易日 ({latest_pd_s}) 概念题材涨停聚类（intraday_available=false，仅作T-1参照，盘中实时行业涨停请看上方申万行业实时榜或调 get_sector_rotation_and_leaders！）】{th_str}"
+                    )
+                else:
+                    parts.append(f"【最近已收盘概念题材涨停聚类 ({latest_pd_s} · 口径：同花顺概念题材)】{th_str}")
 
     res = "\n".join(parts)
-    with _CACHE_LOCK:
-        _MARKET_CACHE = (now_ts, res)
+    if not is_live:
+        with _CACHE_LOCK:
+            _MARKET_CLOSED_CACHE = (now_ts, res)
     return res
 
 
@@ -317,15 +533,22 @@ def resolve_stock_code_from_text(text: str) -> tuple[str | None, bool]:
 
 
 def get_stock_xray_context(code: str) -> str:
-    """Full 4-pillar X-ray diagnosis: quote + RegPressure + theme/dragon role + PIT holders + 30d announcements."""
+    """Full 4-pillar X-ray diagnosis: live quote + live intraday industry resonance + T-1 RegPressure + PIT holders + 30d announcements."""
     c = normalize_code(code)
     wh = DuckDBWarehouse()
     ops = OpsDB()
-    parts = [f"【个股穿透诊断：{c}】"]
-
-    # 1. Quote (accurately labeled when market is closed!)
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    today_ymd = now_dt.strftime("%Y-%m-%d")
     is_live = _is_trading_hours()
-    q_label = "实时盘口" if is_live else "最近收盘盘口快照（当前休市，非今日实时交易）"
+    session_status = "INTRADAY" if is_live else "CLOSED"
+    parts = [
+        f"【个股穿透诊断：{c}】",
+        f"【数据时效头】as_of={now_str}｜session_status={session_status}｜intraday_realtime={'true' if is_live else 'false'}",
+    ]
+
+    # 1. Quote (accurately labeled with exact HH:MM:SS during trading hours!)
+    q_label = f"今日盘中实时盘口 ({now_dt.strftime('%H:%M:%S')} · INTRADAY主证据)" if is_live else "最近收盘盘口快照（当前休市，非今日实时交易）"
     amt_label = "今日累计成交额" if is_live else "收盘成交额"
     live_amt_yi = 0.0
     try:
@@ -333,9 +556,14 @@ def get_stock_xray_context(code: str) -> str:
         if not q.empty:
             r = q.iloc[0]
             live_amt_yi = float(r["auc_amt_yi"] or 0.0)
+            last_px = float(r["last_px"] or 0.0)
+            pre_c = float(r["pre_close"] or 0.0)
+            chg_pct = ((last_px / pre_c) - 1.0) * 100.0 if (last_px > 0 and pre_c > 0) else 0.0
+            vwap_val = float(r.get("vwap") or 0.0)
+            vwap_s = f"｜分时均线 {vwap_val:.2f}" if vwap_val > 0 else ""
             parts.append(
-                f"【{q_label}】{r['name']}({c}) 收盘/现价 {r['last_px']} 元｜开盘 {r['open_px']}({r['open_pct']:+.2f}%)｜"
-                f"前收 {r['pre_close']}｜{amt_label} {live_amt_yi:.2f} 亿"
+                f"【{q_label}】{r['name']}({c}) 现价/收盘 {last_px:.2f} 元({chg_pct:+.2f}%)｜开盘 {r['open_px']}({r['open_pct']:+.2f}%)｜"
+                f"前收 {pre_c:.2f}{vwap_s}｜{amt_label} {live_amt_yi:.2f} 亿"
             )
     except Exception as exc:
         parts.append(f"【{q_label}】拉取失败({exc})")
@@ -349,6 +577,8 @@ def get_stock_xray_context(code: str) -> str:
             idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
             rp = compute_reg_pressure_series(bars, idx_maps)
             last = rp.iloc[-1]
+            last_td = str(last["trade_date"])
+            ind_name = str(last.get("industry") or "UNKNOWN")
             cur_af = float(last["adj_factor"] or 1.0)
             c_prev = last["close_raw"] * cur_af
             c_60_row = rp.iloc[-min(len(rp), 61)]
@@ -360,32 +590,63 @@ def get_stock_xray_context(code: str) -> str:
             ma5 = float((rp["close_raw"].tail(5) * rp["adj_factor"].tail(5)).mean() / cur_af) if len(rp) >= 5 else float(last["close_raw"])
             ma20 = float((rp["close_raw"].tail(20) * rp["adj_factor"].tail(20)).mean() / cur_af) if len(rp) >= 20 else ma5
             vol_proj_str = ""
-            if _is_trading_hours() and live_amt_yi > 0 and prev_amt_yi > 0:
+            if is_live and live_amt_yi > 0 and prev_amt_yi > 0:
                 proj_yi, mins = estimate_intraday_volume_projection(live_amt_yi)
                 if proj_yi is not None and mins > 0:
                     vr = proj_yi / prev_amt_yi
-                    vol_proj_str = f"｜今日盘中折算全天量≈{proj_yi:.2f}亿（对比昨日全天量比={vr:.2f}x，严禁拿盘中累计额直接当全天量）"
-            # Same-day Main-Board industry limit-up resonance (proven high-alpha filter in PIT A/B eval!)
+                    vol_proj_str = f"｜今日盘中折算全天量≈{proj_yi:.2f}亿（对比上一交易日全天量比={vr:.2f}x，严禁拿盘中累计额直接当全天量）"
+
+            # During INTRADAY, compute TODAY's real-time same-industry Main-Board limit-up count so LLM NEVER mistakes T-1 for today!
+            if is_live and ind_name != "UNKNOWN":
+                try:
+                    snap_live, snap_as_of, _, _ = _get_live_market_snapshot_bundle(latest_td=last_td)
+                    live_stats = _compute_snapshot_breadth_and_industries(snap_live)
+                    ind_row = live_stats["ind_lu_df"][live_stats["ind_lu_df"]["industry"] == ind_name]
+                    if not ind_row.empty:
+                        ir = ind_row.iloc[0]
+                        live_mb = int(ir["lu_main_cnt"])
+                        live_all = int(ir["lu_all_cnt"])
+                        live_avg = float(ir["avg_pct"])
+                        live_leaders = "、".join(ir["leaders"][:3]) if ir["leaders"] else "无"
+                        live_tag = "🔥今日盘中强共振" if live_mb >= 3 else ("🟡今日盘中零星活跃" if live_mb >= 1 else "❄️今日盘中无主板涨停")
+                        parts.append(
+                            f"【今日盘中实时同行业热度 ({snap_as_of} · 申万行业[{ind_name}]口径 · INTRADAY主证据)】"
+                            f"今日盘中主板涨停={live_mb}家（全市场非ST涨停={live_all}家｜行业均涨={live_avg:+.2f}%｜前排：{live_leaders}｜{live_tag}）"
+                        )
+                except Exception as exc:
+                    log.warning("Live intraday industry lookup failed for %s (%s): %s", c, ind_name, exc)
+
+            # Closed-session (T-1 during intraday, or today post-close) Shenwan industry limit-up resonance
             ind_res_str = ""
             try:
                 ind_lu = wh.query(
                     "SELECT COUNT(DISTINCT code) AS cnt, MAX(streak_days) AS mb FROM daily_bars WHERE trade_date = ? AND industry = ? AND is_st = 0 AND is_limit_up = 1 AND board IN ('sh_main', 'sz_main')",
-                    [str(last["trade_date"]), str(last["industry"])],
+                    [last_td, ind_name],
                 )
                 if not ind_lu.empty:
                     icnt = int(ind_lu["cnt"].iloc[0] or 0)
                     imb = int(ind_lu["mb"].iloc[0] or 0)
-                    rtag = "🔥主线强共振" if icnt >= 3 else "⚠️孤立单点/无板块梯队"
-                    ind_res_str = f"｜同行业当日主板涨停={icnt}家(最高{imb}板·{rtag})"
+                    if is_live and last_td < today_ymd:
+                        ind_res_str = f"｜上一交易日({last_td})收盘同行业主板涨停={icnt}家(最高{imb}板·⚠️仅T-1参照，非今日实时！)"
+                    else:
+                        rtag = "🔥主线强共振" if icnt >= 3 else "⚠️孤立单点/无板块梯队"
+                        ind_res_str = f"｜当日({last_td})收盘同行业主板涨停={icnt}家(最高{imb}板·{rtag})"
             except Exception:
                 pass
-            today_ymd = datetime.now().strftime("%Y-%m-%d")
-            amt_day_label = "当日全天成交额" if str(last["trade_date"]) == today_ymd else "上一交易日全天成交额"
+
+            is_t1_stale = is_live and last_td < today_ymd
+            hist_header = (
+                f"【⚠️ 上一已收盘交易日历史量价与监管异动 ({last_td} · T-1收盘基准/intraday_available=false，非今日实时！)】"
+                if is_t1_stale
+                else f"【已收盘历史量价与监管异动 ({last_td} · CLOSED)】"
+            )
+            amt_day_label = "当日全天成交额" if last_td == today_ymd else f"上一交易日({last_td})全天成交额"
+            streak_label = f"截至{last_td}收盘连板" if is_t1_stale else f"{last_td}收盘连板"
             parts.append(
-                f"【历史量价与监管异动 ({last['trade_date']})】申万行业={last['industry']}{ind_res_str}｜最新连板={int(last['streak_days'])}板｜"
-                f"近60日涨幅={gain60:+.1f}%｜流通市值={float(last['mktcap_float_yi']):.1f}亿｜"
+                f"{hist_header}申万行业={ind_name}{ind_res_str}｜{streak_label}={int(last['streak_days'])}板｜"
+                f"近60日涨幅(截至{last_td})={gain60:+.1f}%｜流通市值={float(last['mktcap_float_yi']):.1f}亿｜"
                 f"{amt_day_label}={prev_amt_yi:.2f}亿(换手{prev_turn:.2f}%，5日均额{amt5_avg_yi:.2f}亿){vol_proj_str}｜"
-                f"均线 MA5={ma5:.2f} / MA20={ma20:.2f}｜"
+                f"均线(截至{last_td}) MA5={ma5:.2f} / MA20={ma20:.2f}｜"
                 f"监管异动状态={last['reg_status']}（10日偏离={float(last['dev_10d'] or 0)*100:+.1f}%，距10日+100%红线剩 {last['boards_left']} 板，"
                 f"10日内普通异动={int(last['normal_anom_10d'])}次，卸包袱窗口={bool(last['window_release_flag'])}）"
             )
@@ -715,24 +976,39 @@ def get_stock_fundamentals_context(stock: str) -> str:
 
 
 def get_capital_flow_and_lhb_context(stock: str) -> str:
-    """Tool: recent 5-day main capital flow + latest Dragon-Tiger List seat archetype analysis."""
+    """Tool: recent 5-day main capital flow + latest Dragon-Tiger List seat archetype analysis (with strict intraday freshness tags)."""
     c, nm, is_inv = _resolve_single_stock(stock)
     if is_inv or not c:
         return f"未查到有效 A 股标的 `{stock}`。"
-    lines = [f"【资金流向与龙虎榜席位画像：{c} {nm}】"]
+    now_dt = datetime.now()
+    today_ymd = now_dt.strftime("%Y-%m-%d")
+    is_live = _is_trading_hours()
+    session_status = "INTRADAY" if is_live else "CLOSED"
+    lines = [
+        f"【资金流向与龙虎榜席位画像：{c} {nm}】",
+        f"【数据时效头】as_of={now_dt.strftime('%Y-%m-%d %H:%M:%S')}｜session_status={session_status}",
+    ]
 
     flow = fetch_capital_flow(c, days=5)
     days = flow.get("days") or []
     if days:
-        lines.append(
-            f"- 近 {len(days)} 个交易日主力净流入合计：{flow['sum_main_yi']:+.2f} 亿（超大单合计 {flow['sum_super_yi']:+.2f} 亿）"
-        )
+        latest_flow_d = str(days[-1].get("date") or "")[:10]
+        stale_note = "（⚠️网络瞬断降级缓存）" if flow.get("stale_fallback") else ""
+        if is_live and latest_flow_d < today_ymd:
+            lines.append(
+                f"- ⚠️【仅收盘有效 / intraday_available=false{stale_note}】近 {len(days)} 个已收盘交易日（截至 {latest_flow_d}，不含今日盘中分单！）主力净流入合计：{flow['sum_main_yi']:+.2f} 亿（超大单合计 {flow['sum_super_yi']:+.2f} 亿）。"
+                f"【盘中纪律：仅作趋势背景，严禁表述为“今日主力仍在流入”；判断今日盘中资金承接请以 get_stock_xray 折算量比+分时均线替代！】"
+            )
+        else:
+            lines.append(
+                f"- 近 {len(days)} 个交易日主力净流入合计（截至 {latest_flow_d}{stale_note}）：{flow['sum_main_yi']:+.2f} 亿（超大单合计 {flow['sum_super_yi']:+.2f} 亿）"
+            )
         for d in days[-5:]:
             lines.append(
                 f"  - {d['date']} 收{d['close']}({d['pct']:+.2f}%)｜主力净流入 {d['main_yi']:+.2f}亿(占比{d['main_ratio_pct']:+.1f}%)｜超大单 {d['super_yi']:+.2f}亿"
             )
     else:
-        lines.append("- 资金流向：暂未拉取到近 5 日主力资金明细。")
+        lines.append("- 资金流向：暂未拉取到近 5 日主力资金明细（盘中可用折算量比 + 分时均线/MA20 相对位置替代评估资金承接）。")
 
     lhb = fetch_stock_lhb_seats(c)
     latest_lhb_d = str(lhb.get("latest_date") or "").strip()
@@ -745,7 +1021,12 @@ def get_capital_flow_and_lhb_context(stock: str) -> str:
             is_recent_lhb = False
 
     if (lhb.get("buys") or lhb.get("sells")) and is_recent_lhb:
-        lines.append(f"- 最近龙虎榜 ({latest_lhb_d})｜席位定性：{lhb['seat_summary']}")
+        lhb_tag = (
+            "（⚠️仅盘后18:00+公布 / intraday_available=false，盘中无今日席位，仅作历史筹码参照）"
+            if (is_live and latest_lhb_d < today_ymd)
+            else "（盘后交易所公布）"
+        )
+        lines.append(f"- 最近龙虎榜 ({latest_lhb_d}){lhb_tag}｜席位定性：{lhb['seat_summary']}")
         if lhb["buys"]:
             lines.append("  - 买方前五：")
             for b in lhb["buys"]:
@@ -756,15 +1037,15 @@ def get_capital_flow_and_lhb_context(stock: str) -> str:
                 lines.append(f"    - {se['tag']} {se['dept']}：卖 {se['sell_wan']:.0f}万 / 买 {se['buy_wan']:.0f}万（净 {se['net_wan']:+.0f}万）")
     elif latest_lhb_d:
         lines.append(
-            f"- 龙虎榜：近 30 天未触发交易所龙虎榜（该股历史最近一次上榜为 {latest_lhb_d}，属陈年旧榜已自动忽略，并非数据未更新；请以近 5 日主力资金流为准）。"
+            f"- 龙虎榜：近 30 天未触发交易所龙虎榜（该股历史最近一次上榜为 {latest_lhb_d}，属陈年旧榜已自动忽略，并非数据未更新；请以近 5 日主力资金流或今日量价为准）。"
         )
     else:
-        lines.append("- 龙虎榜：该股近期未触发交易所龙虎榜。")
+        lines.append("- 龙虎榜：该股近期未触发交易所龙虎榜（当日龙虎榜仅收盘后 18:00+ 公布）。")
     return "\n".join(lines)
 
 
 def compare_stocks_context(stocks: list[str]) -> str:
-    """Tool: side-by-side comparison table across 2-5 stocks (short-term + fundamental + flow)."""
+    """Tool: side-by-side comparison table across 2-5 stocks (live quote + short-term + fundamental + flow)."""
     resolved: list[tuple[str, str]] = []
     for raw in (stocks or [])[:5]:
         c, nm, inv = _resolve_single_stock(raw)
@@ -775,13 +1056,34 @@ def compare_stocks_context(stocks: list[str]) -> str:
 
     wh = DuckDBWarehouse()
     ops = OpsDB()
-    lines = ["【多股核心维度横向对比】"]
+    now_dt = datetime.now()
+    today_ymd = now_dt.strftime("%Y-%m-%d")
+    is_live = _is_trading_hours()
+    session_status = "INTRADAY" if is_live else "CLOSED"
+    live_qmap: dict[str, dict[str, Any]] = {}
+    if is_live:
+        try:
+            qdf = fetch_auction_batch([c for c, _ in resolved])
+            if not qdf.empty and "code" in qdf.columns:
+                live_qmap = qdf.set_index("code").to_dict("index")
+        except Exception:
+            pass
+
+    lines = [
+        "【多股核心维度横向对比】",
+        f"【数据时效头】as_of={now_dt.strftime('%Y-%m-%d %H:%M:%S')}｜session_status={session_status}",
+    ]
     for c, nm in resolved:
         fund = fetch_stock_fundamentals(c)
         val = fund.get("valuation") or {}
         flow = fetch_capital_flow(c, days=5)
         name = val.get("name") or nm or c
-        px = val.get("price")
+        lq = live_qmap.get(c, {})
+        px = float(lq["last_px"]) if lq.get("last_px") else val.get("price")
+        live_pct_s = ""
+        if is_live and lq.get("last_px") and lq.get("pre_close") and float(lq["pre_close"]) > 0:
+            lpct = (float(lq["last_px"]) / float(lq["pre_close"]) - 1.0) * 100.0
+            live_pct_s = f"(今日实时{lpct:+.2f}%)"
         fmc = val.get("float_mktcap_yi")
         pe = val.get("pe_dyn")
         pb = val.get("pb")
@@ -790,6 +1092,7 @@ def compare_stocks_context(stocks: list[str]) -> str:
         streak_s = "-"
         reg_s = "-"
         gain60_s = "-"
+        last_td = ""
         if wh.has_table("daily_bars") and wh.has_table("index_bars"):
             bars = wh.query("SELECT * FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 65", [c])
             if not bars.empty:
@@ -798,7 +1101,8 @@ def compare_stocks_context(stocks: list[str]) -> str:
                 idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
                 rp = compute_reg_pressure_series(bars, idx_maps)
                 last = rp.iloc[-1]
-                streak_s = f"{int(last['streak_days'])}板"
+                last_td = str(last["trade_date"])
+                streak_s = f"{int(last['streak_days'])}板(截至{last_td}收盘)"
                 reg_s = f"{last['reg_status']}(剩{last['boards_left']}板)"
                 c0_row = rp.iloc[-min(len(rp), 61)]
                 c0 = c0_row["close_raw"] * c0_row["adj_factor"]
@@ -816,27 +1120,116 @@ def compare_stocks_context(stocks: list[str]) -> str:
         sig = ops.query_df("SELECT trade_date, capital_score, role, neg_flag FROM daily_signals WHERE code = ? ORDER BY trade_date DESC LIMIT 1", (c,))
         if not sig.empty:
             sr = sig.iloc[0]
-            sig_s = f"潜龙分{sr['capital_score']}｜角色{sr['role']}｜负面否决={sr['neg_flag']}"
+            sig_s = f"作战卡({sr['trade_date']})潜龙分{sr['capital_score']}｜角色{sr['role']}｜负面否决={sr['neg_flag']}"
 
+        flow_days = flow.get("days") or []
+        flow_td = str(flow_days[-1]["date"])[:10] if flow_days else "暂无"
+        flow_lbl = (
+            f"近5日主力(截至{flow_td}收盘·非今日实时) {flow['sum_main_yi']:+.2f}亿"
+            if (is_live and flow_days and flow_td < today_ymd)
+            else f"近5日主力(截至{flow_td}) {flow['sum_main_yi']:+.2f}亿"
+        )
+
+        px_s = f"{px:.2f}" if isinstance(px, (int, float)) else "-"
         lines.append(
-            f"- **{c} {name}**：价 {px or '-'}元｜流通 {f'{fmc:.1f}亿' if fmc else '-'}｜PE {f'{pe:.1f}' if pe else '-'}｜PB {f'{pb:.2f}' if pb else '-'}｜净利同比 {f'{pyoy:+.1f}%' if pyoy is not None else '-'}\n"
-            f"  短线筹码：连板 {streak_s}｜近60日 {gain60_s}｜异动 {reg_s}｜PIT {inst_s}｜近5日主力 {flow['sum_main_yi']:+.2f}亿｜{sig_s}"
+            f"- **{c} {name}**：价 {px_s}元{live_pct_s}｜流通 {f'{fmc:.1f}亿' if fmc else '-'}｜PE {f'{pe:.1f}' if pe else '-'}｜PB {f'{pb:.2f}' if pb else '-'}｜净利同比 {f'{pyoy:+.1f}%' if pyoy is not None else '-'}\n"
+            f"  短线筹码：连板 {streak_s}｜近60日 {gain60_s}｜异动 {reg_s}｜PIT {inst_s}｜{flow_lbl}｜{sig_s}"
         )
     return "\n".join(lines)
 
 
 def get_sector_rotation_and_leaders_context(theme_keyword: str = "") -> str:
-    """Tool: analyze last 5 trading days of limit-up theme rotation, persistence & leader ladders."""
+    """Tool: dual-mode sector & limit-up analysis.
+    - INTRADAY: computes REAL-TIME Shenwan industry limit-up counts + real-time THS concept theme limit-ups (primary evidence),
+      while clearly fencing off the past 5 closed days as T-1 historical reference (intraday_available=false).
+    - CLOSED: analyzes last 5 closed trading days of limit-up theme rotation, persistence & leader ladders.
+    """
     wh = DuckDBWarehouse()
-    lines = ["【近 5 个交易日主线板块轮动与梯队透视】"]
+    now_dt = datetime.now()
+    today_ymd = now_dt.strftime("%Y-%m-%d")
+    is_live = _is_trading_hours()
+    session_status = "INTRADAY" if is_live else "CLOSED"
+    kw = (theme_keyword or "").strip()
+
+    lines = [
+        "【主线板块轮动与涨停梯队透视（双口径：申万行业 / 概念题材）】",
+        f"【数据时效头】as_of={now_dt.strftime('%Y-%m-%d %H:%M:%S')}｜session_status={session_status}｜intraday_realtime={'true' if is_live else 'false'}",
+    ]
+
+    # --- SECTION 1: INTRADAY REAL-TIME SECTOR & THEME LIMIT-UP COUNTS (PRIMARY EVIDENCE) ---
+    if is_live:
+        try:
+            snap, snap_as_of, _, is_deg = _get_live_market_snapshot_bundle()
+            stats = _compute_snapshot_breadth_and_industries(snap)
+            deg_s = "（⚠️网络降级复用今日稍早快照）" if is_deg else ""
+            lines.append(
+                f"\n【🔥 今日盘中实时板块涨停热度 ({snap_as_of} · INTRADAY实时主证据{deg_s})】"
+                f"全市场非ST实时涨停 {stats['lu_all']} 家（主板 {stats['lu_main_non_st']} 家）｜跌停 {stats['ld_all']} 家"
+            )
+            ind_hot = stats["ind_lu_df"][stats["ind_lu_df"]["lu_all_cnt"] >= 1].head(8)
+            if not ind_hot.empty:
+                lines.append("- **申万行业实时涨停榜（口径：申万行业 · 主板/全市场非ST）**：")
+                for _, r in ind_hot.iterrows():
+                    ldr = "、".join(r["leaders"][:3]) if r["leaders"] else "-"
+                    lines.append(
+                        f"  - {r['industry']}：主板实时涨停 **{int(r['lu_main_cnt'])}** 家 / 全市场 {int(r['lu_all_cnt'])} 家｜行业均涨 {float(r['avg_pct']):+.2f}%｜前排：{ldr}"
+                    )
+            else:
+                lines.append("- 申万行业实时涨停榜：当前全市场暂无非ST涨停股。")
+
+            if kw:
+                ind_df = stats["ind_lu_df"]
+                ind_hit = ind_df[ind_df["industry"].astype(str).str.contains(re.escape(kw), case=False, na=False)]
+                if not ind_hit.empty:
+                    lines.append(f"- **关键词 `{kw}` 今日盘中实时匹配（口径：申万行业 · {snap_as_of}）**：")
+                    for _, r in ind_hit.iterrows():
+                        ldr = "、".join(r["leaders"][:5]) if r["leaders"] else "无"
+                        lines.append(
+                            f"  - {r['industry']}：今日盘中主板实时涨停 **{int(r['lu_main_cnt'])}** 家 / 全市场 {int(r['lu_all_cnt'])} 家｜均涨 {float(r['avg_pct']):+.2f}%｜涨停股：{ldr}"
+                        )
+                else:
+                    lines.append(f"- 关键词 `{kw}` 在今日盘中申万行业列表中未直接命中。")
+        except Exception as exc:
+            lines.append(f"\n【今日盘中实时申万行业涨停】拉取失败({exc})")
+
+        # Live THS concept theme limit-up pool (separate scope from Shenwan industry!)
+        live_ths, ths_as_of = _get_live_ths_intraday_pool(today_ymd)
+        if not live_ths.empty:
+            cl_live, sm_live = cluster_daily_themes(live_ths)
+            if not sm_live.empty:
+                lines.append(f"- **同花顺概念题材实时涨停梯队（口径：概念题材 · {ths_as_of} 实时抓取，共 {len(live_ths)} 家）**：")
+                for _, r in sm_live.head(6).iterrows():
+                    th = str(r["theme"])
+                    sub = cl_live[cl_live["main_theme"] == th].sort_values(["boards", "order_amount"], ascending=[False, False])
+                    leaders = "、".join(f"{x['code']}{x['name']}({int(x['boards'])}板)" for _, x in sub.head(3).iterrows())
+                    lines.append(f"  - {th}：实时 {int(r['theme_cnt'])} 家｜梯队 {r['ladder']}｜前排：{leaders}")
+            if kw and not cl_live.empty:
+                hit_live = cl_live[
+                    cl_live["main_theme"].astype(str).str.contains(re.escape(kw), case=False, na=False)
+                    | cl_live["raw_reason"].astype(str).str.contains(re.escape(kw), case=False, na=False)
+                ].sort_values(["boards", "order_amount"], ascending=[False, False])
+                if not hit_live.empty:
+                    lines.append(f"- **关键词 `{kw}` 今日盘中实时匹配（口径：概念题材 · {ths_as_of}，共 {len(hit_live)} 家）**：")
+                    for _, x in hit_live.head(8).iterrows():
+                        lines.append(
+                            f"  - {x['code']} {x['name']}：{int(x['boards'])}板｜首封 {x['first_time']}｜开板 {x['open_num']}次｜原因：{str(x['raw_reason'])[:50]}"
+                        )
+                else:
+                    lines.append(f"- 关键词 `{kw}` 今日盘中同花顺概念涨停池实时命中 **0 家**。")
+        else:
+            lines.append("- 同花顺概念题材实时涨停池暂未返回数据，盘中请以上方【申万行业实时涨停榜】为主证据。")
+
+    # --- SECTION 2: CLOSED HISTORICAL 5-DAY ROTATION (T-1 BENCHMARK DURING INTRADAY!) ---
     if not wh.has_table("limit_up_pool"):
-        return "本地涨停池表尚未就绪。"
+        lines.append("\n本地已收盘涨停池表尚未就绪。")
+        return "\n".join(lines)
 
     dates_df = wh.query("SELECT DISTINCT trade_date FROM limit_up_pool ORDER BY trade_date DESC LIMIT 5")
     if dates_df.empty:
-        return "暂无近期涨停池数据。"
+        lines.append("\n暂无近期已收盘涨停池数据。")
+        return "\n".join(lines)
     recent_dates = sorted(dates_df["trade_date"].tolist())
-    latest_d = recent_dates[-1]
+    latest_d = str(recent_dates[-1])
 
     theme_days: dict[str, list[tuple[str, int, str]]] = {}
     latest_clustered = pd.DataFrame()
@@ -847,15 +1240,22 @@ def get_sector_rotation_and_leaders_context(theme_keyword: str = "") -> str:
         if pool.empty:
             continue
         cl, sm = cluster_daily_themes(pool)
-        if d == latest_d:
+        if str(d) == latest_d:
             latest_clustered = cl
             latest_summary = sm
         for _, r in sm.head(8).iterrows():
             th = str(r["theme"])
-            theme_days.setdefault(th, []).append((d, int(r["theme_cnt"]), str(r["ladder"])))
+            theme_days.setdefault(th, []).append((str(d), int(r["theme_cnt"]), str(r["ladder"])))
+
+    if is_live and latest_d < today_ymd:
+        lines.append(
+            f"\n【⚠️ 仅收盘有效 · 近 5 个已收盘交易日主线轮动参照（截至 {latest_d} · intraday_available=false，仅作T-1背景，严禁当作今日盘中实时家数！）】"
+        )
+    else:
+        lines.append(f"\n【已收盘近 5 个交易日主线板块轮动（最新已收盘交易日：{latest_d} · 口径：同花顺概念题材）】")
 
     if not latest_summary.empty:
-        lines.append(f"- 最新交易日 ({latest_d}) 最强主线梯队：")
+        lines.append(f"- 已收盘交易日 ({latest_d}) 最强概念主线梯队：")
         for _, r in latest_summary.head(8).iterrows():
             th = str(r["theme"])
             persist = len(theme_days.get(th, []))
@@ -866,23 +1266,22 @@ def get_sector_rotation_and_leaders_context(theme_keyword: str = "") -> str:
                 f"{x['code']}{x['name']}({int(x['boards'])}板)" for _, x in sub.head(4).iterrows()
             )
             lines.append(
-                f"  - **{th}**：{int(r['theme_cnt'])}家涨停｜梯队 {r['ladder']}｜近5日上榜 {persist} 天｜核心前排：{leaders}"
+                f"  - **{th}**：({latest_d}收盘) {int(r['theme_cnt'])}家涨停｜梯队 {r['ladder']}｜近5日上榜 {persist} 天｜核心前排：{leaders}"
             )
 
-    kw = (theme_keyword or "").strip()
     if kw and not latest_clustered.empty:
         hit = latest_clustered[
             latest_clustered["main_theme"].astype(str).str.contains(re.escape(kw), case=False, na=False)
             | latest_clustered["raw_reason"].astype(str).str.contains(re.escape(kw), case=False, na=False)
         ].sort_values(["boards", "order_amount"], ascending=[False, False])
         if not hit.empty:
-            lines.append(f"- 关键词 `{kw}` 关联涨停股（{latest_d} 共 {len(hit)} 家）：")
+            lines.append(f"- 关键词 `{kw}` 在已收盘日 ({latest_d}) 概念涨停池关联股（共 {len(hit)} 家 · 仅作历史对照）：")
             for _, x in hit.head(8).iterrows():
                 lines.append(
-                    f"  - {x['code']} {x['name']}：{int(x['boards'])}板｜首封 {x['first_time']}｜开板 {x['open_num']}次｜原因：{str(x['raw_reason'])[:60]}"
+                    f"  - {x['code']} {x['name']}：({latest_d}收盘){int(x['boards'])}板｜首封 {x['first_time']}｜开板 {x['open_num']}次｜原因：{str(x['raw_reason'])[:60]}"
                 )
         else:
-            lines.append(f"- 最新交易日涨停池中未直接命中关键词 `{kw}`。")
+            lines.append(f"- 已收盘交易日 ({latest_d}) 概念涨停池中未直接命中关键词 `{kw}`。")
     return "\n".join(lines)
 
 
@@ -1274,7 +1673,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_market_regime_and_breadth",
-            "description": "获取当前A股全市场涨跌广度、成交额、领涨领跌行业、S0-S3短线情绪周期状态机及最近涨停主线题材。",
+            "description": "获取双轨大盘行情：轨B（盘中实时全市场涨跌广度、成交额、实时情绪粗判、申万行业实时涨停榜与领涨领跌行业）+ 轨A（上一已收盘交易日S0-S3情绪状态机与T-1主线聚类参照）。盘中每次分析必须重新调用拉取最新实时快照。",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -1364,11 +1763,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_sector_rotation_and_leaders",
-            "description": "获取近5个交易日A股最强涨停主线板块轮动、持续天数、梯队高度及核心前排龙头个股。",
+            "description": "获取板块涨停热度与轮动：盘中时段优先返回【今日盘中实时申万行业涨停榜 + 同花顺概念题材实时涨停梯队（主证据）】，并附带近5个已收盘交易日主线轮动作为T-1历史参照；休市时段返回近5日已收盘轮动。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "theme_keyword": {"type": "string", "description": "可选，指定查询某个题材关键词如 半导体、算力、机器人；留空返回全部最强主线"}
+                    "theme_keyword": {"type": "string", "description": "可选，指定查询某个行业或题材关键词如 通信、半导体、算力、机器人；留空返回全部最强主线"}
                 },
                 "required": [],
             },
@@ -1393,7 +1792,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_portfolio_and_watchlist",
-            "description": "查询或记录用户的实盘/模拟盘持仓（含开仓/修改轨道仓位股数/删除错记/平仓、实时持仓操作简报 holdings_brief、双轨资金池独立核算）、管理真实的盘中自动飞书价格提醒（add_price_alert / list_price_alerts / delete_price_alert，交易时段每2分钟自动扫描触价即推飞书卡片）、查询60笔模拟盘统计及自选池。修改已有持仓请用 update_position；纯增删改完成后直接简洁确认即可。",
+            "description": "查询或记录用户的实盘/模拟盘持仓（含开仓/修改轨道仓位股数/删除错记/平仓、实时持仓操作简报 holdings_brief、双轨资金池独立核算）、管理真实的盘中自动飞书价格提醒（add_price_alert / list_price_alerts / delete_price_alert，开盘 09:25–10:00 与尾盘 14:35–14:58 每 30 秒、盘中每 90 秒自动扫描触价即推飞书卡片）、查询60笔模拟盘统计及自选池。修改已有持仓请用 update_position；纯增删改完成后直接简洁确认即可。",
             "parameters": {
                 "type": "object",
                 "properties": {

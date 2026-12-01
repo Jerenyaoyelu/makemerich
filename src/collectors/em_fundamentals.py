@@ -15,6 +15,9 @@ _FUND_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}  # code -> (ts,
 _FLOW_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
 _FLOW_LAST_GOOD: dict[str, tuple[float, dict[str, Any]]] = {}  # stale-on-error fallback
 _LHB_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
+_EM_VAL_COOLDOWN_UNTIL = 0.0
+_EM_FLOW_COOLDOWN_UNTIL = 0.0
+_EM_COOLDOWN_SEC = 180.0
 
 
 def _secid(code: str) -> str:
@@ -81,8 +84,69 @@ def classify_lhb_seat(seat_name: str) -> str:
     return "💼游资/营业部"
 
 
+def _tx_symbol(code: str) -> str:
+    c = normalize_code(code)
+    if c.startswith(("6", "9")):
+        return f"sh{c}"
+    if c.startswith(("0", "2", "3")):
+        return f"sz{c}"
+    return f"bj{c}"
+
+
+def _fetch_tencent_valuation_fallback(code: str, session) -> dict[str, Any]:
+    """Fast Tencent qt.gtimg.cn fallback for valuation fields when Eastmoney push2 drops."""
+    try:
+        resp = request_with_retry(
+            session,
+            f"https://qt.gtimg.cn/q={_tx_symbol(code)}",
+            timeout=5,
+            max_retries=1,
+            encoding="gbk",
+        )
+        if '="' not in resp.text:
+            return {}
+        body = resp.text.split('="', 1)[1].rstrip('";\r\n')
+        p = body.split("~")
+        if len(p) < 47:
+            return {}
+        return {
+            "name": str(p[1] or "").strip(),
+            "price": _safe_num(p[3]),
+            "turnover_pct": _safe_num(p[38]),
+            "pe_dyn": _safe_num(p[39]),
+            "float_mktcap_yi": _safe_num(p[44]),
+            "total_mktcap_yi": _safe_num(p[45]),
+            "pb": _safe_num(p[46]),
+            "roe_pct": None,
+            "revenue_yi": None,
+            "rev_yoy_pct": None,
+            "profit_yoy_pct": None,
+            "gross_margin_pct": None,
+            "net_margin_pct": None,
+            "debt_ratio_pct": None,
+        }
+    except Exception as exc:
+        log.warning("Tencent valuation fallback failed for %s: %s", code, exc)
+        return {}
+
+
+def _build_red_flags(val: dict[str, Any]) -> list[str]:
+    flags: list[str] = []
+    if val.get("pe_dyn") is not None and val["pe_dyn"] < 0:
+        flags.append("动态PE为负（业绩亏损）")
+    elif val.get("pe_dyn") is not None and val["pe_dyn"] > 100:
+        flags.append(f"动态PE偏高({val['pe_dyn']:.1f}x，估值透支风险)")
+    if val.get("debt_ratio_pct") is not None and val["debt_ratio_pct"] > 75:
+        flags.append(f"资产负债率偏高({val['debt_ratio_pct']:.1f}%)")
+    if val.get("profit_yoy_pct") is not None and val["profit_yoy_pct"] < -25:
+        flags.append(f"归母净利同比大幅下滑({val['profit_yoy_pct']:+.1f}%)")
+    if val.get("rev_yoy_pct") is not None and val["rev_yoy_pct"] < -15:
+        flags.append(f"营收同比明显萎缩({val['rev_yoy_pct']:+.1f}%)")
+    return flags
+
+
 def fetch_stock_fundamentals(code: str, ttl_sec: float = 600.0) -> dict[str, Any]:
-    """Fetch live valuation + latest 4 quarters financial performance & red flags from Eastmoney."""
+    """Fetch live valuation + latest 4 quarters financial performance & red flags from Eastmoney (with Tencent fallback)."""
     c = normalize_code(code)
     now = time.time()
     with _CACHE_LOCK:
@@ -90,52 +154,53 @@ def fetch_stock_fundamentals(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         if hit and now - hit[0] < hit[1]:
             return hit[2]
 
+    global _EM_VAL_COOLDOWN_UNTIL
     out: dict[str, Any] = {"code": c, "valuation": {}, "quarters": [], "red_flags": []}
+    with _CACHE_LOCK:
+        val_in_cooldown = now < _EM_VAL_COOLDOWN_UNTIL
     with build_session() as s:
-        try:
-            r1 = request_with_retry(
-                s,
-                "https://push2.eastmoney.com/api/qt/stock/get",
-                params={
-                    "secid": _secid(c),
-                    "fields": "f57,f58,f43,f116,f117,f162,f167,f168,f170,f173,f183,f184,f185,f186,f187,f188",
-                },
-                max_retries=2,
-                timeout=8,
-            ).json()
-            d = r1.get("data") or {}
-            if d:
-                val = {
-                    "name": str(d.get("f58") or "").strip(),
-                    "price": _safe_num(d.get("f43"), 100.0),
-                    "total_mktcap_yi": _safe_num(d.get("f116"), 1e8),
-                    "float_mktcap_yi": _safe_num(d.get("f117"), 1e8),
-                    "pe_dyn": _safe_num(d.get("f162"), 100.0),
-                    "pb": _safe_num(d.get("f167"), 100.0),
-                    "turnover_pct": _safe_num(d.get("f168"), 100.0),
-                    "roe_pct": _safe_num(d.get("f173"), 1.0),
-                    "revenue_yi": _safe_num(d.get("f183"), 1e8),
-                    "rev_yoy_pct": _safe_num(d.get("f184"), 1.0),
-                    "profit_yoy_pct": _safe_num(d.get("f185"), 1.0),
-                    "gross_margin_pct": _safe_num(d.get("f186"), 1.0),
-                    "net_margin_pct": _safe_num(d.get("f187"), 1.0),
-                    "debt_ratio_pct": _safe_num(d.get("f188"), 1.0),
-                }
-                out["valuation"] = val
-                flags = []
-                if val["pe_dyn"] is not None and val["pe_dyn"] < 0:
-                    flags.append("动态PE为负（业绩亏损）")
-                elif val["pe_dyn"] is not None and val["pe_dyn"] > 100:
-                    flags.append(f"动态PE偏高({val['pe_dyn']:.1f}x，估值透支风险)")
-                if val["debt_ratio_pct"] is not None and val["debt_ratio_pct"] > 75:
-                    flags.append(f"资产负债率偏高({val['debt_ratio_pct']:.1f}%)")
-                if val["profit_yoy_pct"] is not None and val["profit_yoy_pct"] < -25:
-                    flags.append(f"归母净利同比大幅下滑({val['profit_yoy_pct']:+.1f}%)")
-                if val["rev_yoy_pct"] is not None and val["rev_yoy_pct"] < -15:
-                    flags.append(f"营收同比明显萎缩({val['rev_yoy_pct']:+.1f}%)")
-                out["red_flags"] = flags
-        except Exception as exc:
-            log.warning("Valuation fetch failed for %s: %s", c, exc)
+        if val_in_cooldown:
+            tx_val = _fetch_tencent_valuation_fallback(c, s)
+            if tx_val:
+                out["valuation"] = tx_val
+        else:
+            try:
+                r1 = request_with_retry(
+                    s,
+                    "https://push2.eastmoney.com/api/qt/stock/get",
+                    params={
+                        "secid": _secid(c),
+                        "fields": "f57,f58,f43,f116,f117,f162,f167,f168,f170,f173,f183,f184,f185,f186,f187,f188",
+                    },
+                    max_retries=2,
+                    timeout=8,
+                ).json()
+                d = r1.get("data") or {}
+                if d:
+                    val = {
+                        "name": str(d.get("f58") or "").strip(),
+                        "price": _safe_num(d.get("f43"), 100.0),
+                        "total_mktcap_yi": _safe_num(d.get("f116"), 1e8),
+                        "float_mktcap_yi": _safe_num(d.get("f117"), 1e8),
+                        "pe_dyn": _safe_num(d.get("f162"), 100.0),
+                        "pb": _safe_num(d.get("f167"), 100.0),
+                        "turnover_pct": _safe_num(d.get("f168"), 100.0),
+                        "roe_pct": _safe_num(d.get("f173"), 1.0),
+                        "revenue_yi": _safe_num(d.get("f183"), 1e8),
+                        "rev_yoy_pct": _safe_num(d.get("f184"), 1.0),
+                        "profit_yoy_pct": _safe_num(d.get("f185"), 1.0),
+                        "gross_margin_pct": _safe_num(d.get("f186"), 1.0),
+                        "net_margin_pct": _safe_num(d.get("f187"), 1.0),
+                        "debt_ratio_pct": _safe_num(d.get("f188"), 1.0),
+                    }
+                    out["valuation"] = val
+            except Exception as exc:
+                with _CACHE_LOCK:
+                    _EM_VAL_COOLDOWN_UNTIL = time.time() + _EM_COOLDOWN_SEC
+                log.warning("Valuation fetch failed for %s: %s; trying Tencent fallback (180s cooldown)", c, exc)
+                tx_val = _fetch_tencent_valuation_fallback(c, s)
+                if tx_val:
+                    out["valuation"] = tx_val
 
         try:
             r2 = request_with_retry(
@@ -171,6 +236,23 @@ def fetch_stock_fundamentals(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         except Exception as exc:
             log.warning("Financial quarters fetch failed for %s: %s", c, exc)
 
+    # Backfill financial ratios from latest quarter report when Eastmoney push2 stock/get fell back to Tencent
+    if out["quarters"]:
+        q0 = out["quarters"][0]
+        val = out["valuation"]
+        if val.get("rev_yoy_pct") is None and q0.get("rev_yoy") is not None:
+            val["rev_yoy_pct"] = q0["rev_yoy"]
+        if val.get("profit_yoy_pct") is None and q0.get("profit_yoy") is not None:
+            val["profit_yoy_pct"] = q0["profit_yoy"]
+        if val.get("roe_pct") is None and q0.get("roe") is not None:
+            val["roe_pct"] = q0["roe"]
+        if val.get("gross_margin_pct") is None and q0.get("gross_margin") is not None:
+            val["gross_margin_pct"] = q0["gross_margin"]
+        if val.get("revenue_yi") is None and q0.get("rev_yi") is not None:
+            val["revenue_yi"] = q0["rev_yi"]
+    if out["valuation"]:
+        out["red_flags"] = _build_red_flags(out["valuation"])
+
     effective_ttl = ttl_sec if (out["valuation"] or out["quarters"]) else 15.0
     with _CACHE_LOCK:
         if len(_FUND_CACHE) > 500:
@@ -181,6 +263,7 @@ def fetch_stock_fundamentals(code: str, ttl_sec: float = 600.0) -> dict[str, Any
 
 def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict[str, Any]:
     """Fetch recent N-day main force / super-large / large order net capital flows."""
+    global _EM_FLOW_COOLDOWN_UNTIL
     c = normalize_code(code)
     now = time.time()
     cache_key = f"{c}:{days}"
@@ -188,8 +271,18 @@ def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict
         hit = _FLOW_CACHE.get(cache_key)
         if hit and now - hit[0] < hit[1]:
             return hit[2]
+        flow_in_cooldown = now < _EM_FLOW_COOLDOWN_UNTIL
 
     out: dict[str, Any] = {"code": c, "days": [], "sum_main_yi": 0.0, "sum_super_yi": 0.0}
+    if flow_in_cooldown:
+        with _CACHE_LOCK:
+            last_good = _FLOW_LAST_GOOD.get(cache_key)
+            if last_good and (now - last_good[0]) < 43200.0 and last_good[1].get("days"):
+                fb = dict(last_good[1])
+                fb["stale_fallback"] = True
+                return fb
+        return out
+
     try:
         with build_session() as s:
             r = request_with_retry(
@@ -202,8 +295,8 @@ def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict
                     "fields1": "f1,f2,f3",
                     "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f62,f63",
                 },
-                max_retries=3,
-                timeout=8,
+                max_retries=2,
+                timeout=6,
             ).json()
         klines = (r.get("data") or {}).get("klines") or []
         parsed = []
@@ -232,7 +325,9 @@ def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict
         out["sum_main_yi"] = sum(x["main_yi"] for x in parsed)
         out["sum_super_yi"] = sum(x["super_yi"] for x in parsed)
     except Exception as exc:
-        log.warning("Capital flow fetch failed for %s: %s", c, exc)
+        with _CACHE_LOCK:
+            _EM_FLOW_COOLDOWN_UNTIL = time.time() + _EM_COOLDOWN_SEC
+        log.warning("Capital flow fetch failed for %s: %s (180s cooldown)", c, exc)
         # Graceful stale-on-error fallback (within 12h) so transient RemoteDisconnected doesn't erase known history!
         with _CACHE_LOCK:
             last_good = _FLOW_LAST_GOOD.get(cache_key)
