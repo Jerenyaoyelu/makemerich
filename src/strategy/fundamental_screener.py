@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+from datetime import datetime
+import threading
+import time
+from typing import Any
+
+import pandas as pd
+
+from src.infra.calendar import detect_board, normalize_code
+from src.infra.config import get_parquet_dir
+from src.infra.http_client import build_session, request_with_retry
+from src.infra.logger import get_logger
+from src.infra.storage import DuckDBWarehouse
+
+log = get_logger("strategy.fundamental_screener")
+
+_CACHE_LOCK = threading.Lock()
+_REPORT_CACHE: dict[str, tuple[float, str, pd.DataFrame]] = {}  # key -> (ts, report_date, df)
+_CACHE_TTL_SEC = 3600.0
+
+
+def _candidate_report_dates(now: datetime | None = None) -> list[str]:
+    """Generate recent A-share quarterly report dates in descending chronological order."""
+    now = now or datetime.now()
+    y = now.year
+    cands = [
+        f"{y}-12-31",
+        f"{y}-09-30",
+        f"{y}-06-30",
+        f"{y}-03-31",
+        f"{y - 1}-12-31",
+        f"{y - 1}-09-30",
+        f"{y - 1}-06-30",
+    ]
+    today_s = now.strftime("%Y-%m-%d")
+    return [d for d in cands if d <= today_s]
+
+
+def _fetch_latest_full_market_financials() -> tuple[str, pd.DataFrame]:
+    """Fetch full-market A-share financial summary from Eastmoney datacenter (cached 1h)."""
+    now_ts = time.time()
+    with _CACHE_LOCK:
+        hit = _REPORT_CACHE.get("latest")
+        if hit and (now_ts - hit[0]) < _CACHE_TTL_SEC and not hit[2].empty:
+            return hit[1], hit[2]
+
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    cols = "SECURITY_CODE,SECURITY_NAME_ABBR,REPORTDATE,BASIC_EPS,TOTAL_OPERATE_INCOME,YSTZ,PARENT_NETPROFIT,SJLTZ,WEIGHTAVG_ROE,XSMLL,BPS"
+
+    with build_session() as s:
+        chosen_date = ""
+        first_pages = 0
+        first_rows: list[dict[str, Any]] = []
+        # Find the latest report date with broad disclosure (>= 200 qualified growth stocks)
+        for rd in _candidate_report_dates():
+            flt = f"(REPORTDATE='{rd}')(WEIGHTAVG_ROE>=6)(YSTZ>0)(SJLTZ>0)"
+            try:
+                r = request_with_retry(
+                    s,
+                    url,
+                    params={
+                        "reportName": "RPT_LICO_FN_CPD",
+                        "columns": cols,
+                        "filter": flt,
+                        "pageNumber": 1,
+                        "pageSize": 500,
+                        "sortColumns": "WEIGHTAVG_ROE",
+                        "sortTypes": "-1",
+                    },
+                    max_retries=2,
+                    timeout=10,
+                ).json()
+                res = r.get("result") or {}
+                cnt = int(res.get("count") or 0)
+                if cnt >= 200:
+                    chosen_date = rd
+                    first_pages = min(int(res.get("pages") or 1), 6)
+                    first_rows = list(res.get("data") or [])
+                    break
+            except Exception as exc:
+                log.warning("Probe report_date=%s failed: %s", rd, exc)
+
+        if not chosen_date or not first_rows:
+            return "", pd.DataFrame()
+
+        all_rows = list(first_rows)
+        flt = f"(REPORTDATE='{chosen_date}')(WEIGHTAVG_ROE>=6)(YSTZ>0)(SJLTZ>0)"
+        for pg in range(2, first_pages + 1):
+            try:
+                r = request_with_retry(
+                    s,
+                    url,
+                    params={
+                        "reportName": "RPT_LICO_FN_CPD",
+                        "columns": cols,
+                        "filter": flt,
+                        "pageNumber": pg,
+                        "pageSize": 500,
+                        "sortColumns": "WEIGHTAVG_ROE",
+                        "sortTypes": "-1",
+                    },
+                    max_retries=2,
+                    timeout=10,
+                ).json()
+                all_rows.extend((r.get("result") or {}).get("data") or [])
+            except Exception as exc:
+                log.warning("Fetch page %d of %s failed: %s", pg, chosen_date, exc)
+
+    recs = []
+    # Annualization multiplier for EPS/ROE depending on quarter (Q1=4, H1=2, Q3=4/3, FY=1)
+    q_mult = {"03-31": 4.0, "06-30": 2.0, "09-30": 4.0 / 3.0, "12-31": 1.0}.get(chosen_date[5:], 1.0)
+    for row in all_rows:
+        code = normalize_code(str(row.get("SECURITY_CODE") or ""))
+        if len(code) != 6:
+            continue
+        name = str(row.get("SECURITY_NAME_ABBR") or "").strip()
+        if "ST" in name.upper() or "退" in name:
+            continue
+        board = detect_board(code)
+        roe = float(row.get("WEIGHTAVG_ROE") or 0.0)
+        rev_yoy = float(row.get("YSTZ") or 0.0)
+        prof_yoy = float(row.get("SJLTZ") or 0.0)
+        eps = float(row.get("BASIC_EPS") or 0.0)
+        bps = float(row.get("BPS") or 0.0)
+        gm = float(row.get("XSMLL") or 0.0) if row.get("XSMLL") is not None else float("nan")
+        rev_yi = float(row.get("TOTAL_OPERATE_INCOME") or 0.0) / 1e8
+        prof_yi = float(row.get("PARENT_NETPROFIT") or 0.0) / 1e8
+        recs.append(
+            {
+                "code": code,
+                "name": name,
+                "board": board,
+                "report_date": chosen_date,
+                "roe_raw": roe,
+                "roe_ann": round(roe * q_mult, 2),
+                "rev_yoy": round(rev_yoy, 2),
+                "profit_yoy": round(prof_yoy, 2),
+                "eps_ann": round(eps * q_mult, 4),
+                "bps": round(bps, 3),
+                "gross_margin": round(gm, 2) if pd.notna(gm) else None,
+                "revenue_yi": round(rev_yi, 2),
+                "net_profit_yi": round(prof_yi, 2),
+            }
+        )
+    df = pd.DataFrame(recs).drop_duplicates(subset=["code"]).reset_index(drop=True)
+    with _CACHE_LOCK:
+        _REPORT_CACHE["latest"] = (now_ts, chosen_date, df)
+    log.info("Loaded full-market financials (%s): %d growth stocks", chosen_date, len(df))
+    return chosen_date, df
+
+
+def screen_full_market_long_term(
+    min_roe_ann: float = 12.0,
+    min_rev_yoy: float = 10.0,
+    min_profit_yoy: float = 15.0,
+    max_pe: float = 35.0,
+    min_mktcap_yi: float = 50.0,
+    max_mktcap_yi: float = 1000.0,
+    industry_keyword: str = "",
+    max_one_lot_yuan: float = 0.0,
+    main_board_only: bool = True,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """True full-market A-share fundamental screener (joins Eastmoney full-market financials + local Parquet market/MA60)."""
+    report_date, fin_df = _fetch_latest_full_market_financials()
+    if fin_df.empty:
+        return {"report_date": "", "total_scanned": 0, "matched": 0, "items": [], "error": "拉取全市场财报数据失败"}
+
+    df = fin_df.copy()
+    if main_board_only:
+        df = df[df["board"].isin(["sh_main", "sz_main"])]
+    total_scanned = len(df)
+
+    # Join latest market snapshot (price, mktcap, industry)
+    snap_path = get_parquet_dir("daily_bars").parent / "latest_snapshot.parquet"
+    if snap_path.exists():
+        snap = pd.read_parquet(
+            snap_path,
+            columns=["code", "close_raw", "pct", "mktcap_total_yi", "mktcap_float_yi", "industry"],
+        )
+        snap["code"] = snap["code"].astype(str).map(normalize_code)
+        df = df.merge(snap, on="code", how="inner")
+    else:
+        return {"report_date": report_date, "total_scanned": total_scanned, "matched": 0, "items": [], "error": "本地缺少 latest_snapshot.parquet"}
+
+    df["close_raw"] = pd.to_numeric(df["close_raw"], errors="coerce")
+    df["mktcap_total_yi"] = pd.to_numeric(df["mktcap_total_yi"], errors="coerce")
+    df = df[df["close_raw"] > 0].copy()
+
+    # Estimate annualized PE & PB from latest disclosed report + current price
+    df["pe_est"] = df.apply(lambda r: round(r["close_raw"] / r["eps_ann"], 1) if r["eps_ann"] > 0 else 999.0, axis=1)
+    df["pb_est"] = df.apply(lambda r: round(r["close_raw"] / r["bps"], 2) if r["bps"] > 0 else 99.0, axis=1)
+    df["one_lot_yuan"] = (df["close_raw"] * 100.0).round(0)
+
+    # Apply hard filters (including anti-fake-growth: require meaningful revenue >= 5亿 & profit >= 0.8亿)
+    mask = (
+        (df["roe_ann"] >= float(min_roe_ann))
+        & (df["rev_yoy"] >= float(min_rev_yoy))
+        & (df["profit_yoy"] >= float(min_profit_yoy))
+        & (df["pe_est"] > 0)
+        & (df["pe_est"] <= float(max_pe))
+        & (df["mktcap_total_yi"] >= float(min_mktcap_yi))
+        & (df["mktcap_total_yi"] <= float(max_mktcap_yi))
+        & (df["revenue_yi"] >= 5.0)
+        & (df["net_profit_yi"] >= 0.8)
+    )
+    if industry_keyword and industry_keyword.strip():
+        kw = industry_keyword.strip()
+        mask &= df["industry"].astype(str).str.contains(kw, case=False, na=False)
+    if max_one_lot_yuan and float(max_one_lot_yuan) > 0:
+        mask &= df["one_lot_yuan"] <= float(max_one_lot_yuan)
+
+    cand = df[mask].copy()
+    matched_cnt = len(cand)
+    if cand.empty:
+        return {"report_date": report_date, "total_scanned": total_scanned, "matched": 0, "items": []}
+
+    # Composite quality-growth-value score (penalizes extreme one-off >400% profit spikes)
+    def _score_row(r: pd.Series) -> float:
+        s_roe = min(30.0, float(r["roe_ann"])) * 1.3
+        s_rev = min(60.0, float(r["rev_yoy"])) * 0.45
+        prof_eff = min(120.0, float(r["profit_yoy"]))
+        s_prof = prof_eff * 0.25 - (8.0 if float(r["profit_yoy"]) > 400.0 else 0.0)
+        s_pe = max(0.0, (35.0 - float(r["pe_est"])) * 0.9)
+        gm = float(r["gross_margin"]) if pd.notna(r.get("gross_margin")) else 20.0
+        s_gm = min(45.0, max(0.0, gm)) * 0.2
+        return round(s_roe + s_rev + s_prof + s_pe + s_gm, 2)
+
+    cand["score"] = cand.apply(_score_row, axis=1)
+    cand = cand.sort_values("score", ascending=False).head(max(1, min(20, int(limit))))
+
+    # Enrich MA60 distance & 60d gain from local DuckDB daily_bars for top picks
+    wh = DuckDBWarehouse()
+    items: list[dict[str, Any]] = []
+    for _, r in cand.iterrows():
+        c = str(r["code"])
+        ma60 = None
+        dist_ma60 = None
+        gain60 = None
+        if wh.has_table("daily_bars"):
+            b = wh.query(
+                "SELECT close_raw, adj_factor FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 65",
+                [c],
+            )
+            if not b.empty:
+                af_s = pd.to_numeric(b["adj_factor"], errors="coerce")
+                af_s = af_s.where(af_s > 0, 1.0).fillna(1.0)
+                cl_s = pd.to_numeric(b["close_raw"], errors="coerce")
+                cur_af = float(af_s.iloc[0])
+                if len(b) >= 60 and cl_s.head(60).notna().all():
+                    ma60_val = float((cl_s.head(60) * af_s.head(60)).mean() / cur_af)
+                    if pd.notna(ma60_val) and ma60_val > 0:
+                        ma60 = ma60_val
+                        dist_ma60 = round(((float(r["close_raw"]) / ma60) - 1.0) * 100.0, 1)
+                    c60 = float(cl_s.iloc[59]) * float(af_s.iloc[59])
+                    c0 = float(cl_s.iloc[0]) * cur_af
+                    if pd.notna(c60) and pd.notna(c0) and c60 > 0:
+                        gain60 = round(((c0 / c60) - 1.0) * 100.0, 1)
+        gm_val = r.get("gross_margin")
+        clean_gm = round(float(gm_val), 2) if (gm_val is not None and pd.notna(gm_val)) else None
+        items.append(
+            {
+                "code": c,
+                "name": str(r["name"]),
+                "industry": str(r.get("industry") or "UNKNOWN"),
+                "price": round(float(r["close_raw"]), 2),
+                "one_lot_yuan": int(r["one_lot_yuan"]),
+                "mktcap_yi": round(float(r["mktcap_total_yi"]), 1),
+                "pe_est": float(r["pe_est"]),
+                "pb_est": float(r["pb_est"]),
+                "roe_raw": float(r["roe_raw"]),
+                "roe_ann": float(r["roe_ann"]),
+                "rev_yoy": float(r["rev_yoy"]),
+                "profit_yoy": float(r["profit_yoy"]),
+                "gross_margin": clean_gm,
+                "revenue_yi": float(r["revenue_yi"]),
+                "net_profit_yi": float(r["net_profit_yi"]),
+                "ma60": round(ma60, 2) if (ma60 is not None and pd.notna(ma60) and ma60 > 0) else None,
+                "dist_ma60_pct": dist_ma60,
+                "gain60_pct": gain60,
+                "score": float(r["score"]),
+            }
+        )
+
+    return {
+        "report_date": report_date,
+        "total_scanned": total_scanned,
+        "matched": matched_cnt,
+        "items": items,
+    }

@@ -99,6 +99,52 @@ def evaluate_live_position_exit(
             urgency="LOW",
         )
 
+    if track == "SHORT_SWING":
+        # Non-limit-up short swing / trial trade: follow user's custom stop/take-profit alerts & 3-day time-stop (not -4% relay rule!)
+        if pnl <= -5.0:
+            return ExitAdvice(
+                code=code,
+                action="SELL_STOP_LOSS",
+                urgency="HIGH",
+                reason=f"短线波段触发硬防守(浮盈{pnl:+.1f}%<=-5%)→按纪律止损离场，严禁拖成被迫长线",
+            )
+        entry_dt_str = str(pos.get("entry_date") or "")[:10]
+        if entry_dt_str:
+            try:
+                from datetime import datetime as _dt
+
+                cal_days = (_dt.now() - _dt.strptime(entry_dt_str, "%Y-%m-%d")).days
+                if cal_days >= 5:
+                    return ExitAdvice(
+                        code=code,
+                        action="SELL_TIME_STOP",
+                        urgency="MEDIUM",
+                        reason=f"短线波段已达时间止损窗(持仓{cal_days}自然日，浮盈{pnl:+.1f}%)→未达止盈目标则主动离场，腾出短线弹药",
+                    )
+            except Exception:
+                pass
+        return ExitAdvice(
+            code=code,
+            action="HOLD_SHORT_SWING",
+            urgency="LOW",
+            reason=f"短线波段持有中(浮盈{pnl:+.1f}%)→严格执行已设止损/止盈提醒与3交易日时间止损，不套用连板-4%规则",
+        )
+
+    if track == "TRACK4_SECOND_WAVE":
+        if pnl <= -7.0:
+            return ExitAdvice(
+                code=code,
+                action="SELL_STOP_LOSS",
+                urgency="HIGH",
+                reason=f"轨四二波触发防守止损(浮盈{pnl:+.1f}%<=-7%)→立即认错离场",
+            )
+        return ExitAdvice(
+            code=code,
+            action="HOLD_SECOND_WAVE",
+            urgency="LOW",
+            reason=f"轨四二波持有中(浮盈{pnl:+.1f}%)→以启动K线最低点为止损，二波预期为首波30~50%(2~3板分批兑现)",
+        )
+
     if track in ("TRACK1_RELAY", "TRACK1_SIM"):
         return ExitAdvice(
             code=code,

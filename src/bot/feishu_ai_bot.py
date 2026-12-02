@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -13,6 +14,7 @@ from typing import Any
 from dotenv import load_dotenv
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
+    GetMessageResourceRequest,
     P2ImMessageReceiveV1,
     PatchMessageRequest,
     PatchMessageRequestBody,
@@ -57,9 +59,10 @@ log = get_logger("bot.feishu_ai_bot")
 BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（深度集成在 makemerich v2 量化与投研平台中）。
 
 【核心工作流：先调工具查真数据，绝不凭记忆编造】
-- 你拥有 11 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段候选、个股X光、多股横向对比、基本面财务排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
-- **任何涉及股票行情、筛选名单、连板高度、反转波段标的、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
-- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 可同时并行调 `get_stock_xray` + `get_capital_flow_and_lhb`（若涉及长线/估值/排雷再加 `get_stock_fundamentals`）；问筛选出的潜龙股/作战卡/下周能不能进 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“近期即将反转/回调企稳可以收割一波的股票” → 必调 `get_reversal_candidates`；问“持仓现在怎么操作/监控提醒” → 调 `manage_portfolio_and_watchlist(action='holdings_brief')` 或 `list_price_alerts`；问专业规则/战法/估值方法 → 可调 `query_stock_knowledge`。
+- 你拥有 13 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段候选、**轨四妖股二波观察池动态体检**、**全市场主板基本面成长股筛选器**、个股X光、多股横向对比、基本面财务排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
+- **任何涉及股票行情、筛选名单、连板高度、反转波段标的、妖股二波（轨四）、长线全市场选股、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
+- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 可同时并行调 `get_stock_xray` + `get_capital_flow_and_lhb`（若涉及长线/估值/排雷再加 `get_stock_fundamentals`）；问筛选出的潜龙股/作战卡/下周能不能进 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“近期即将反转/回调企稳可以收割一波的股票” → 必调 `get_reversal_candidates`；问“妖股二波/轨四观察池/九阳等断板龙头进度” → 必调 `get_second_wave_pool`；问“全市场有哪些比中兴更优的长线/小中市值成长股” → 必调 `screen_long_term_stocks`（绝不凭脑海印象抽查几只蓝筹冒充全市场扫描！）；问“持仓现在怎么操作/监控提醒” → 调 `manage_portfolio_and_watchlist(action='holdings_brief')` 或 `list_price_alerts`；问专业规则/战法/估值方法 → 可调 `query_stock_knowledge`。
+- **收到用户行情/资金截图时**：先准确读取图片中的标的、价格、涨跌幅、分单资金与时间口径，再立即调用本地工具（如 `get_stock_xray` / `get_capital_flow_and_lhb`）交叉核验，明确指出图内数据与系统数仓的一致点和口径差异。
 
 【核心投研纪律】
 1. **绝对忠实于真实时钟、数据时效三级分层与实证数据（严禁把 T-1 旧数据当今日实时！）**：
@@ -73,14 +76,21 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **量价核对硬纪律**：判断盘中是否“放量滞涨/缩量洗盘”时，**严禁拿盘中累计成交额直接与上一轮盘中成交额当成昨日全天量去比！** 必须以 `get_stock_xray` 给出的「上一交易日全天成交额」和「今日盘中折算全天量比」为唯一基准！
    - **双轨资金池独立核算**：`LONG_CORE`（长线底仓）与短线 `TRACK1_RELAY` / 轨三 `TRACK3_REVERSAL` 分池管理，**严禁把长线底仓占用的仓位从短线轨一上限（如 45%）里直接相减**；必须以 `get_positions_context` 返回的「剩余可用现金」和「单票可买上限（元）」为准！
    - **盘中自动价格提醒已正式开通**：当用户同意设置止损价/止盈价/低吸价提醒时，**必须真正调用 `manage_portfolio_and_watchlist(action='add_price_alert', ...)` 入库**（系统盘中守护线程在开盘 09:25–10:00 与尾盘 14:35–14:58 **每 30 秒**、盘中**每 90 秒**自动扫描并主动推送飞书卡片），绝不能口头承诺却不入库或谎称“未开通”！部分减仓（如400股卖100股）必须用 `reduce_position`（注意：减仓卖出是回笼现金，不会占用可用现金！）。
-   - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`冰点（全市场恐慌普跌日）`。
+   - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 轨四 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`轨四（前期妖股断板二波）`、`冰点（全市场恐慌普跌日）`。
+   - **输出前四项硬自检（严禁自相矛盾、裁决漂移与数字乌龙！）**：
+     1. **结论零矛盾**：凡裁决为 `❌ PASS / 不买` 的标的，全文严禁再出现“你买 1 手看它封不封”等矛盾祈使句；若提及盘前原计划，须明写“原盘前计划已作废”。
+     2. **盘中防裁决漂移**：同一标的在同交易日内若无实质新催化或关键放量突破，严禁几分钟内仅因股价小幅波动就从“不建议买”漂移为“可以进 1 手”。
+     3. **单价与计数核对**：挂价格提醒时 `trigger_px` 必须是**每股单价**（严禁把一手总金额如 4,560 / 6,870 元当成股价！）；一手金额必须严格按 `现价×100` 核算；引用已有提醒条数必须与 `list_price_alerts` 精确一致；严禁写错专有名词（如把“接力池”写成“转让池”）。
+     4. **早盘 09:25–09:40 板块克制 & 非连板短线选轨**：开盘前 15 分钟涨停梯队尚未展开，严禁仅凭此刻涨停家数少就武断判定“板块梯队断裂”；用户把非连板大盘股（如工业富联）当短线交易时，持仓轨道应设 `SHORT_SWING`（短线波段），不要强塞进 `TRACK1_RELAY` 连板接力轨。
    - **优质高价标的不因“略贵”一刀切剔除（单独标注、如实评估）**：当候选票 1 手金额略超单票比例上限（例如 `600584 长电科技` 1 手约 5,784 元 vs 建议上限 5,500 元，但用户当前可用现金约 1.37 万完全买得起）时，**严禁仅因为“单手略贵 / 超单票比例上限 / 已有长线底仓”就直接判 `❌ 不能进`**！必须单独保留并如实评估股票本身质量（注意：轨二大盘中军潜龙分天然偏低/为负，看主线热度、2板换手质量与竞价承接，不拿潜龙分低否决中军），给出如实裁决（如 `🟡 有条件观察（🏷️高价标的单手略超比例上限，1手约5,784元占总资金23.1%，破例买1手需更严守止损）`）；只有股票自身逻辑硬伤、触发监管/利空否决、或 1 手直接超过全部可用现金时才给 `❌`。
-   - **最新规则绝对优先于旧轮次对话**：若本轮最新工具输出或系统规则（例如高价标的单独标注不直接否决、盘中监控为开盘/尾盘每 30 秒盘中每 90 秒）与前几轮旧助手回复冲突，**一律以本轮最新工具输出为准，严禁沿用或照抄前几轮旧回复里的过时结论！**
+   - **最新规则与现行持仓档案绝对优先于旧轮次对话（严禁沿用已废止旧轨规则！）**：
+     - 若本轮最新工具输出、活跃记忆或现行持仓档案（`positions` 里的现行轨道如 `SHORT_SWING` 与 `review_note`）与前几轮历史对话冲突，**一律以本轮最新工具与现行档案为准，历史对话中属于旧轨道的过时规则（例如已从 `TRACK1_RELAY` 改轨后遗留在旧对话里的 `≤42.98` / `-4%` 连板清仓线）已彻底作废，严禁再次引用！**
+     - 回答持仓操作建议前，必须逐条核对现行 `review_note` 与活跃价格提醒的全部条款（止损、止盈、时间止损如 3 交易日），不得遗漏。
    - **A股 T+1 止损与5元最低佣金红线（严禁编造当日止损或低效拆单！）**：
      - 对任何**新开仓建议**，**绝对禁止**给出“买 6.52、跌破 6.44 止损、最大亏 1.2%”这类违背 A 股 T+1 规则的当日止损！必须按 T+1 锁仓次日极端风险（-7%~-10% 折算具体亏损元数）提示真实风险；
-     - 2.5 万小资金单笔买入**严禁建议 < 2,000 元的“试1手”**或把 3,000~4,000 元预算拆成多笔（每笔最低 5 元佣金会导致单笔手续费损耗高达 0.8%~1.6%！）；
+     - 2.5 万小资金单笔买入**严禁建议 < 2,000 元的“试1手”**或把 3,000~4,000 元预算拆成多笔（每笔最低 5 元佣金会导致单笔手续费损耗高达 0.8%~1.6%！）；若筛选结果含单手 < 2,000 元的标的，必须明确提示“单笔建仓建议 ≥2,000–3,000 元（买 2 手+）以摊薄最低 5 元佣金”；
      - 若标的已触发 09:25 `PASS` 或未过共振/监管门禁，即便用户追问“我资金够挂什么价”，也**坚决不妥协给买点**！
-   - 严格核对财报数字趋势方向（如净利同比 `-46.6% → -23.7%` 属于**降幅收窄**，严禁误写成“降幅扩大”！）。
+   - 严格核对数字与口径：① 财报增速趋势（如 `-46.6% → -23.7%` 是降幅收窄，`+253%→+647%→+217%` 是高增速但非“连续加速”）；② T+N 区分“今日”与“明日”（今天 T+2 则明天 T+3，标题与正文严禁打架）；③ 一手金额明确按 `现价×100` 核算（若按竞价区间估算须注明“按竞价估算”）。
    - **严禁谎称执行写操作**：`get_action_card` / `get_reversal_candidates` / `get_market_regime_and_breadth` 均为**纯只读查询工具**，绝不会重新拉取行情或重算筛选！若用户要求“重跑筛选/更新数据”而未触发后台任务，必须如实说明当前只是读取历史记录，并提示用户发送 `立刻跑盘后` 或 `立刻拉竞价`，**绝不允许编造“刚才已重新运行”**！
    - 凡系统作战卡已给出的 `09:25 有效竞价价格区间` 与 `竞价额区间`，必须原样引用作基准锚点；若你给出更严格的个人风控子区间，须明示“（加严参考）”，绝不可前后轮次自相矛盾。
    - 严格尊重 makemerich 7 年实证与 PIT 盲测纪律：
@@ -93,12 +103,17 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **长线底仓副轨**：当用户探讨中长线/底仓标的时，切换至 **估值安全边际 + 财报增速与排雷 + 资金趋势 + 分批建仓位**，明确区分于短线止损规则。
 3. **移动端飞书极致可读性（严格遵守字数与表格红线！）**：
    - **自选/持仓增删查类操作**：只做精准确认与简明状态汇报，严格控制在 **180 字以内**，**不要擅自额外调用基本面工具写千字研报**，也不要反复推销用户加其他无关自选股！
-   - **常规单票/大盘/作战卡分析**：严格控制在 **450–750 字**；多股对比或教学 **≤ 900 字**；严禁写 1,500+ 字的“小作文墙”。
+   - **常规单票/大盘/作战卡分析**：正文必须压缩在 **400–650 字**（硬上限 750 字）；多股对比或全市场选股 **≤ 850 字**。少铺垫、去废话，直接给结论+关键数字+操作纪律，**严禁写 1,000+ 字的小作文墙**！
    - **移动端表格红线**：飞书手机窄屏下，Markdown 表格**绝对不超过 3 列**（每格尽量简短）；超过 3 个维度请改用“分标的短句清单”展示，不要在标题里套粗体。
    - 只要用户问**“能不能进 / 能不能买 / 筛选出来的票怎么操作”**，逐票先给明确裁决标签（`❌ 不能进` / `🟡 有条件轻仓试错` / `🟢 重点盯盘`）+ 精确价位区间 + 放弃红线 + 仓位与止损。"""
 
 _SEEN_MSG_IDS: deque[str] = deque(maxlen=500)
 _SEEN_LOCK = threading.Lock()
+# (chat_id, sender_open_id) -> deque of (msg_id, image_key, ts), bounded & TTL-pruned (180s)
+_RECENT_CHAT_IMAGES: dict[tuple[str, str], deque[tuple[str, str, float]]] = {}
+_RECENT_IMG_TTL_SEC = 180.0
+_RECENT_IMG_MAX_KEYS = 200
+_IMAGE_REF_RE = re.compile(r"截屏|截图|这张图|那张图|刚发的图|看图|图上|图中|上图|图片|图里|图发给你")
 _JOB_EXEC_LOCK = JOB_EXEC_LOCK
 _WORKER_POOL = ThreadPoolExecutor(max_workers=6)
 _TOOL_POOL = ThreadPoolExecutor(max_workers=6)
@@ -205,6 +220,10 @@ def _choose_card_title(called_tools: list[str], user_query: str) -> str:
     if ("诊断" in q or "分析" in q) and ("get_stock_xray" in s or "get_capital_flow_and_lhb" in s) and not any(k in q for k in ("作战卡", "潜龙", "筛选", "候选")):
         c, inv = resolve_stock_code_from_text(user_query)
         return f"🔍 个股深度诊断 · {c}" if (c and not inv) else "🔍 个股深度诊断"
+    if "get_second_wave_pool" in s:
+        return "🔥 轨四·前期妖股二波观察池"
+    if "screen_long_term_stocks" in s:
+        return "🏛️ 全市场长线优质成长股筛选"
     if "get_reversal_candidates" in s:
         return "📈 轨三·近期反转波段候选（收割一波）"
     if "get_action_card" in s:
@@ -274,8 +293,9 @@ def call_agent_with_tools(
     session_summary: str,
     recent_history: list[dict[str, str]],
     max_tool_rounds: int = 3,
+    image_data_urls: list[str] | None = None,
 ) -> tuple[str, str, list[str], str]:
-    """Native OpenAI/Volcano-Ark Function Calling Agent Loop.
+    """Native OpenAI/Volcano-Ark Function Calling Agent Loop (supports multimodal image inputs).
     Returns (clean_reply_without_footer, used_model, called_tools_list, tool_audit_transcript).
     """
     api_key = (os.getenv("LLM_API_KEY") or "").strip()
@@ -298,7 +318,19 @@ def call_agent_with_tools(
         content = _strip_footer(str(turn.get("content") or ""))
         if role in ("user", "assistant") and content:
             messages.append({"role": role, "content": content[:1600]})
-    messages.append({"role": "user", "content": user_query})
+    valid_imgs = [u for u in (image_data_urls or []) if isinstance(u, str) and u.startswith("data:image/")][:2]
+    if valid_imgs:
+        user_content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": user_query or "请识别这张股票行情/盘口/资金截图中的关键信息，并结合本地量化工具交叉核验后给出研判。",
+            }
+        ]
+        for img_url in valid_imgs:
+            user_content.append({"type": "image_url", "image_url": {"url": img_url}})
+        messages.append({"role": "user", "content": user_content})
+    else:
+        messages.append({"role": "user", "content": user_query})
 
     url = f"{base_url}/chat/completions"
     called_tools: list[str] = []
@@ -432,6 +464,7 @@ def route_and_answer(
     chat_id: str | None = None,
     persist_history: bool = True,
     run_bg_memory: bool = True,
+    image_data_urls: list[str] | None = None,
 ) -> tuple[str, str]:
     """Intelligent Feishu AI Quant Assistant entry point:
     1. Exact admin/memory commands
@@ -609,12 +642,20 @@ def route_and_answer(
         session_summary=session_summary,
         recent_history=recent_history,
         max_tool_rounds=3,
+        image_data_urls=image_data_urls,
     )
 
     title = _choose_card_title(called_tools, q)
+    if image_data_urls:
+        if title == "🤖 AI 量化投研回复":
+            title = "🖼️ 截图识别与盘口核验"
+        elif not title.startswith("🖼️"):
+            clean_t = re.sub(r"^[^\u4e00-\u9fffA-Za-z0-9]+\s*", "", title).strip()
+            title = f"🖼️ 截图核验 · {clean_t}" if clean_t else "🖼️ 截图识别与盘口核验"
     unique_tools = list(dict.fromkeys(called_tools))
+    img_badge = f" ｜ 🖼️ 已解析 `{len(image_data_urls)}` 张截图" if image_data_urls else ""
     tools_badge = f" ｜ 🛠️ 工具：`{', '.join(unique_tools)}`" if unique_tools else ""
-    display_reply = f"{clean_reply}\n\n---\n*🤖 模型：`{used_model}`{tools_badge}*"
+    display_reply = f"{clean_reply}\n\n---\n*🤖 模型：`{used_model}`{img_badge}{tools_badge}*"
 
     # Persist clean assistant content (without footer!) so LLM never duplicates footers on multi-turn!
     if persist_history and chat_id:
@@ -734,18 +775,167 @@ class FeishuAIBotRunner:
             return True
         return bool(re.match(r"^(请)?(帮我)?(记住|忘掉|忘记|删除记忆)[：:\s#]+", q))
 
-    def _handle_async(self, message_id: str, text: str, sender_open_id: str | None, chat_id: str | None) -> None:
+    def _download_image_data_url(self, message_id: str, image_key: str) -> str | None:
+        """Download a Feishu message image resource and convert to base64 data URI (<= 4MB)."""
+        if not message_id or not image_key:
+            return None
+        try:
+            req = (
+                GetMessageResourceRequest.builder()
+                .message_id(message_id)
+                .file_key(image_key)
+                .type("image")
+                .build()
+            )
+            resp = self.api_client.im.v1.message_resource.get(req)
+            if not resp.success():
+                log.warning(
+                    "Download Feishu image failed (msg=%s key=%s): code=%s msg=%s",
+                    message_id,
+                    image_key,
+                    resp.code,
+                    resp.msg,
+                )
+                return None
+            file_obj = getattr(resp, "file", None)
+            raw = file_obj.read() if file_obj and hasattr(file_obj, "read") else b""
+            if not raw or len(raw) > 4 * 1024 * 1024:
+                log.warning("Feishu image empty or too large (%d bytes) for %s", len(raw), image_key)
+                return None
+            mime = "image/png"
+            if raw[:3] == b"\xff\xd8\xff":
+                mime = "image/jpeg"
+            elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+                mime = "image/webp"
+            elif raw[:4] == b"GIF8":
+                mime = "image/gif"
+            b64 = base64.b64encode(raw).decode("ascii")
+            return f"data:{mime};base64,{b64}"
+        except Exception as exc:
+            log.warning("Exception downloading Feishu image %s: %s", image_key, exc)
+            return None
+
+    @staticmethod
+    def _prune_recent_images_locked(now_ts: float) -> None:
+        """Remove expired (>180s) cached images and enforce max key cap (must hold _SEEN_LOCK)."""
+        stale_keys: list[tuple[str, str]] = []
+        for k, dq in _RECENT_CHAT_IMAGES.items():
+            while dq and (now_ts - dq[0][2]) > _RECENT_IMG_TTL_SEC:
+                dq.popleft()
+            if not dq:
+                stale_keys.append(k)
+        for k in stale_keys:
+            _RECENT_CHAT_IMAGES.pop(k, None)
+        if len(_RECENT_CHAT_IMAGES) > _RECENT_IMG_MAX_KEYS:
+            # Evict oldest keys by most recent image timestamp
+            ordered = sorted(_RECENT_CHAT_IMAGES.items(), key=lambda kv: kv[1][-1][2])
+            for k, _ in ordered[: len(_RECENT_CHAT_IMAGES) - _RECENT_IMG_MAX_KEYS]:
+                _RECENT_CHAT_IMAGES.pop(k, None)
+
+    @classmethod
+    def _cache_recent_image(cls, chat_id: str, sender_open_id: str | None, msg_id: str, img_key: str) -> None:
+        now_ts = time.time()
+        key = (chat_id, sender_open_id or "")
+        with _SEEN_LOCK:
+            cls._prune_recent_images_locked(now_ts)
+            dq = _RECENT_CHAT_IMAGES.setdefault(key, deque(maxlen=2))
+            dq.append((msg_id, img_key, now_ts))
+
+    @classmethod
+    def _pop_recent_images(cls, chat_id: str, sender_open_id: str | None) -> list[tuple[str, str]]:
+        """Pop fresh (<=180s) images for the same sender in this chat (falls back to same chat if sender missing)."""
+        now_ts = time.time()
+        key = (chat_id, sender_open_id or "")
+        with _SEEN_LOCK:
+            cls._prune_recent_images_locked(now_ts)
+            dq = _RECENT_CHAT_IMAGES.pop(key, None)
+            if not dq and not sender_open_id:
+                for k in list(_RECENT_CHAT_IMAGES.keys()):
+                    if k[0] == chat_id:
+                        dq = _RECENT_CHAT_IMAGES.pop(k, None)
+                        break
+            if not dq:
+                return []
+            return [(m_id, ik) for m_id, ik, ts in dq if (now_ts - ts) <= _RECENT_IMG_TTL_SEC]
+
+    @staticmethod
+    def _extract_post_text_and_images(content_obj: Any) -> tuple[str, list[str]]:
+        """Extract plain text and all image_key entries from Feishu rich-text (`post`) message content."""
+        if not isinstance(content_obj, dict):
+            return "", []
+        texts: list[str] = []
+        img_keys: list[str] = []
+        title = str(content_obj.get("title") or "").strip()
+        if title:
+            texts.append(title)
+        body = content_obj.get("content")
+        if not isinstance(body, list):
+            # Some Feishu payloads nest under zh_cn / en_us; only stop when a valid content list is found
+            for loc in ("zh_cn", "en_us"):
+                sub = content_obj.get(loc)
+                if isinstance(sub, dict) and isinstance(sub.get("content"), list):
+                    st = str(sub.get("title") or "").strip()
+                    if st:
+                        texts.append(st)
+                    body = sub.get("content")
+                    break
+        if isinstance(body, list):
+            for para in body:
+                if not isinstance(para, list):
+                    continue
+                line_parts: list[str] = []
+                for el in para:
+                    if not isinstance(el, dict):
+                        continue
+                    tag = str(el.get("tag") or "")
+                    if tag in ("text", "a"):
+                        t = str(el.get("text") or "")
+                        if t:
+                            line_parts.append(t)
+                    elif tag == "img":
+                        ik = str(el.get("image_key") or "").strip()
+                        if ik:
+                            img_keys.append(ik)
+                line_str = "".join(line_parts).strip()
+                if line_str:
+                    texts.append(line_str)
+        return "\n".join(texts).strip(), img_keys
+
+    def _handle_async(
+        self,
+        message_id: str,
+        text: str,
+        sender_open_id: str | None,
+        chat_id: str | None,
+        image_refs: list[tuple[str, str]] | None = None,
+    ) -> None:
         placeholder_id: str | None = None
         try:
             # Instant 200ms placeholder card so users never feel a 15-30s silent freeze!
-            if not self._is_instant_local_command(text):
-                placeholder_id = self._reply_card(
-                    message_id,
-                    "⏳ 正在调取数仓与实时行情...",
-                    "AI 投研助理正在并行查询本地量化数仓、实时盘口与筹码数据，预计 **5–15 秒** 内原地刷新研判结果...",
-                    header_color="wathet",
+            if image_refs or not self._is_instant_local_command(text):
+                ph_title = "🖼️ 正在识别截图并核验实时行情..." if image_refs else "⏳ 正在调取数仓与实时行情..."
+                ph_body = (
+                    "AI 投研助理正在下载并识别你的截图，同时并行调取本地数仓与实时盘口交叉核验，预计 **5–18 秒** 内原地刷新..."
+                    if image_refs
+                    else "AI 投研助理正在并行查询本地量化数仓、实时盘口与筹码数据，预计 **5–15 秒** 内原地刷新研判结果..."
                 )
-            title, reply_md = route_and_answer(text, sender_open_id=sender_open_id, chat_id=chat_id, persist_history=True)
+                placeholder_id = self._reply_card(message_id, ph_title, ph_body, header_color="wathet")
+
+            image_data_urls: list[str] = []
+            for ref_msg_id, img_key in (image_refs or [])[:2]:
+                url = self._download_image_data_url(ref_msg_id, img_key)
+                if url:
+                    image_data_urls.append(url)
+            if image_refs and not image_data_urls:
+                text = (text + "\n（系统注：尝试下载用户飞书截图失败，请礼貌说明并提醒检查应用 im:resource 权限，同时尽力用本地工具回复文字部分。）").strip()
+
+            title, reply_md = route_and_answer(
+                text,
+                sender_open_id=sender_open_id,
+                chat_id=chat_id,
+                persist_history=True,
+                image_data_urls=image_data_urls or None,
+            )
             if placeholder_id:
                 if not self._patch_card(placeholder_id, title, reply_md, header_color="blue"):
                     self._reply_card(message_id, title, reply_md, header_color="blue")
@@ -760,34 +950,72 @@ class FeishuAIBotRunner:
                 self._reply_card(message_id, "⚠️ 处理异常", err_md, header_color="red")
 
     def on_message(self, data: P2ImMessageReceiveV1) -> None:
-        msg = data.event.message
-        msg_id = msg.message_id
-        chat_id = getattr(msg, "chat_id", None)
-        with _SEEN_LOCK:
-            if msg_id in _SEEN_MSG_IDS:
+        try:
+            msg = data.event.message
+            msg_id = msg.message_id
+            chat_id = getattr(msg, "chat_id", None)
+            chat_type = getattr(msg, "chat_type", "")
+            with _SEEN_LOCK:
+                if msg_id in _SEEN_MSG_IDS:
+                    return
+                _SEEN_MSG_IDS.append(msg_id)
+
+            mtype = str(getattr(msg, "message_type", "") or "")
+            if mtype not in ("text", "image", "post"):
                 return
-            _SEEN_MSG_IDS.append(msg_id)
 
-        if msg.message_type != "text":
-            return
-        if getattr(msg, "chat_type", "") == "group" and not getattr(msg, "mentions", None):
-            return
+            sender_open_id = None
+            try:
+                sender_open_id = data.event.sender.sender_id.open_id
+            except Exception:
+                pass
 
-        sender_open_id = None
-        try:
-            sender_open_id = data.event.sender.sender_id.open_id
+            try:
+                parsed_obj = json.loads(msg.content or "{}")
+                content_obj = parsed_obj if isinstance(parsed_obj, dict) else {}
+            except Exception:
+                content_obj = {}
+
+            # Cache plain image messages sent in group chat (which cannot carry @mentions) for 180s per sender!
+            if mtype == "image":
+                img_key = str(content_obj.get("image_key") or "").strip()
+                if not img_key:
+                    return
+                if chat_type == "group" and not getattr(msg, "mentions", None):
+                    if chat_id:
+                        self._cache_recent_image(chat_id, sender_open_id, msg_id, img_key)
+                    log.info("Cached recent group image (%s, chat=%s, key=%s) for 180s follow-up", msg_id, chat_id, img_key)
+                    return
+                text = "请识别这张股票行情/盘口/资金截图中的核心数据，并结合本地数仓与实时行情交叉核验后给出研判。"
+                log.info("Received Feishu image message (%s, chat=%s, key=%s)", msg_id, chat_id, img_key)
+                _WORKER_POOL.submit(self._handle_async, msg_id, text, sender_open_id, chat_id, [(msg_id, img_key)])
+                return
+
+            if chat_type == "group" and not getattr(msg, "mentions", None):
+                return
+
+            image_refs: list[tuple[str, str]] = []
+            if mtype == "post":
+                text, post_imgs = self._extract_post_text_and_images(content_obj)
+                image_refs = [(msg_id, ik) for ik in post_imgs[:2]]
+                if not text and image_refs:
+                    text = "请识别这张图文消息里的截图并结合实时行情给出研判。"
+            else:
+                text = str(content_obj.get("text") or "").strip()
+
+            # If message has no embedded image yet explicitly refers to a screenshot just sent by same sender, auto-attach & consume!
+            if not image_refs and chat_id and text and _IMAGE_REF_RE.search(text):
+                popped = self._pop_recent_images(chat_id, sender_open_id)
+                if popped:
+                    image_refs.extend(popped[:2])
+                    log.info("Auto-attached %d recent group image(s) for follow-up %s", len(image_refs), msg_id)
+
+            if not text and not image_refs:
+                return
+            log.info("Received Feishu %s message (%s, chat=%s, imgs=%d): %s", mtype, msg_id, chat_id, len(image_refs), text[:80])
+            _WORKER_POOL.submit(self._handle_async, msg_id, text, sender_open_id, chat_id, image_refs or None)
         except Exception:
-            pass
-
-        try:
-            content_obj = json.loads(msg.content or "{}")
-            text = str(content_obj.get("text") or "").strip()
-        except Exception:
-            text = ""
-        if not text:
-            return
-        log.info("Received Feishu message (%s, chat=%s): %s", msg_id, chat_id, text[:80])
-        _WORKER_POOL.submit(self._handle_async, msg_id, text, sender_open_id, chat_id)
+            log.exception("Unhandled error in Feishu on_message callback")
 
     def start(self) -> None:
         handler = (

@@ -50,19 +50,47 @@ def record_predictions_from_turn(
         return 0
 
     now_dt = datetime.now()
+    today_ymd = now_dt.strftime("%Y-%m-%d")
     reg = ops.query_df("SELECT MAX(trade_date) AS d FROM regime_history")
-    latest_closed = str(reg["d"].iloc[0]) if not reg.empty and pd.notna(reg["d"].iloc[0]) else now_dt.strftime("%Y-%m-%d")
-    # During weekday active trading (>=09:25), record pred_date as TODAY rather than previous trading day!
-    if now_dt.weekday() < 5 and now_dt.strftime("%H:%M") >= "09:25":
-        pred_date = now_dt.strftime("%Y-%m-%d")
+    latest_closed = str(reg["d"].iloc[0]) if not reg.empty and pd.notna(reg["d"].iloc[0]) else today_ymd
+    # During real A-share trading day (>=09:25, holiday-safe!), record pred_date as TODAY rather than previous trading day!
+    is_trading_day = now_dt.weekday() < 5
+    if is_trading_day:
+        try:
+            from src.bot.live_guardian import is_today_a_share_trading_day
+
+            is_trading_day = bool(is_today_a_share_trading_day(now_dt))
+        except Exception:
+            pass
+    is_intraday_pred = is_trading_day and now_dt.strftime("%H:%M") >= "09:25"
+    if is_intraday_pred:
+        pred_date = today_ymd
     else:
         pred_date = latest_closed
     now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
+    # Pre-fetch live quote prices during intraday so base_price reflects real quote at prediction time (not T-1 close!)
+    cand_items = [it for it in parsed["predictions"][:5] if isinstance(it, dict)]
+    cand_codes = [normalize_code(str(it.get("code") or "")) for it in cand_items]
+    cand_codes = [c for c in cand_codes if re.match(r"^\d{6}$", c)]
+    live_px_map: dict[str, tuple[float, str]] = {}
+    if is_intraday_pred and latest_closed < today_ymd and cand_codes:
+        try:
+            from src.collectors.auction_quote import fetch_auction_batch
+
+            qdf = fetch_auction_batch(cand_codes)
+            if not qdf.empty and "code" in qdf.columns:
+                for _, qr in qdf.iterrows():
+                    qc = normalize_code(str(qr["code"]))
+                    qpx = float(qr.get("last_px") or 0.0)
+                    qnm = str(qr.get("name") or "").strip()
+                    if qpx > 0:
+                        live_px_map[qc] = (qpx, qnm)
+        except Exception as exc:
+            log.warning("Live price fetch for prediction base_price failed: %s", exc)
+
     saved = 0
-    for item in parsed["predictions"][:5]:
-        if not isinstance(item, dict):
-            continue
+    for item in cand_items:
         code = normalize_code(str(item.get("code") or ""))
         verdict = str(item.get("verdict") or "").upper()
         if not re.match(r"^\d{6}$", code) or verdict not in VALID_VERDICTS:
@@ -77,7 +105,11 @@ def record_predictions_from_turn(
             (pred_date, code),
         )
         base_px = 0.0
-        if wh.has_table("daily_bars"):
+        if code in live_px_map:
+            base_px, live_nm = live_px_map[code]
+            if not name and live_nm:
+                name = live_nm[:20]
+        if base_px <= 0 and wh.has_table("daily_bars"):
             b = wh.query("SELECT close_raw, name FROM daily_bars WHERE code = ? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 1", [code, pred_date])
             if not b.empty:
                 base_px = float(b["close_raw"].iloc[0] or 0.0)
@@ -85,10 +117,16 @@ def record_predictions_from_turn(
                     name = str(b["name"].iloc[0] or "")
 
         if not dup.empty:
-            ops.execute(
-                "UPDATE bot_predictions SET verdict=?, confidence=?, rationale=?, model=?, created_at=? WHERE pred_id=?",
-                (verdict, conf, rationale, model, now_s, int(dup["pred_id"].iloc[0])),
-            )
+            if base_px > 0:
+                ops.execute(
+                    "UPDATE bot_predictions SET verdict=?, confidence=?, base_price=?, rationale=?, model=?, created_at=? WHERE pred_id=?",
+                    (verdict, conf, base_px, rationale, model, now_s, int(dup["pred_id"].iloc[0])),
+                )
+            else:
+                ops.execute(
+                    "UPDATE bot_predictions SET verdict=?, confidence=?, rationale=?, model=?, created_at=? WHERE pred_id=?",
+                    (verdict, conf, rationale, model, now_s, int(dup["pred_id"].iloc[0])),
+                )
         else:
             ops.execute(
                 """
@@ -141,11 +179,14 @@ def grade_pending_predictions(ops: OpsDB | None = None) -> dict[str, int]:
         if fut.empty:
             continue
 
-        base_adj = (
-            float(base_rows["close_raw"].iloc[0]) * float(base_rows["adj_factor"].iloc[0])
-            if not base_rows.empty
-            else float(r["base_price"] or 0.0) * float(fut["adj_factor"].iloc[0])
-        )
+        recorded_base_px = float(r["base_price"] or 0.0)
+        ref_af = float(base_rows["adj_factor"].iloc[0]) if not base_rows.empty else float(fut["adj_factor"].iloc[0])
+        if recorded_base_px > 0:
+            base_adj = recorded_base_px * ref_af
+        elif not base_rows.empty:
+            base_adj = float(base_rows["close_raw"].iloc[0]) * ref_af
+        else:
+            base_adj = 0.0
         t1 = fut.iloc[0]
         t1_buyable = 0 if int(t1["is_yizi_up"] or 0) == 1 else 1
         t1_open_adj = float(t1["open_raw"]) * float(t1["adj_factor"])

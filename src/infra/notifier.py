@@ -153,6 +153,8 @@ def format_evening_card_markdown(
     open_pos_lines: list[str] | None = None,
     watchlist_veto_lines: list[str] | None = None,
     reversal_df: pd.DataFrame | None = None,
+    second_wave_lines: list[str] | None = None,
+    avail_cash_yuan: float | None = None,
 ) -> tuple[str, str, str]:
     """Build (title, header_color, markdown) for 18:15 daily post-close Feishu push."""
     state = str(regime_row.get("state", "S1_NORMAL"))
@@ -193,10 +195,18 @@ def format_evening_card_markdown(
             lines.append(f"**明日作战候选池（共 {len(valid)} 只，仅作模拟/人工盘口辅助）**：")
             for _, r in valid.iterrows():
                 reg_icon = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴"}.get(str(r.get("reg_status")), "⚪")
+                px_val = float(r.get("price_raw") or 0.0)
+                one_lot = px_val * 100.0
+                cash_tag = ""
+                if avail_cash_yuan is not None and one_lot > 0:
+                    if one_lot > avail_cash_yuan:
+                        cash_tag = f" ｜ ⚠️**1手约`{one_lot:.0f}元`超当前可用现金(`{avail_cash_yuan:.0f}元`)，需先腾仓**"
+                    else:
+                        cash_tag = f" ｜ 1手约`{one_lot:.0f}元`"
                 lines.append(
                     f"- **`{r['code']}` {r['name']}**（{r['track']} · {r['role']} · {r['stage']}）\n"
                     f"  题材：`{r['theme_tier']}` ｜ 潜龙分 `{float(r['capital_score']):.1f}` ｜ {reg_icon} 异动余量 `{float(r['boards_left']):.1f}板` ｜ 催化 `{r['catalyst_tag']}`\n"
-                    f"  明日09:25剧本：**`{float(r['open_min_px']):.2f} ~ {float(r['open_max_px']):.2f}元`**（额 `{float(r['auc_amt_min_yi']):.2f}~{float(r['auc_amt_max_yi']):.2f}亿`）｜ 仓位上限 `{float(r['pos_cap'])*100:.0f}%`"
+                    f"  明日09:25剧本：**`{float(r['open_min_px']):.2f} ~ {float(r['open_max_px']):.2f}元`**（额 `{float(r['auc_amt_min_yi']):.2f}~{float(r['auc_amt_max_yi']):.2f}亿`）｜ 仓位上限 `{float(r['pos_cap'])*100:.0f}%`{cash_tag}"
                 )
         vetoed = signals_df[signals_df["neg_flag"] == 1] if not signals_df.empty else pd.DataFrame()
         if not vetoed.empty:
@@ -214,6 +224,10 @@ def format_evening_card_markdown(
                 f"  低吸区 **`{float(rr['entry_min_px']):.2f}~{float(rr['entry_max_px']):.2f}`** ｜ 止损 `{float(rr['stop_loss_px']):.2f}` ｜ 目标 `{float(rr['target_px']):.2f}`（盈亏比 `{float(rr['rr_ratio']):.1f}`）"
             )
 
+    if second_wave_lines:
+        lines.append("---")
+        lines.extend(second_wave_lines)
+
     lines.append("---")
     lines.append("⚠️ *纪律提醒：当前 0/41 机械开盘买点通过7年准入，严禁09:25盲目挂单，须等明日09:25推送后再结合09:30–10:30分时承接确认。*")
     if dashboard_url:
@@ -226,6 +240,7 @@ def format_auction_card_markdown(
     decisions_df: pd.DataFrame,
     elapsed: float,
     dashboard_url: str = "",
+    second_wave_lines: list[str] | None = None,
 ) -> tuple[str, str, str]:
     """Build (title, header_color, markdown) for 09:25:15 Feishu auction alert."""
     go_df = decisions_df[decisions_df["decision"] == "GO"] if not decisions_df.empty else pd.DataFrame()
@@ -256,6 +271,10 @@ def format_auction_card_markdown(
         lines.append("\n**❌ 自动否决 PASS（严禁手痒追买）：**")
         for _, r in pass_df.iterrows():
             lines.append(f"- `{r['code']}` {r['name']}：{r['reason']}")
+
+    if second_wave_lines:
+        lines.append("\n---")
+        lines.extend(second_wave_lines)
 
     if dashboard_url:
         lines.append(f"\n🔗 [打开在线工作台]({dashboard_url})")

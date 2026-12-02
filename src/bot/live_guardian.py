@@ -301,6 +301,24 @@ def build_holdings_brief_markdown(
         if alert_notes:
             lines.append("- **已设监控价位**：" + " ｜ ".join(alert_notes[:5]))
 
+    # Append Track-4 (Monster Stock Second-Wave) compact status to every scheduled holdings card!
+    if stage in ("OPEN_AUCTION", "MIDDAY", "PRE_CLOSE"):
+        try:
+            from src.strategy.second_wave import evaluate_second_wave_pool, format_second_wave_markdown_lines
+
+            sw_items = evaluate_second_wave_pool(
+                ops=ops,
+                wh=wh,
+                include_live_quotes=True,
+                auto_discover=True,
+                now=now,
+            )
+            if sw_items:
+                lines.append("\n---")
+                lines.extend(format_second_wave_markdown_lines(sw_items, compact=True))
+        except Exception as exc:
+            log.warning("Track-4 summary skipped in holdings brief: %s", exc)
+
     if has_urgent:
         color = "red"
     return title, color, "\n".join(lines)
@@ -517,6 +535,43 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 f"备注：{w.get('note') or '分批观察建仓'}（下单前请核对实时分时与大盘情绪，长线切忌一次性满仓）。",
                 color="green",
             )
+
+    # 4. Dynamic Track-4 (Monster Stock Second-Wave) intraday MA5 & breakout scan (auto-updates daily MA5!)
+    try:
+        from src.strategy.second_wave import evaluate_second_wave_pool
+
+        sw_items = evaluate_second_wave_pool(
+            ops=ops,
+            include_live_quotes=True,
+            auto_discover=True,
+            now=now,
+        )
+        for sw in sw_items:
+            c = sw["code"]
+            nm = sw["name"]
+            if sw["stage_code"] == "BUY_SIGNAL":
+                _emit(
+                    c,
+                    "TRACK4_BUY_SIGNAL",
+                    f"🚀 轨四妖股二波买点触发 · {c} {nm}",
+                    f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
+                    f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上动态 MA5 **`{sw['ma5']:.2f}`** 并放量突破前日高 **`{sw['prev_high']:.2f}`**！\n"
+                    f"- **量能**：折算全天 `{sw['cur_amt_yi']:.2f}亿`（峰量 `{sw['peak_amt_yi']:.2f}亿`）\n"
+                    f"- **纪律**：二波赔率约首波 30~50%（2~3板），单票轻仓、止损放启动K线最低点，不占轨一上限。",
+                    color="green",
+                )
+            elif sw["stage_code"] == "READY_WATCH":
+                _emit(
+                    c,
+                    "TRACK4_READY_MA5",
+                    f"👀 轨四妖股二波一级预警（缩量站上动态MA5）· {c} {nm}",
+                    f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
+                    f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上今日动态 MA5 **`{sw['ma5']:.2f}`**，折算量 `{sw['cur_amt_yi']:.2f}亿`（占峰量 **`{sw['shrink_pct']:.0f}%`**）。\n"
+                    f"- **注意**：站上动态 MA5 ≠ 立即买入，需盯紧是否**放量突破前日高 `{sw['prev_high']:.2f}`** 确认启动！",
+                    color="orange",
+                )
+    except Exception as exc:
+        log.warning("Track-4 dynamic guardian scan skipped: %s", exc)
 
     return triggered
 

@@ -102,12 +102,27 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
     except Exception as exc:
         log.warning("Evening memory consolidation skipped: %s", exc)
 
-    # 3. Push final post-close Action Card to Feishu bot
+    # 3. Push final post-close Action Card to Feishu bot (including Track-4 second-wave pool & available cash check)
     reg_df = ops.query_df("SELECT * FROM regime_history WHERE trade_date = ?", (trade_date,))
     if not reg_df.empty:
         final_sigs = ops.query_df("SELECT * FROM daily_signals WHERE trade_date = ? ORDER BY capital_score DESC", (trade_date,))
         rev_sigs = ops.query_df("SELECT * FROM reversal_signals WHERE trade_date = ? ORDER BY score DESC", (trade_date,))
         dash_url = os.getenv("MAKEMERICH_DASHBOARD_URL", "").strip()
+        sw_lines: list[str] = []
+        try:
+            from src.strategy.second_wave import evaluate_second_wave_pool, format_second_wave_markdown_lines
+
+            sw_items = evaluate_second_wave_pool(ops=ops, wh=wh, include_live_quotes=False, auto_discover=True)
+            sw_lines = format_second_wave_markdown_lines(sw_items, compact=True)
+        except Exception as exc:
+            log.warning("Track-4 second-wave evaluation skipped in evening card: %s", exc)
+        avail_cash: float | None = None
+        try:
+            from src.bot.quant_tools import _compute_account_cash_summary
+
+            avail_cash = _compute_account_cash_summary(ops)["avail_cash_yuan"]
+        except Exception:
+            avail_cash = None
         title, color, md = format_evening_card_markdown(
             trade_date,
             reg_df.iloc[0].to_dict(),
@@ -118,6 +133,8 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
             open_pos_lines=open_pos_lines,
             watchlist_veto_lines=watchlist_veto_lines,
             reversal_df=rev_sigs,
+            second_wave_lines=sw_lines,
+            avail_cash_yuan=avail_cash,
         )
         send_feishu_card(title, md, header_color=color)
 

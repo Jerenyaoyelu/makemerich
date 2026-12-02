@@ -23,7 +23,8 @@ TX_QUOTE_URL = "https://qt.gtimg.cn/q="
 
 _EM_CB_LOCK = threading.Lock()
 _EM_CLIST_COOLDOWN_UNTIL = 0.0
-_EM_CLIST_COOLDOWN_SEC = 180.0
+_EM_CLIST_FAIL_STREAK = 0
+_EM_CLIST_BACKOFF_STEPS = (300.0, 900.0, 1800.0)
 
 
 def _to_float(val: Any) -> float:
@@ -196,7 +197,7 @@ def fetch_full_market_snapshot(trade_date: str, workers: int = 4) -> pd.DataFram
     """Fetch full A-share EOD/live snapshot (~5,500 stocks); auto-falls back to Tencent batch if Eastmoney drops.
     Uses a 180s circuit breaker after Eastmoney failures so intraday queries stay fast (~1.3s via Tencent).
     """
-    global _EM_CLIST_COOLDOWN_UNTIL
+    global _EM_CLIST_COOLDOWN_UNTIL, _EM_CLIST_FAIL_STREAK
     now_ts = time.time()
     with _EM_CB_LOCK:
         in_cooldown = now_ts < _EM_CLIST_COOLDOWN_UNTIL
@@ -264,10 +265,19 @@ def fetch_full_market_snapshot(trade_date: str, workers: int = 4) -> pd.DataFram
 
         df = pd.DataFrame(records).drop_duplicates(subset=["code"]).reset_index(drop=True)
         valid_cnt = int(df["close_raw"].notna().sum())
+        with _EM_CB_LOCK:
+            _EM_CLIST_FAIL_STREAK = 0
         log.info("Fetched full market snapshot %s: total=%d, valid_price=%d", trade_date, len(df), valid_cnt)
         return df
     except Exception as exc:
         with _EM_CB_LOCK:
-            _EM_CLIST_COOLDOWN_UNTIL = time.time() + _EM_CLIST_COOLDOWN_SEC
-        log.warning("Eastmoney full snapshot failed (%s); switching to Tencent batch fallback (180s cooldown)...", exc)
+            _EM_CLIST_FAIL_STREAK += 1
+            cd_sec = _EM_CLIST_BACKOFF_STEPS[min(_EM_CLIST_FAIL_STREAK - 1, len(_EM_CLIST_BACKOFF_STEPS) - 1)]
+            _EM_CLIST_COOLDOWN_UNTIL = time.time() + cd_sec
+        log.warning(
+            "Eastmoney full snapshot failed (%s); switching to Tencent batch fallback (%ds backoff, streak=%d)...",
+            exc,
+            int(cd_sec),
+            _EM_CLIST_FAIL_STREAK,
+        )
         return fetch_full_market_snapshot_tencent(trade_date, workers=6)

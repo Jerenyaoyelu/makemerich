@@ -77,7 +77,21 @@ def run_auction_0925(trade_date: str | None = None, push_feishu: bool = True) ->
 
     if push_feishu:
         dash_url = os.getenv("MAKEMERICH_DASHBOARD_URL", "").strip()
-        title, color, md = format_auction_card_markdown(trade_date, decisions, elapsed, dashboard_url=dash_url)
+        sw_lines: list[str] = []
+        try:
+            from src.strategy.second_wave import evaluate_second_wave_pool, format_second_wave_markdown_lines
+
+            sw_items = evaluate_second_wave_pool(ops=ops, include_live_quotes=True, auto_discover=True)
+            sw_lines = format_second_wave_markdown_lines(sw_items, compact=True)
+        except Exception as exc:
+            log.warning("Track-4 second-wave check skipped in 09:25 card: %s", exc)
+        title, color, md = format_auction_card_markdown(
+            trade_date,
+            decisions,
+            elapsed,
+            dashboard_url=dash_url,
+            second_wave_lines=sw_lines,
+        )
         send_feishu_card(title, md, header_color=color)
     return {"trade_date": trade_date, "go": go_cnt, "pass": pass_cnt, "elapsed": elapsed, "decisions": decisions}
 

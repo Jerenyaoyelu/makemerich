@@ -16,8 +16,70 @@ _FLOW_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
 _FLOW_LAST_GOOD: dict[str, tuple[float, dict[str, Any]]] = {}  # stale-on-error fallback
 _LHB_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
 _EM_VAL_COOLDOWN_UNTIL = 0.0
+_EM_VAL_FAIL_STREAK = 0
 _EM_FLOW_COOLDOWN_UNTIL = 0.0
-_EM_COOLDOWN_SEC = 180.0
+_EM_FLOW_FAIL_STREAK = 0
+_EM_BACKOFF_STEPS = (300.0, 900.0, 1800.0)
+
+
+def _sina_symbol(code: str) -> str:
+    c = normalize_code(code)
+    if c.startswith(("6", "9")):
+        return f"sh{c}"
+    if c.startswith(("0", "2", "3")):
+        return f"sz{c}"
+    return f"bj{c}"
+
+
+def _fetch_sina_capital_flow(code: str, days: int = 5) -> dict[str, Any]:
+    """Reliable Sina Finance historical main/super-large capital flow fallback when Eastmoney push2his disconnects."""
+    c = normalize_code(code)
+    out: dict[str, Any] = {"code": c, "days": [], "sum_main_yi": 0.0, "sum_super_yi": 0.0, "source": "sina_fallback"}
+    try:
+        with build_session() as s:
+            r = request_with_retry(
+                s,
+                "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_lscjfb",
+                params={
+                    "page": 1,
+                    "num": max(5, int(days)),
+                    "sort": "opendate",
+                    "asc": 0,
+                    "daima": _sina_symbol(c),
+                },
+                max_retries=2,
+                timeout=6,
+            ).json()
+        if not isinstance(r, list) or not r:
+            return out
+        parsed: list[dict[str, Any]] = []
+        for row in reversed(r[: int(days)]):
+            if not isinstance(row, dict) or not row.get("opendate"):
+                continue
+            r0_net = float(row.get("r0_net") or 0.0) / 1e8  # 特大单净流入(亿)
+            r1_net = float(row.get("r1_net") or 0.0) / 1e8  # 大单净流入(亿)
+            net_amt = float(row.get("netamount") or 0.0) / 1e8
+            main_yi = net_amt if abs(net_amt) > 1e-6 else (r0_net + r1_net)
+            ratio_pct = float(row.get("ratioamount") or 0.0) * 100.0
+            close_px = float(row.get("trade") or 0.0)
+            chg_pct = float(row.get("changeratio") or 0.0) * 100.0
+            parsed.append(
+                {
+                    "date": str(row.get("opendate"))[:10],
+                    "main_yi": main_yi,
+                    "super_yi": r0_net,
+                    "large_yi": r1_net,
+                    "main_ratio_pct": ratio_pct,
+                    "close": close_px,
+                    "pct": chg_pct,
+                }
+            )
+        out["days"] = parsed
+        out["sum_main_yi"] = sum(x["main_yi"] for x in parsed)
+        out["sum_super_yi"] = sum(x["super_yi"] for x in parsed)
+    except Exception as exc:
+        log.warning("Sina capital flow fallback failed for %s: %s", c, exc)
+    return out
 
 
 def _secid(code: str) -> str:
@@ -154,7 +216,7 @@ def fetch_stock_fundamentals(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         if hit and now - hit[0] < hit[1]:
             return hit[2]
 
-    global _EM_VAL_COOLDOWN_UNTIL
+    global _EM_VAL_COOLDOWN_UNTIL, _EM_VAL_FAIL_STREAK
     out: dict[str, Any] = {"code": c, "valuation": {}, "quarters": [], "red_flags": []}
     with _CACHE_LOCK:
         val_in_cooldown = now < _EM_VAL_COOLDOWN_UNTIL
@@ -194,10 +256,20 @@ def fetch_stock_fundamentals(code: str, ttl_sec: float = 600.0) -> dict[str, Any
                         "debt_ratio_pct": _safe_num(d.get("f188"), 1.0),
                     }
                     out["valuation"] = val
+                    with _CACHE_LOCK:
+                        _EM_VAL_FAIL_STREAK = 0
             except Exception as exc:
                 with _CACHE_LOCK:
-                    _EM_VAL_COOLDOWN_UNTIL = time.time() + _EM_COOLDOWN_SEC
-                log.warning("Valuation fetch failed for %s: %s; trying Tencent fallback (180s cooldown)", c, exc)
+                    _EM_VAL_FAIL_STREAK += 1
+                    cd_sec = _EM_BACKOFF_STEPS[min(_EM_VAL_FAIL_STREAK - 1, len(_EM_BACKOFF_STEPS) - 1)]
+                    _EM_VAL_COOLDOWN_UNTIL = time.time() + cd_sec
+                log.warning(
+                    "Valuation fetch failed for %s: %s; trying Tencent fallback (%ds backoff, streak=%d)",
+                    c,
+                    exc,
+                    int(cd_sec),
+                    _EM_VAL_FAIL_STREAK,
+                )
                 tx_val = _fetch_tencent_valuation_fallback(c, s)
                 if tx_val:
                     out["valuation"] = tx_val
@@ -262,8 +334,8 @@ def fetch_stock_fundamentals(code: str, ttl_sec: float = 600.0) -> dict[str, Any
 
 
 def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict[str, Any]:
-    """Fetch recent N-day main force / super-large / large order net capital flows."""
-    global _EM_FLOW_COOLDOWN_UNTIL
+    """Fetch recent N-day main force / super-large / large order net capital flows (Eastmoney primary + Sina fallback)."""
+    global _EM_FLOW_COOLDOWN_UNTIL, _EM_FLOW_FAIL_STREAK
     c = normalize_code(code)
     now = time.time()
     cache_key = f"{c}:{days}"
@@ -275,66 +347,86 @@ def fetch_capital_flow(code: str, days: int = 5, ttl_sec: float = 180.0) -> dict
 
     out: dict[str, Any] = {"code": c, "days": [], "sum_main_yi": 0.0, "sum_super_yi": 0.0}
     if flow_in_cooldown:
-        with _CACHE_LOCK:
-            last_good = _FLOW_LAST_GOOD.get(cache_key)
-            if last_good and (now - last_good[0]) < 43200.0 and last_good[1].get("days"):
-                fb = dict(last_good[1])
-                fb["stale_fallback"] = True
-                return fb
-        return out
-
-    try:
-        with build_session() as s:
-            r = request_with_retry(
-                s,
-                "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
-                params={
-                    "secid": _secid(c),
-                    "lmt": max(5, int(days)),
-                    "klt": 101,
-                    "fields1": "f1,f2,f3",
-                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f62,f63",
-                },
-                max_retries=2,
-                timeout=6,
-            ).json()
-        klines = (r.get("data") or {}).get("klines") or []
-        parsed = []
-        for line in klines[-int(days) :]:
-            parts = str(line).split(",")
-            if len(parts) < 10:
-                continue
-            main_yi = float(parts[1]) / 1e8
-            super_yi = float(parts[5]) / 1e8
-            large_yi = float(parts[4]) / 1e8
-            main_pct = float(parts[6])
-            close_px = float(parts[8])
-            chg_pct = float(parts[9])
-            parsed.append(
-                {
-                    "date": parts[0],
-                    "main_yi": main_yi,
-                    "super_yi": super_yi,
-                    "large_yi": large_yi,
-                    "main_ratio_pct": main_pct,
-                    "close": close_px,
-                    "pct": chg_pct,
-                }
+        sina_out = _fetch_sina_capital_flow(c, days=days)
+        if sina_out.get("days"):
+            out = sina_out
+        else:
+            with _CACHE_LOCK:
+                last_good = _FLOW_LAST_GOOD.get(cache_key)
+                if last_good and (now - last_good[0]) < 43200.0 and last_good[1].get("days"):
+                    fb = dict(last_good[1])
+                    fb["stale_fallback"] = True
+                    return fb
+            return out
+    else:
+        try:
+            with build_session() as s:
+                r = request_with_retry(
+                    s,
+                    "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+                    params={
+                        "secid": _secid(c),
+                        "lmt": max(5, int(days)),
+                        "klt": 101,
+                        "fields1": "f1,f2,f3",
+                        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f62,f63",
+                    },
+                    max_retries=2,
+                    timeout=6,
+                ).json()
+            klines = (r.get("data") or {}).get("klines") or []
+            parsed = []
+            for line in klines[-int(days) :]:
+                parts = str(line).split(",")
+                if len(parts) < 10:
+                    continue
+                main_yi = float(parts[1]) / 1e8
+                super_yi = float(parts[5]) / 1e8
+                large_yi = float(parts[4]) / 1e8
+                main_pct = float(parts[6])
+                close_px = float(parts[8])
+                chg_pct = float(parts[9])
+                parsed.append(
+                    {
+                        "date": parts[0],
+                        "main_yi": main_yi,
+                        "super_yi": super_yi,
+                        "large_yi": large_yi,
+                        "main_ratio_pct": main_pct,
+                        "close": close_px,
+                        "pct": chg_pct,
+                    }
+                )
+            out["days"] = parsed
+            out["sum_main_yi"] = sum(x["main_yi"] for x in parsed)
+            out["sum_super_yi"] = sum(x["super_yi"] for x in parsed)
+            if parsed:
+                out["source"] = "eastmoney"
+                with _CACHE_LOCK:
+                    _EM_FLOW_FAIL_STREAK = 0
+        except Exception as exc:
+            with _CACHE_LOCK:
+                _EM_FLOW_FAIL_STREAK += 1
+                cd_sec = _EM_BACKOFF_STEPS[min(_EM_FLOW_FAIL_STREAK - 1, len(_EM_BACKOFF_STEPS) - 1)]
+                _EM_FLOW_COOLDOWN_UNTIL = time.time() + cd_sec
+            log.warning(
+                "Capital flow fetch failed for %s: %s (%ds backoff, streak=%d); trying Sina fallback...",
+                c,
+                exc,
+                int(cd_sec),
+                _EM_FLOW_FAIL_STREAK,
             )
-        out["days"] = parsed
-        out["sum_main_yi"] = sum(x["main_yi"] for x in parsed)
-        out["sum_super_yi"] = sum(x["super_yi"] for x in parsed)
-    except Exception as exc:
-        with _CACHE_LOCK:
-            _EM_FLOW_COOLDOWN_UNTIL = time.time() + _EM_COOLDOWN_SEC
-        log.warning("Capital flow fetch failed for %s: %s (180s cooldown)", c, exc)
-        # Graceful stale-on-error fallback (within 12h) so transient RemoteDisconnected doesn't erase known history!
-        with _CACHE_LOCK:
-            last_good = _FLOW_LAST_GOOD.get(cache_key)
-            if last_good and (now - last_good[0]) < 43200.0 and last_good[1].get("days"):
-                fb = dict(last_good[1])
-                fb["stale_fallback"] = True
-                return fb
+            sina_out = _fetch_sina_capital_flow(c, days=days)
+            if sina_out.get("days"):
+                out = sina_out
+            else:
+                # Graceful stale-on-error fallback (within 12h) so transient disconnect doesn't erase known history!
+                with _CACHE_LOCK:
+                    last_good = _FLOW_LAST_GOOD.get(cache_key)
+                    if last_good and (now - last_good[0]) < 43200.0 and last_good[1].get("days"):
+                        fb = dict(last_good[1])
+                        fb["stale_fallback"] = True
+                        return fb
 
     effective_ttl = ttl_sec if out["days"] else 15.0
     with _CACHE_LOCK:

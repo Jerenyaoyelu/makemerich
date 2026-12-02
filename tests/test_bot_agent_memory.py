@@ -85,12 +85,14 @@ def test_lhb_classifier_and_knowledge_base_and_tool_schemas():
     kb3 = query_stock_knowledge("封单比5%陷阱与潜龙分")
     assert "0.735" in kb3
 
-    assert len(TOOL_SCHEMAS) == 11
+    assert len(TOOL_SCHEMAS) == 13
     names = {t["function"]["name"] for t in TOOL_SCHEMAS}
     assert {
         "get_market_regime_and_breadth",
         "get_action_card",
         "get_reversal_candidates",
+        "get_second_wave_pool",
+        "screen_long_term_stocks",
         "get_stock_xray",
         "compare_stocks",
         "get_stock_fundamentals",
@@ -437,3 +439,107 @@ def test_intraday_freshness_dual_track_and_parquet_guard(tmp_path, monkeypatch):
     assert "intraday_available=false" in flow_out
     assert "不含今日盘中分单" in flow_out
     assert "仅盘后18:00+公布" in flow_out
+
+
+def test_midday_live_snapshot_short_swing_and_feishu_post_parser():
+    """Regression tests for 2026-12-02 audit fixes: midday live snapshot, SHORT_SWING exit, and Feishu post images."""
+    from datetime import datetime
+    from src.bot.feishu_ai_bot import FeishuAIBotRunner
+    from src.bot.quant_tools import _get_live_session_meta, _is_trading_hours
+    from src.strategy.exit_engine import evaluate_live_position_exit
+
+    assert _is_trading_hours(datetime(2026, 12, 2, 11, 42)) is True
+    is_l, st, _, early = _get_live_session_meta(datetime(2026, 12, 2, 11, 42))
+    assert is_l and st == "MIDDAY_BREAK" and not early
+    is_l2, st2, _, early2 = _get_live_session_meta(datetime(2026, 12, 2, 9, 27))
+    assert is_l2 and st2 == "INTRADAY" and early2 is True
+
+    adv = evaluate_live_position_exit(
+        {"code": "601138", "track": "SHORT_SWING", "entry_price": 44.77, "entry_date": "2026-12-02"},
+        {"close_raw": 44.46, "is_limit_up": 0, "is_limit_down": 0},
+    )
+    assert adv.action == "HOLD_SHORT_SWING"
+
+    txt, imgs = FeishuAIBotRunner._extract_post_text_and_images(
+        {
+            "title": "盘口截图",
+            "content": [[{"tag": "text", "text": "看看工业富联"}, {"tag": "img", "image_key": "img_abc"}]],
+        }
+    )
+    assert "看看工业富联" in txt and imgs == ["img_abc"]
+
+    # P1-3 & P2-5: non-dict content, empty zh_cn fallback to en_us, and inline space preservation
+    assert FeishuAIBotRunner._extract_post_text_and_images(None) == ("", [])
+    assert FeishuAIBotRunner._extract_post_text_and_images(["bad"]) == ("", [])
+    txt2, imgs2 = FeishuAIBotRunner._extract_post_text_and_images(
+        {
+            "zh_cn": {},
+            "en_us": {
+                "title": "Check",
+                "content": [[{"tag": "text", "text": "PE "}, {"tag": "text", "text": "15.2"}, {"tag": "img", "image_key": "k2"}]],
+            },
+        }
+    )
+    assert "PE 15.2" in txt2 and imgs2 == ["k2"]
+
+    # P2-2: sender-isolated image cache & consume-once semantics
+    FeishuAIBotRunner._cache_recent_image("chat_test", "user_A", "m1", "k_a1")
+    FeishuAIBotRunner._cache_recent_image("chat_test", "user_B", "m2", "k_b1")
+    assert FeishuAIBotRunner._pop_recent_images("chat_test", "user_A") == [("m1", "k_a1")]
+    assert FeishuAIBotRunner._pop_recent_images("chat_test", "user_A") == []  # consumed once!
+    assert FeishuAIBotRunner._pop_recent_images("chat_test", "user_B") == [("m2", "k_b1")]
+
+
+def test_p1_second_wave_auction_guard_and_nan_safety(monkeypatch):
+    """Regression tests for P1-1 (09:26 call auction must NOT false-trigger READY_WATCH) & P1-2 (NaN safety)."""
+    from datetime import datetime
+    import numpy as np
+    import pandas as pd
+    from src.strategy import second_wave as sw
+
+    dates = ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"]
+    bars = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "name": ["测试妖股"] * 7,
+            "open_raw": [10, 11, 12, 13, 13.5, 13.0, 13.2],
+            "high_raw": [11, 12.1, 13.3, 14.6, 14.2, 13.6, 13.8],
+            "low_raw": [9.8, 10.9, 11.9, 12.9, 12.8, 12.5, 12.9],
+            "close_raw": [11.0, 12.1, 13.31, 14.64, 13.2, 13.0, 13.5],
+            "adj_factor": [1.0, 1.0, np.nan, 1.0, 1.0, 1.0, 1.0],
+            "amount": [5e8, 6e8, 8e8, 30e8, 28e8, 25e8, 24e8],
+            "turnover": [10.0] * 7,
+            "is_limit_up": [1, 1, 1, 1, 0, np.nan, 0],
+            "streak_days": [1, 2, 3, 4, 0, np.nan, 0],
+            "industry": ["电子"] * 7,
+        }
+    )
+
+    class _FakeWH:
+        def has_table(self, name):
+            return name == "daily_bars"
+
+        def query(self, sql, params=None):
+            return bars.copy()
+
+    class _FakeOps:
+        def list_watchlist(self):
+            return pd.DataFrame([{"code": "002242", "name": "测试妖股", "bucket": "SHORT", "note": "轨四二波池"}])
+
+    import src.collectors.auction_quote as aq
+
+    monkeypatch.setattr(
+        aq,
+        "fetch_auction_batch",
+        lambda codes: pd.DataFrame([{"code": "002242", "last_px": 13.7, "pre_close": 13.5, "auc_amt_yi": 0.45}]),
+    )
+    items = sw.evaluate_second_wave_pool(
+        ops=_FakeOps(),
+        wh=_FakeWH(),
+        include_live_quotes=True,
+        auto_discover=False,
+        now=datetime(2026, 12, 3, 9, 26),
+    )
+    assert len(items) == 1
+    assert items[0]["stage_code"] == "WINDOW_WAIT"
+    assert items[0]["shrink_pct"] > 50.0  # uses prior-day full turnover (24/30=80%), NOT 0.45/30=1.5%!
