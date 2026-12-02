@@ -591,6 +591,7 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         "eps": None,
         "cash_to_profit_ratio": None,
         "debt_ratio_pct": None,
+        "net_margin_pct": None,
         "rev_4q_all_positive": None,
         "goodwill_yi": None,
         "goodwill_equity_pct": None,
@@ -615,11 +616,13 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         ocf_ps = _safe_num(r0.get("MGJYXJJE"), 1.0)
         eps = _safe_num(r0.get("EPSJB"), 1.0)
         debt = _safe_num(r0.get("ZCFZL"), 1.0)
+        net_m = _safe_num(r0.get("XSJLL"), 1.0)
         out["koufei_profit_yi"] = round(kf, 2) if kf is not None else None
         out["koufei_yoy_pct"] = round(kf_yoy, 1) if kf_yoy is not None else None
         out["ocf_per_share"] = round(ocf_ps, 3) if ocf_ps is not None else None
         out["eps"] = round(eps, 3) if eps is not None else None
         out["debt_ratio_pct"] = round(debt, 1) if debt is not None else None
+        out["net_margin_pct"] = round(net_m, 1) if net_m is not None else None
 
         if parent_np is not None and parent_np > 0 and kf is not None:
             non_rec = ((parent_np - kf) / parent_np) * 100.0
@@ -631,10 +634,15 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         if ocf_ps is not None and eps is not None and eps > 0:
             c2p = ocf_ps / eps
             out["cash_to_profit_ratio"] = round(c2p, 2)
-            if c2p < 0.5:
+            if c2p < 0.0:
+                flags.append(f"🚨经营现金流为负(净现比{c2p:.2f}，纸面利润无现金支撑)")
+            elif c2p < 0.5:
                 flags.append(f"⚠️净现比偏低({c2p:.2f}，经营现金流未充分覆盖利润)")
-        if debt is not None and debt >= 75.0:
-            flags.append(f"⚠️资产负债率偏高({debt:.1f}%)")
+        if debt is not None:
+            if debt >= 80.0:
+                flags.append(f"🚨资产负债率极高({debt:.1f}%)")
+            elif debt >= 75.0:
+                flags.append(f"⚠️资产负债率偏高({debt:.1f}%)")
 
         rev_yoy_list = [_safe_num(r.get("TOTALOPERATEREVETZ"), 1.0) for r in fin_rows[:4]]
         valid_revs = [v for v in rev_yoy_list if v is not None]
@@ -666,7 +674,7 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         if pr is not None and pr >= 25.0:
             flags.append(f"🚨股权质押比例较高({pr:.1f}%，截至{pd_s})")
 
-    # 4. Upcoming 90-day restricted share unlocks
+    # 4. Upcoming 90-day restricted share unlocks (LIFT_MARKET_CAP is in 万元 -> /1e4 = 亿元; FREE_RATIO is decimal ratio of tradable shares!)
     today_dt = datetime.now()
     today_s = today_dt.strftime("%Y-%m-%d")
     horizon_s = (today_dt + timedelta(days=90)).strftime("%Y-%m-%d")
@@ -674,13 +682,32 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
     for ur in unl_rows:
         fd = str(ur.get("FREE_DATE") or "")[:10]
         if today_s <= fd <= horizon_s:
+            # Prefer TOTAL_RATIO (ratio to total shares); otherwise FREE_RATIO (decimal ratio to tradable shares, e.g. 2.5086 = 250.9%!)
+            tr = _safe_num(ur.get("TOTAL_RATIO"), 1.0)
             fr = _safe_num(ur.get("FREE_RATIO"), 1.0)
-            # Eastmoney FREE_RATIO can be decimal (0.05 = 5%) or percentage depending on table
-            fr_pct = (fr * 100.0) if (fr is not None and fr <= 1.0) else (fr or 0.0)
-            mc_yi = _safe_num(ur.get("LIFT_MARKET_CAP"), 1e8)
-            upcoming.append({"free_date": fd, "free_ratio_pct": round(fr_pct, 2), "market_cap_yi": round(mc_yi, 2) if mc_yi else None})
-            if fr_pct >= 5.0:
-                flags.append(f"🚨未来90天大额解禁({fd}解禁占总股本{fr_pct:.1f}%)")
+            if tr is not None:
+                ratio_pct = tr * 100.0
+                ratio_scope = "占总股本"
+            elif fr is not None:
+                ratio_pct = fr * 100.0
+                ratio_scope = "占解禁前流通盘"
+            else:
+                ratio_pct = 0.0
+                ratio_scope = "占比"
+            # Eastmoney RPT_LIFT_STAGE LIFT_MARKET_CAP is in 万元 (e.g. 375700 = 37.57亿)
+            raw_mc = _safe_num(ur.get("LIFT_MARKET_CAP"), 1.0)
+            mc_yi = (raw_mc / 1e4) if (raw_mc is not None and raw_mc > 0) else None
+            upcoming.append(
+                {
+                    "free_date": fd,
+                    "free_ratio_pct": round(ratio_pct, 2),
+                    "ratio_scope": ratio_scope,
+                    "market_cap_yi": round(mc_yi, 2) if mc_yi else None,
+                }
+            )
+            if ratio_pct >= 5.0 or (mc_yi is not None and mc_yi >= 10.0):
+                mc_s = f"/{mc_yi:.1f}亿" if mc_yi else ""
+                flags.append(f"🚨未来90天大额解禁({fd}解禁{ratio_scope}{ratio_pct:.1f}%{mc_s})")
     out["upcoming_unlocks"] = upcoming
 
     # 5. Latest shareholder count change

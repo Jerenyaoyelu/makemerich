@@ -110,8 +110,13 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
         dash_url = os.getenv("MAKEMERICH_DASHBOARD_URL", "").strip()
         sw_lines: list[str] = []
         try:
-            from src.strategy.second_wave import evaluate_second_wave_pool, format_second_wave_markdown_lines
+            from src.strategy.second_wave import (
+                evaluate_second_wave_pool,
+                format_second_wave_markdown_lines,
+                sync_second_wave_price_alerts,
+            )
 
+            sync_second_wave_price_alerts(ops=ops, wh=wh)
             sw_items = evaluate_second_wave_pool(ops=ops, wh=wh, include_live_quotes=False, auto_discover=True)
             sw_lines = format_second_wave_markdown_lines(sw_items, compact=True)
         except Exception as exc:

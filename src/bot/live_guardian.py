@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 
 from src.collectors.auction_quote import fetch_auction_batch
+from src.infra.config import load_settings
 from src.infra.http_client import build_session
 from src.infra.logger import get_logger
 from src.infra.notifier import send_feishu_card
@@ -138,6 +139,63 @@ def estimate_intraday_volume_projection(cur_amt_yi: float, now: datetime | None 
         elapsed = 240
     frac = max(0.08, _u_curve_fraction(elapsed))
     return round(cur_amt_yi / frac, 2), elapsed
+
+
+def compute_account_cash_summary(ops: OpsDB | None = None) -> dict[str, Any]:
+    """Single source of truth for real-account cash & in-flight short-budget accounting (strictly excludes SIM_SHORT!)."""
+    ops = ops or OpsDB()
+    cfg_risk = load_settings().get("risk") or {}
+    total_yuan = float(cfg_risk.get("account_total_yuan", 25000))
+    open_df = ops.query_df("SELECT track, account_type, shares, entry_price, pos_pct FROM positions WHERE status = 'OPEN'")
+    long_yuan = 0.0
+    short_yuan = 0.0
+    if not open_df.empty:
+        for _, pr in open_df.iterrows():
+            acc = str(pr.get("account_type") or pr.get("track") or "")
+            tr = str(pr.get("track") or "")
+            if acc == "SIM_SHORT":
+                continue
+            sh = int(pr.get("shares") or 0)
+            ep = float(pr.get("entry_price") or 0.0)
+            cost_yuan = (sh * ep) if (sh > 0 and ep > 0) else (total_yuan * float(pr.get("pos_pct") or 0.0))
+            if acc == "LONG_CORE" or tr == "LONG_CORE":
+                long_yuan += cost_yuan
+            else:
+                short_yuan += cost_yuan
+    used_yuan = long_yuan + short_yuan
+    avail_cash_yuan = max(0.0, total_yuan - used_yuan)
+
+    # Read latest market regime short-term total cap (e.g. S1_ICE_SWITCH -> 0.25)
+    regime_state = "UNKNOWN"
+    regime_t1_cap = float(cfg_risk.get("track1_default_cap", 0.25))
+    try:
+        reg_df = ops.query_df("SELECT state, track1_cap FROM regime_history ORDER BY trade_date DESC LIMIT 1")
+        if not reg_df.empty:
+            regime_state = str(reg_df["state"].iloc[0] or "UNKNOWN")
+            if pd.notna(reg_df["track1_cap"].iloc[0]):
+                regime_t1_cap = float(reg_df["track1_cap"].iloc[0])
+    except Exception:
+        pass
+
+    regime_short_cap_yuan = max(0.0, total_yuan * regime_t1_cap)
+    remaining_short_budget_yuan = min(avail_cash_yuan, max(0.0, regime_short_cap_yuan - short_yuan))
+    released_short_budget_yuan = min(avail_cash_yuan + short_yuan, regime_short_cap_yuan)
+
+    return {
+        "total_yuan": total_yuan,
+        "long_yuan": long_yuan,
+        "short_yuan": short_yuan,
+        "used_yuan": used_yuan,
+        "avail_cash_yuan": avail_cash_yuan,
+        "long_pct": (long_yuan / total_yuan) if total_yuan > 0 else 0.0,
+        "short_pct": (short_yuan / total_yuan) if total_yuan > 0 else 0.0,
+        "cash_pct": (avail_cash_yuan / total_yuan) if total_yuan > 0 else 0.0,
+        "regime_state": regime_state,
+        "regime_t1_cap": regime_t1_cap,
+        "regime_short_cap_yuan": regime_short_cap_yuan,
+        "remaining_short_budget_yuan": remaining_short_budget_yuan,
+        "released_short_budget_yuan": released_short_budget_yuan,
+    }
 
 
 def build_holdings_brief_markdown(
@@ -297,9 +355,27 @@ def build_holdings_brief_markdown(
             f"- **今日操作建议**：{cue}"
         )
         if rnote:
-            lines.append(f"- **已定纪律备注**：{rnote[:180]}")
+            lines.append(f"- **已定纪律备注**：{rnote[:400]}")
         if alert_notes:
             lines.append("- **已设监控价位**：" + " ｜ ".join(alert_notes[:5]))
+
+    # Unified single-source-of-truth cash & in-flight short-budget accounting footer!
+    try:
+        ci = compute_account_cash_summary(ops)
+        rem_s = ci["remaining_short_budget_yuan"]
+        rel_s = ci["released_short_budget_yuan"]
+        cap_s = ci["regime_short_cap_yuan"]
+        fee_warn = "（⚠️<2,000元单笔佣金门槛，现有短线平仓前暂不宜新开短线仓）" if 0 < rem_s < 2000 else ""
+        lines.append("\n---")
+        lines.append(
+            f"💰 **资金池与短线剩余额度（统一核算口径）**\n"
+            f"- 总资产 `{ci['total_yuan']:.0f}` 元 ｜ 长线底仓已用 `{ci['long_yuan']:.0f}` 元（`{ci['long_pct']*100:.1f}%`） ｜ 实盘短线已用 `{ci['short_yuan']:.0f}` 元（`{ci['short_pct']*100:.1f}%`） ｜ **真实可用现金 `{ci['avail_cash_yuan']:.0f}` 元（`{ci['cash_pct']*100:.1f}%`）**\n"
+            f"- 当前情绪 `{ci['regime_state']}` 短线总上限 `{ci['regime_t1_cap']*100:.0f}%`（`{cap_s:.0f}` 元）："
+            f"继续持有现有短线时**剩余可新开短线预算仅 `{rem_s:.0f}` 元**{fee_warn}；"
+            f"若现有短线止损/平仓释放后，短线可开额度恢复至 **`{rel_s:.0f}` 元**。（*注：卖出/止损现有持仓属回笼现金，不占用可用资金*）"
+        )
+    except Exception as exc:
+        log.warning("Cash summary footer skipped in holdings brief: %s", exc)
 
     # Append Track-4 (Monster Stock Second-Wave) compact status to every scheduled holdings card!
     if stage in ("OPEN_AUCTION", "MIDDAY", "PRE_CLOSE"):

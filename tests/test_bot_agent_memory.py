@@ -580,3 +580,111 @@ def test_cyq_chip_distribution_and_track5_exit_and_buy_critic_trigger():
 
     assert _BUY_DECISION_RE.search("拓维信息明天能不能买一手？") is not None
     assert _BUY_DECISION_RE.search("帮我看看今天大盘情绪") is None
+
+
+def test_uat_p0_p1_p2_regression_suite(tmp_path, monkeypatch):
+    """Comprehensive regression tests for all 5 P0 + 4 P1 + 1 P2 fixes from the 5+1 multi-persona UAT."""
+    from datetime import datetime
+    import pandas as pd
+
+    from src.bot.feishu_ai_bot import _BUY_DECISION_RE, route_and_answer
+    from src.bot.live_guardian import compute_account_cash_summary
+    from src.bot.quant_tools import get_non_mainboard_warning
+    from src.infra.storage import OpsDB
+    from src.strategy.market_screener import build_safe_industry_mask
+    from src.strategy import second_wave as sw
+
+    # 1) P0-1: second_wave must exclude limit-down lockup crash from healthy shrink AND veto negative announcements
+    dates = ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"]
+    crash_bars = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "name": ["克来测试"] * 8,
+            "board": ["sh_main"] * 8,
+            "open_raw": [10, 11, 12, 13, 14.5, 13.0, 11.7, 12.2],
+            "high_raw": [11, 12.1, 13.3, 14.6, 15.0, 13.1, 11.9, 13.4],
+            "low_raw": [9.8, 10.9, 11.9, 12.9, 13.2, 11.88, 11.5, 12.0],
+            "close_raw": [11.0, 12.1, 13.31, 14.64, 13.20, 11.88, 11.80, 13.05],
+            "adj_factor": [1.0] * 8,
+            "pct": [10.0, 10.0, 10.0, 10.0, -9.84, -10.00, -0.67, 10.59],
+            "amount": [5e8, 6e8, 8e8, 20e8, 18e8, 1.5e8, 12e8, 22e8],  # T+2 limit-down 1.5e8 is FAKE shrink!
+            "turnover": [10.0] * 8,
+            "is_limit_up": [1, 1, 1, 1, 0, 0, 0, 0],
+            "streak_days": [1, 2, 3, 4, 0, 0, 0, 0],
+            "industry": ["专用设备"] * 8,
+        }
+    )
+
+    class _FakeWHCrash:
+        def has_table(self, name):
+            return name in ("daily_bars", "announcements")
+
+        def query(self, sql, params=None):
+            if "FROM announcements" in sql:
+                return pd.DataFrame([{"code": "603960", "publish_ts": "2026-11-26 18:00:00", "title": "关于股票交易异常波动的监管工作函"}])
+            if "GROUP BY industry" in sql:
+                return pd.DataFrame([{"industry": "专用设备", "cnt": 3}])
+            return crash_bars.copy()
+
+    class _FakeOpsCrash:
+        def list_watchlist(self):
+            return pd.DataFrame([{"code": "603960", "name": "克来测试", "bucket": "SHORT", "note": "轨四二波池"}])
+
+    res_veto = sw.evaluate_second_wave_pool(
+        ops=_FakeOpsCrash(),
+        wh=_FakeWHCrash(),
+        include_live_quotes=False,
+        auto_discover=False,
+        now=datetime(2026, 12, 2, 20, 0),
+    )
+    assert len(res_veto) == 1
+    assert res_veto[0]["stage_code"] == "VETOED"  # Negative regulatory inquiry vetoes immediately!
+    assert res_veto[0]["min_recent_shrink_pct"] >= 50.0  # Limit-down 1.5e8 MUST NOT count as 7.5% shrink!
+
+    # 2) P1-1: build_safe_industry_mask handles multi-industry OR delimiters, L1 aliases, and regex metacharacters
+    s_ind = pd.Series(["通信设备", "通信服务", "半导体", "消费电子", "航运港口", "商业银行"])
+    m_multi = build_safe_industry_mask(s_ind, "通信或电子")
+    assert list(m_multi) == [True, True, True, True, False, False]
+    m_meta = build_safe_industry_mask(s_ind, "C++(test)[bad")
+    assert int(m_meta.sum()) == 0  # Zero crash on invalid regex chars!
+
+    # 3) P0-5: Unified cash & in-flight remaining short-term budget accounting
+    ops_tmp = OpsDB(tmp_path / "ops_budget.db")
+    ops_tmp.execute(
+        "INSERT INTO positions (code, name, track, account_type, entry_date, entry_price, shares, pos_pct, status, updated_at) "
+        "VALUES ('000063', '中兴通讯', 'LONG_CORE', 'LONG_CORE', '2026-11-20', 28.64, 400, 0.44, 'OPEN', '2026-12-02 10:00:00')"
+    )
+    ops_tmp.execute(
+        "INSERT INTO positions (code, name, track, account_type, entry_date, entry_price, shares, pos_pct, status, updated_at) "
+        "VALUES ('601138', '工业富联', 'SHORT_SWING', 'LIVE_SHORT', '2026-12-02', 44.77, 100, 0.18, 'OPEN', '2026-12-02 10:00:00')"
+    )
+    ops_tmp.execute(
+        "INSERT INTO regime_history (trade_date, state, track1_cap, track2_cap) VALUES ('2026-12-02', 'S1_ICE_SWITCH', 0.25, 0.20)"
+    )
+    ci = compute_account_cash_summary(ops_tmp)
+    assert round(ci["avail_cash_yuan"]) == 9067
+    assert round(ci["remaining_short_budget_yuan"]) == 1773
+    assert round(ci["released_short_budget_yuan"]) == 6250
+
+    # 4) P0-4: Broadened _BUY_DECISION_RE catches previously missed buy/add-on/screen phrasings
+    for phrase in [
+        "这票能直接买吗",
+        "工业富联低开43.70能不能补一手做T",
+        "全市场帮我扫启动票",
+        "九阳股份明天抢跑赌二波",
+        "中兴通讯适合长线底仓加仓吗",
+    ]:
+        assert _BUY_DECISION_RE.search(phrase) is not None, f"Failed to match: {phrase}"
+
+    # 5) P1-3: Non-Main-Board (300/688/BSE) hard permission intercept fires instantly without LLM
+    assert "创业板" in get_non_mainboard_warning("300308")
+    assert "科创板" in get_non_mainboard_warning("688981")
+    assert get_non_mainboard_warning("000063") == ""
+    monkeypatch.setattr("src.bot.feishu_ai_bot.resolve_stock_code_from_text", lambda t: ("300308", False))
+    title, md = route_and_answer(
+        "300308 中际旭创明天能直接买一手吗？",
+        persist_history=False,
+        run_bg_memory=False,
+    )
+    assert "权限硬拦截" in title
+    assert "❌" in md and "创业板" in md

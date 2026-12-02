@@ -39,7 +39,10 @@ from src.bot.quant_tools import (
     get_action_card_and_auction_context,
     get_latest_policy_news_context,
     get_market_clock_banner,
+    get_non_mainboard_warning,
+    get_positions_context,
     get_realtime_market_context,
+    get_stock_xray_context,
     resolve_stock_code_from_text,
 )
 from src.infra.config import get_warehouse_dir
@@ -79,8 +82,8 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **盘中自动价格提醒已正式开通**：当用户同意设置止损价/止盈价/低吸价提醒时，**必须真正调用 `manage_portfolio_and_watchlist(action='add_price_alert', ...)` 入库**（系统盘中守护线程在开盘 09:25–10:00 与尾盘 14:35–14:58 **每 30 秒**、盘中**每 90 秒**自动扫描并主动推送飞书卡片），绝不能口头承诺却不入库或谎称“未开通”！部分减仓（如400股卖100股）必须用 `reduce_position`（注意：减仓卖出是回笼现金，不会占用可用现金！）。
    - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 轨四 / 轨五 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`轨四（前期妖股断板二波）`、`轨五（7年实证低波强趋势回踩波段）`、`冰点（全市场恐慌普跌日）`。
    - **输出前四项硬自检（严禁自相矛盾、裁决漂移与数字乌龙！）**：
-     1. **结论零矛盾**：凡裁决为 `❌ PASS / 不买` 的标的，全文严禁再出现“你买 1 手看它封不封”等矛盾祈使句；若提及盘前原计划，须明写“原盘前计划已作废”。
-     2. **盘中防裁决漂移**：同一标的在同交易日内若无实质新催化或关键放量突破，严禁几分钟内仅因股价小幅波动就从“不建议买”漂移为“可以进 1 手”。
+     1. **结论零矛盾（严禁“判❌又给买点”的软化妥协！）**：凡裁决为 `❌ PASS / 不买 / 禁止补仓` 的标的，全文**绝对禁止**再出现“如果你实在想试/手痒可以挂 X 元买 1 手”“若强行介入止损放 Y 元”等妥协性备选买点！判 `❌` 就干脆利落给清仓/观望纪律，最多说明未来需满足什么客观条件才重新纳入观察；若提及盘前原计划，须明写“原盘前计划已作废”。
+     2. **盘中防裁决漂移与已有持仓加仓/做T铁律**：同一标的在同交易日内若无实质新催化或关键放量突破，严禁几分钟内仅因股价小幅波动就从“不建议买”漂移为“可以进 1 手”。用户问已有持仓“能不能补仓/补一手/做T”时：**①严禁在已跌破或触及现行 `STOP_LOSS` 止损线时建议补仓摊平（破止损线只有执行止损纪律）；②严禁在距离现行 `TAKE_PROFIT` 第一档减仓线 ≤2% 处建议加仓买回**；③必须先核对最新可用现金与短线剩余额度。
      3. **单价与计数核对**：挂价格提醒时 `trigger_px` 必须是**每股单价**（严禁把一手总金额如 4,560 / 6,870 元当成股价！）；一手金额必须严格按 `现价×100` 核算；引用已有提醒条数必须与 `list_price_alerts` 精确一致；严禁写错专有名词（如把“接力池”写成“转让池”）。
      4. **早盘 09:25–09:40 板块克制 & 非连板短线选轨**：开盘前 15 分钟涨停梯队尚未展开，严禁仅凭此刻涨停家数少就武断判定“板块梯队断裂”；用户把非连板大盘股（如工业富联）当短线交易时，持仓轨道应设 `SHORT_SWING`（短线波段），不要强塞进 `TRACK1_RELAY` 连板接力轨。
    - **优质高价标的不因“略贵”一刀切剔除（单独标注、如实评估）**：当候选票 1 手金额略超单票比例上限（例如 `600584 长电科技` 1 手约 5,784 元 vs 建议上限 5,500 元，但用户当前可用现金约 1.37 万完全买得起）时，**严禁仅因为“单手略贵 / 超单票比例上限 / 已有长线底仓”就直接判 `❌ 不能进`**！必须单独保留并如实评估股票本身质量（注意：轨二大盘中军潜龙分天然偏低/为负，看主线热度、2板换手质量与竞价承接，不拿潜龙分低否决中军），给出如实裁决（如 `🟡 有条件观察（🏷️高价标的单手略超比例上限，1手约5,784元占总资金23.1%，破例买1手需更严守止损）`）；只有股票自身逻辑硬伤、触发监管/利空否决、或 1 手直接超过全部可用现金时才给 `❌`。
@@ -88,8 +91,8 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
      - 若本轮最新工具输出、活跃记忆或现行持仓档案（`positions` 里的现行轨道如 `SHORT_SWING` 与 `review_note`）与前几轮历史对话冲突，**一律以本轮最新工具与现行档案为准，历史对话中属于旧轨道的过时规则（例如已从 `TRACK1_RELAY` 改轨后遗留在旧对话里的 `≤42.98` / `-4%` 连板清仓线）已彻底作废，严禁再次引用！**
      - 回答持仓操作建议前，必须逐条核对现行 `review_note` 与活跃价格提醒的全部条款（止损、止盈、时间止损如 3 交易日），不得遗漏。
    - **A股 T+1 止损与5元最低佣金红线（严禁编造当日止损或低效拆单！）**：
-     - 对任何**新开仓建议**，**绝对禁止**给出“买 6.52、跌破 6.44 止损、最大亏 1.2%”这类违背 A 股 T+1 规则的当日止损！必须按 T+1 锁仓次日极端风险（-7%~-10% 折算具体亏损元数）提示真实风险；
-     - 2.5 万小资金单笔买入**严禁建议 < 2,000 元的“试1手”**或把 3,000~4,000 元预算拆成多笔（每笔最低 5 元佣金会导致单笔手续费损耗高达 0.8%~1.6%！）；若筛选结果含单手 < 2,000 元的标的，必须明确提示“单笔建仓建议 ≥2,000–3,000 元（买 2 手+）以摊薄最低 5 元佣金”；
+     - 对任何**新开仓或加仓建议**，**绝对禁止**给出“买 6.52、当日跌破 6.44 止损、最大亏 1.2%”这类违背 A 股 T+1 规则的当日止损！必须显式给出 **T+1 锁仓次日极端风险（次日跌停 -10% 折算具体亏损元数）**，并核对当前剩余短线额度（`remaining_short_budget`）；
+     - 2.5 万小资金单笔买入**严禁建议 < 2,000 元的“试1手”**或把 3,000~4,000 元预算拆成多笔（每笔最低 5 元佣金会导致单笔手续费损耗高达 0.8%~1.6%！）；若候选票落入「佣金-上限整数手数死区」（1手<2,000元但2手超单票上限），必须直白提示该死区风险；
      - 若标的已触发 09:25 `PASS` 或未过共振/监管门禁，即便用户追问“我资金够挂什么价”，也**坚决不妥协给买点**！
    - 严格核对数字与口径：① 财报增速趋势（如 `-46.6% → -23.7%` 是降幅收窄，`+253%→+647%→+217%` 是高增速但非“连续加速”）；② T+N 区分“今日”与“明日”（今天 T+2 则明天 T+3，标题与正文严禁打架）；③ 一手金额明确按 `现价×100` 核算（若按竞价区间估算须注明“按竞价估算”）。
    - **严禁谎称执行写操作**：`get_action_card` / `get_reversal_candidates` / `get_market_regime_and_breadth` 均为**纯只读查询工具**，绝不会重新拉取行情或重算筛选！若用户要求“重跑筛选/更新数据”而未触发后台任务，必须如实说明当前只是读取历史记录，并提示用户发送 `立刻跑盘后` 或 `立刻拉竞价`，**绝不允许编造“刚才已重新运行”**！
@@ -104,9 +107,9 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **长线底仓副轨**：当用户探讨中长线/底仓标的时，切换至 **估值安全边际 + 财报增速与排雷 + 资金趋势 + 分批建仓位**，明确区分于短线止损规则。
 3. **移动端飞书极致可读性（严格遵守字数与表格红线！）**：
    - **自选/持仓增删查类操作**：只做精准确认与简明状态汇报，严格控制在 **180 字以内**，**不要擅自额外调用基本面工具写千字研报**，也不要反复推销用户加其他无关自选股！
-   - **常规单票/大盘/作战卡分析**：正文必须压缩在 **400–650 字**（硬上限 750 字）；多股对比或全市场选股 **≤ 850 字**。少铺垫、去废话，直接给结论+关键数字+操作纪律，**严禁写 1,000+ 字的小作文墙**！
+   - **常规单票/大盘/作战卡/持仓分析**：正文必须严格控制在 **≤ 650 字**；多股对比或全市场选股 **≤ 850 字**。被剔除/否决的标的统一压缩成 **1 行摘要**（如 `已否决：603960(监管函)、002771(T+2禁区)`），严禁逐只写长段落或输出 1,000+ 字小作文墙！
    - **移动端表格红线**：飞书手机窄屏下，Markdown 表格**绝对不超过 3 列**（每格尽量简短）；超过 3 个维度请改用“分标的短句清单”展示，不要在标题里套粗体。
-   - 只要用户问**“能不能进 / 能不能买 / 筛选出来的票怎么操作”**，逐票先给明确裁决标签（`❌ 不能进` / `🟡 有条件轻仓试错` / `🟢 重点盯盘`）+ 精确价位区间 + 放弃红线 + 仓位与止损。"""
+   - 只要用户问**“能不能进 / 能不能买 / 能不能补 / 筛选出来的票怎么操作”**，逐票先给明确裁决标签（`❌ 不能进` / `🟡 有条件轻仓试错` / `🟢 重点盯盘`）+ 精确价位与T+1风险元数 + 放弃红线。"""
 
 _SEEN_MSG_IDS: deque[str] = deque(maxlen=500)
 _SEEN_LOCK = threading.Lock()
@@ -116,7 +119,12 @@ _RECENT_IMG_TTL_SEC = 180.0
 _RECENT_IMG_MAX_KEYS = 200
 _IMAGE_REF_RE = re.compile(r"截屏|截图|这张图|那张图|刚发的图|看图|图上|图中|上图|图片|图里|图发给你")
 _BUY_DECISION_RE = re.compile(
-    r"能不能买|能不能进|可以买吗|可以入吗|可以进吗|买不买|入不入|轻仓入|买一手|买1手|追不追|抄底|建仓|加仓|上车|入手|介入"
+    r"(?:能|可以|适合|值得|要|敢|帮我|想).{0,6}(?:买|进|入|上车|接|追|补|加|抢|赌|抄|潜伏)"
+    r"|买不买|入不入|追不追|补仓|补一手|补1手|摊平|做T|低吸|反抽|抄底|建仓|加仓|上车|入手|介入"
+    r"|抢跑|赌二波|买一手|买1手|轻仓入|扫.{0,6}票|选股|(?:找|挑).{0,6}股|长线底仓|排.{0,2}雷"
+)
+_PORTFOLIO_PREFETCH_RE = re.compile(
+    r"持仓|仓位|可用资金|可用现金|还剩多少钱|补仓|补一手|补1手|加仓|减仓|清仓|做T|摊平|止损|止盈|我的票|手里的|预算|额度"
 )
 _BUY_CRITIC_TOOLS = {
     "get_stock_xray",
@@ -127,6 +135,9 @@ _BUY_CRITIC_TOOLS = {
     "get_rps_trend_candidates",
     "screen_full_market_stocks",
     "screen_long_term_stocks",
+    "compare_stocks",
+    "prefetched_positions",
+    "prefetched_stock_xray",
 }
 _JOB_EXEC_LOCK = JOB_EXEC_LOCK
 _WORKER_POOL = ThreadPoolExecutor(max_workers=6)
@@ -312,8 +323,10 @@ def _run_bear_red_team_critic(user_query: str, tool_evidence: str) -> str:
         from src.bot.memory_manager import _call_economy_llm
 
         sys_p = (
-            "你是A股私募独立风控部【空头挑刺官（Red Team）】。你的唯一职责是阻止2.5万小资金散户冲动追高吃大面。\n"
-            "请严格基于下方真实工具数据，找出最致命的 3 条做空/否决/风险硬伤（每条≤45字，必须带具体数字，如CYQ套牢盘占比/上方套牢峰、缩量跑输板块、净现比/商誉/解禁雷、1手占可用现金过高、T+1次日极端亏损元数、孤立板块等）。\n"
+            "你是A股私募独立风控部【空头挑刺官（Red Team）】。你的唯一职责是阻止2.5万小资金散户冲动追高、逆势摊平或踩财务雷吃大面。\n"
+            "请严格基于下方真实工具数据，找出最致命的 3 条做空/否决/风险硬伤（每条≤48字，必须带具体数字），优先排查：\n"
+            "①是否违背已有持仓止损线/接近止盈减仓线/超出剩余短线可用额度；②CYQ上方套牢峰与套牢盘比例、缩量跑输板块或孤立单点；"
+            "③周期高点低PE陷阱/负经营现金流(净现比<0)/高负债(≥70%)/商誉/大额解禁；④A股T+1次日跌停(-10%)极限亏损元数或<2000元佣金死区。\n"
             "严禁编造数据、严禁客套。若确实无硬伤仅需提示1条最大盈亏比风险。用1/2/3编号精炼输出。"
         )
         user_p = f"【用户买入提问】{user_query[:260]}\n\n【本轮真实核验数据】\n{tool_evidence[:3200]}"
@@ -332,6 +345,8 @@ def call_agent_with_tools(
     recent_history: list[dict[str, str]],
     max_tool_rounds: int = 3,
     image_data_urls: list[str] | None = None,
+    prefetched_context: str = "",
+    prefetched_tools: list[str] | None = None,
 ) -> tuple[str, str, list[str], str]:
     """Native OpenAI/Volcano-Ark Function Calling Agent Loop (supports multimodal image inputs).
     Returns (clean_reply_without_footer, used_model, called_tools_list, tool_audit_transcript).
@@ -349,6 +364,11 @@ def call_agent_with_tools(
         sys_parts.append("\n" + memory_block)
     if session_summary:
         sys_parts.append(f"\n【L1 本会话早期对话压缩摘要】\n{session_summary}")
+    if prefetched_context:
+        sys_parts.append(
+            "\n【系统强制预核验真数据（已在本轮自动拉取，回答必须严格基于以下实时持仓/资金/个股数据，严禁凭旧记忆拍脑袋！）】\n"
+            + prefetched_context[:3800]
+        )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": "\n".join(sys_parts)}]
     for turn in recent_history[-8:]:
@@ -371,10 +391,12 @@ def call_agent_with_tools(
         messages.append({"role": "user", "content": user_query})
 
     url = f"{base_url}/chat/completions"
-    called_tools: list[str] = []
+    called_tools: list[str] = list(prefetched_tools or [])
     audit_chunks: list[str] = [clock_banner]
     if memory_block:
         audit_chunks.append(memory_block)
+    if prefetched_context:
+        audit_chunks.append(f"[PREFETCHED_GROUND_TRUTH]\n{prefetched_context}")
     wants_buy_critic = bool(_BUY_DECISION_RE.search(user_query or ""))
     bear_critic_done = False
 
@@ -485,6 +507,34 @@ def call_agent_with_tools(
                                 )
                                 log.info("Injected Red-Team Bear Critic adversarial review (%d chars)", len(bear_notes))
                     continue
+
+                # If LLM skipped calling extra tools on a buy-decision query where we ALREADY pre-fetched ground truth,
+                # still run the Red-Team Bear Critic BEFORE accepting the final answer!
+                if (
+                    wants_buy_critic
+                    and not bear_critic_done
+                    and round_idx < max_tool_rounds
+                    and any(tn in _BUY_CRITIC_TOOLS for tn in called_tools)
+                ):
+                    evidence_blob = "\n\n".join(audit_chunks[1:])
+                    if len(evidence_blob) >= 200:
+                        bear_notes = _run_bear_red_team_critic(user_query, evidence_blob)
+                        if bear_notes:
+                            bear_critic_done = True
+                            called_tools.append("bear_red_team_critic")
+                            audit_chunks.append(f"[RED_TEAM_BEAR_CRITIC]\n{bear_notes}")
+                            messages.append({"role": "assistant", "content": str(msg.get("content") or "")})
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "【🔴 系统内部风控·独立空头挑刺官质询（请根据以下空头质询重新审视并输出最终精炼裁决，禁止给出妥协买点）】\n"
+                                        f"{bear_notes}"
+                                    ),
+                                }
+                            )
+                            log.info("Injected Red-Team Bear Critic on pre-fetched buy turn (%d chars)", len(bear_notes))
+                            continue
 
                 # Final answer produced
                 if finish_reason == "length":
@@ -695,6 +745,61 @@ def route_and_answer(
     c_named, c_inv = resolve_stock_code_from_text(q)
     if c_named and not c_inv and c_named not in mentioned_codes:
         mentioned_codes.append(c_named)
+
+    # --- Hard Account Permission Gate: 300/688/BSE buy queries rejected immediately (<50ms, zero wasted tool calls!) ---
+    if (
+        len(mentioned_codes) == 1
+        and _BUY_DECISION_RE.search(q)
+        and not re.search(r"风向标|对比|对照|板块热度|帮我看看走势", q)
+    ):
+        board_warn = get_non_mainboard_warning(mentioned_codes[0])
+        if board_warn:
+            c0 = mentioned_codes[0]
+            intercept_md = (
+                f"- **裁决**：**❌ 不能买（账户权限硬拦截）**\n"
+                f"- **权限红线**：{board_warn}\n"
+                f"- **纪律执行**：不制定买点与仓位计划，严禁越权交易。\n"
+                f"- **下一步**：如需在**沪深主板（60/00）**找同题材可买替代票，直接回复 `帮我在主板找同题材可买替代票`。"
+            )
+            return f"🚫 账户权限硬拦截 · {c0}", intercept_md
+
+    # --- Anti-Naked-Answer Mandatory Pre-Fetch Guard (eliminates zero-tool hallucination on holdings/cash/buy turns!) ---
+    prefetched_chunks: list[str] = []
+    prefetched_tools: list[str] = []
+    if is_owner:
+        open_pos_hit_codes: list[str] = []
+        try:
+            open_pos_df = ops.query_df("SELECT code, name FROM positions WHERE status = 'OPEN'")
+            if not open_pos_df.empty:
+                for _, pr in open_pos_df.iterrows():
+                    pc = str(pr["code"] or "")
+                    pn = str(pr["name"] or "")
+                    if (pc and pc in q) or (pn and pn in q) or (pc in mentioned_codes):
+                        open_pos_hit_codes.append(pc)
+                        if pc not in mentioned_codes:
+                            mentioned_codes.append(pc)
+        except Exception:
+            pass
+        needs_pos_prefetch = bool(open_pos_hit_codes) or bool(_PORTFOLIO_PREFETCH_RE.search(q))
+        needs_xray_prefetch = bool(
+            (open_pos_hit_codes and _BUY_DECISION_RE.search(q))
+            or (len(mentioned_codes) == 1 and _BUY_DECISION_RE.search(q))
+        )
+        pf_tasks: list[tuple[str, Any]] = []
+        if needs_pos_prefetch:
+            pf_tasks.append(("prefetched_positions", _TOOL_POOL.submit(get_positions_context)))
+        if needs_xray_prefetch:
+            target_c = open_pos_hit_codes[0] if open_pos_hit_codes else mentioned_codes[0]
+            pf_tasks.append(("prefetched_stock_xray", _TOOL_POOL.submit(get_stock_xray_context, target_c)))
+        for pf_name, pf_fut in pf_tasks:
+            try:
+                pf_res = pf_fut.result(timeout=12)
+                if pf_res:
+                    prefetched_tools.append(pf_name)
+                    prefetched_chunks.append(pf_res)
+            except Exception as exc:
+                log.warning("Pre-fetch %s failed: %s", pf_name, exc)
+
     memory_block = build_memory_prompt_block(user_query=q, mentioned_codes=mentioned_codes, ops=ops) if is_owner else ""
     clock_banner = get_market_clock_banner()
 
@@ -707,6 +812,8 @@ def route_and_answer(
         recent_history=recent_history,
         max_tool_rounds=3,
         image_data_urls=image_data_urls,
+        prefetched_context="\n\n".join(prefetched_chunks),
+        prefetched_tools=prefetched_tools,
     )
 
     title = _choose_card_title(called_tools, q)

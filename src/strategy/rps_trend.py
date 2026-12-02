@@ -8,6 +8,7 @@ import pandas as pd
 from src.features.chip_distribution import compute_chip_distribution
 from src.infra.logger import get_logger
 from src.infra.storage import DuckDBWarehouse
+from src.strategy.market_screener import build_safe_industry_mask
 
 log = get_logger("strategy.rps_trend")
 
@@ -62,6 +63,7 @@ def scan_quiet_rps_trend_candidates(
     g = df.groupby("code", sort=False)
     df["pct_1d"] = g["adj_c"].pct_change(1) * 100.0
     df["ret_20"] = g["adj_c"].pct_change(20) * 100.0
+    df["ret_60"] = g["adj_c"].pct_change(60) * 100.0
     df["ret_120"] = g["adj_c"].pct_change(120) * 100.0
     df["ma20"] = g["adj_c"].transform(lambda s: s.rolling(20, min_periods=20).mean())
     df["ma60"] = g["adj_c"].transform(lambda s: s.rolling(60, min_periods=60).mean())
@@ -72,37 +74,55 @@ def scan_quiet_rps_trend_candidates(
 
     snap = df[df["trade_date"] == latest_td].copy()
     if snap.empty:
-        return {"trade_date": latest_td, "total_scanned": 0, "matched": 0, "items": []}
+        return {"trade_date": latest_td, "total_scanned": 0, "base_matched": 0, "matched": 0, "items": []}
 
     total_scanned = len(snap)
     snap["rps_120"] = snap["ret_120"].rank(pct=True) * 100.0
     snap["vol_rank"] = snap["vol20"].rank(pct=True) * 100.0
     snap["turn_rank"] = snap["turn20"].rank(pct=True) * 100.0
 
-    mask = (
+    # When filtering to small/mid caps (<=300亿) or a specific sector, relax turnover rank to <=55% so active tech/mfg aren't wiped out by mega-banks!
+    sub_filtered = bool((max_float_yi and float(max_float_yi) > 0) or (industry_keyword and industry_keyword.strip()))
+    max_turn_rank = 55.0 if sub_filtered else 38.0
+    max_vol_rank = 50.0 if sub_filtered else 42.0
+
+    base_mask = (
         snap["close_raw"].between(float(min_price), float(max_price))
         & (snap["amt20"] >= 0.8e8)
+        & (snap["turn20"] >= 0.6)  # exclude dead-water zombie stocks
+        & (snap["ret_120"] > 0.0)  # must be real positive uptrend, never negative-return stocks!
+        & (snap["ret_60"] > 0.0)
         & (snap["is_limit_up"].fillna(0).astype(int) == 0)
         & snap["rps_120"].between(65.0, 92.0)
-        & (snap["vol_rank"] <= 40.0)
-        & (snap["turn_rank"] <= 35.0)
+        & (snap["vol_rank"] <= max_vol_rank)
+        & (snap["turn_rank"] <= max_turn_rank)
         & (snap["ma20"] > snap["ma60"])
         & (snap["ma60"] > snap["ma120"])
-        & snap["adj_c"].between(snap["ma20"] * 0.98, snap["ma20"] * 1.03)
+        & snap["adj_c"].between(snap["ma20"] * 0.98, snap["ma20"] * 1.018)  # tightened pullback band [-2.0%, +1.8%]
         & snap["pct_1d"].between(-2.5, 2.5)
     )
+    base_matched = int(base_mask.sum())
+    mask = base_mask.copy()
     if max_float_yi and float(max_float_yi) > 0:
         mask &= snap["mktcap_float_yi"] <= float(max_float_yi)
     if industry_keyword and industry_keyword.strip():
-        mask &= snap["industry"].astype(str).str.contains(industry_keyword.strip(), case=False, na=False)
+        mask &= build_safe_industry_mask(snap["industry"], industry_keyword)
 
     cand = snap[mask].copy()
     matched_cnt = len(cand)
     if cand.empty:
-        return {"trade_date": latest_td, "total_scanned": total_scanned, "matched": 0, "items": []}
+        return {"trade_date": latest_td, "total_scanned": total_scanned, "base_matched": base_matched, "matched": 0, "items": []}
 
-    # Rank by lowest turnover & lowest volatility combined with healthy RPS (matches backtest sorting)
-    cand["rank_score"] = (100.0 - cand["turn_rank"]) * 0.45 + (100.0 - cand["vol_rank"]) * 0.35 + cand["rps_120"] * 0.20
+    # Balanced ranking: rewards healthy trend + moderate elasticity (not exclusively mega-banks/railways) + tight MA20 pullback
+    ma20_closeness = (2.0 - ((cand["adj_c"] / cand["ma20"] - 1.0) * 100.0).abs()).clip(0, 2.0) * 10.0
+    cap_bonus = np.where(cand["mktcap_float_yi"] <= 350.0, 12.0, np.where(cand["mktcap_float_yi"] <= 800.0, 5.0, 0.0))
+    cand["rank_score"] = (
+        (100.0 - cand["vol_rank"]) * 0.30
+        + (100.0 - cand["turn_rank"]) * 0.20
+        + cand["rps_120"] * 0.35
+        + ma20_closeness
+        + cap_bonus
+    )
     cand = cand.sort_values("rank_score", ascending=False).head(max(1, min(15, int(limit))))
 
     items: list[dict[str, Any]] = []
@@ -143,6 +163,7 @@ def scan_quiet_rps_trend_candidates(
     return {
         "trade_date": latest_td,
         "total_scanned": total_scanned,
+        "base_matched": base_matched,
         "matched": matched_cnt,
         "items": items,
     }
@@ -153,10 +174,16 @@ def format_rps_trend_markdown_lines(res: dict[str, Any], compact: bool = False) 
     items = res.get("items") or []
     td = res.get("trade_date") or "-"
     if not items:
-        return [f"⚪ 轨五·低波强趋势回踩波段（{td}）今日全主板命中 0 只。"]
+        return [f"⚪ 轨五·低波强趋势回踩波段（{td}）当前条件下命中 0 只（全池命中 {res.get('base_matched', 0)} 只）。"]
 
+    bm = res.get("base_matched")
+    cnt_s = (
+        f"全主板扫描 `{res.get('total_scanned', 0)}` 只 → 全池命中 `{bm}` 只 → 条件过滤后 `{res.get('matched', 0)}` 只"
+        if (bm is not None and bm != res.get("matched"))
+        else f"全主板扫描 `{res.get('total_scanned', 0)}` 只 → 命中 `{res.get('matched', 0)}` 只"
+    )
     lines: list[str] = [
-        f"**🧭 轨五·低波强趋势回踩 MA20 波段（{td}｜全主板扫描 `{res.get('total_scanned', 0)}` 只 → 命中 `{res.get('matched', 0)}` 只｜7年实证 OOS T+20 胜率55.7%/PF=1.75）**："
+        f"**🧭 轨五·低波强趋势回踩 MA20 波段（{td}｜{cnt_s}｜7年实证 OOS T+20 胜率55.7%/PF=1.75）**："
     ]
     cap = 3 if compact else 8
     for x in items[:cap]:

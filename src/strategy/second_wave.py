@@ -112,16 +112,57 @@ def evaluate_second_wave_pool(
         except Exception as exc:
             log.warning("Second-wave live quote fetch failed: %s", exc)
 
+    # Preload index_bars (for exact RegPressure check), latest industry limit-up counts, and recent 15d negative announcements
+    idx_maps: dict[str, pd.Series] = {}
+    ind_lu_map: dict[str, int] = {}
+    neg_ann_map: dict[str, str] = {}
+    try:
+        if wh.has_table("index_bars"):
+            idx_df = wh.query("SELECT trade_date, index_key, close FROM index_bars WHERE trade_date >= '2026-01-01' ORDER BY trade_date")
+            if not idx_df.empty:
+                idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
+        lu_d = wh.query(
+            """
+            SELECT industry, COUNT(DISTINCT code) AS cnt
+            FROM daily_bars
+            WHERE trade_date = (SELECT MAX(trade_date) FROM daily_bars)
+              AND board IN ('sh_main', 'sz_main') AND is_st = 0 AND is_limit_up = 1
+            GROUP BY industry
+            """
+        )
+        if not lu_d.empty:
+            ind_lu_map = {str(r["industry"]): int(r["cnt"] or 0) for _, r in lu_d.iterrows()}
+        if wh.has_table("announcements") and ordered_codes:
+            ph = ",".join("?" for _ in ordered_codes)
+            from datetime import timedelta as _td
+
+            since_15d = (now - _td(days=15)).strftime("%Y-%m-%d")
+            ann_df = wh.query(
+                f"SELECT code, publish_ts, title, is_neg_veto FROM announcements WHERE code IN ({ph}) AND substr(publish_ts, 1, 10) >= ? ORDER BY publish_ts DESC",
+                ordered_codes + [since_15d],
+            )
+            if not ann_df.empty:
+                for _, ar in ann_df.iterrows():
+                    ac = normalize_code(str(ar["code"]))
+                    ttl = str(ar.get("title") or "")
+                    is_neg = int(ar.get("is_neg_veto") or 0) == 1 or any(
+                        k in ttl for k in ("监管工作函", "立案", "问询函", "警示函", "减持", "停牌核查", "ST")
+                    )
+                    if is_neg and ac not in neg_ann_map:
+                        neg_ann_map[ac] = f"[{str(ar.get('publish_ts') or '')[:10]}]{ttl[:36]}"
+    except Exception as exc:
+        log.warning("Second-wave risk gate preload skipped: %s", exc)
+
     results: list[dict[str, Any]] = []
     for c in ordered_codes:
         bars = wh.query(
             """
-            SELECT trade_date, name, open_raw, high_raw, low_raw, close_raw, adj_factor, amount, turnover,
+            SELECT trade_date, code, name, board, is_st, open_raw, high_raw, low_raw, close_raw, adj_factor, amount, turnover,
                    is_limit_up, streak_days, industry
             FROM daily_bars
             WHERE code = ?
             ORDER BY trade_date DESC
-            LIMIT 25
+            LIMIT 45
             """,
             [c],
         )
@@ -173,6 +214,36 @@ def evaluate_second_wave_pool(
         eod_close = float(pd.to_numeric(last_row.get("close_raw"), errors="coerce") or 0.0)
         eod_amt_yi = float(amt_col.iloc[-1]) / 1e8
 
+        # Compute daily pct_chg & detect nuclear limit-down crashes or yizi-up bars so they are NEVER mistaken for healthy shrink washout!
+        rec_adj_c = pd.to_numeric(recent["close_raw"], errors="coerce") * pd.to_numeric(recent["adj_factor"], errors="coerce").where(lambda s: s > 0, 1.0).fillna(1.0)
+        rec_pct = rec_adj_c.pct_change(1) * 100.0
+        rec_hi = pd.to_numeric(recent["high_raw"], errors="coerce").fillna(0.0)
+        rec_lo = pd.to_numeric(recent["low_raw"], errors="coerce").fillna(0.0)
+        rec_cl = pd.to_numeric(recent["close_raw"], errors="coerce").fillna(0.0)
+
+        def _healthy_post_break_shrink(end_exclusive_idx: int) -> tuple[float, bool]:
+            """Compute minimum shrink ratio STRICTLY AFTER last_lu_idx, excluding limit-down crashes & yizi-up days."""
+            start_i = (last_lu_idx + 1) if last_lu_idx >= 0 else max(0, end_exclusive_idx - 3)
+            start_i = max(start_i, end_exclusive_idx - 4)
+            healthy_ratios: list[float] = []
+            had_ld_crash = False
+            for idx_k in range(start_i, end_exclusive_idx):
+                if idx_k < 0 or idx_k >= len(recent):
+                    continue
+                p_k = float(rec_pct.iloc[idx_k]) if pd.notna(rec_pct.iloc[idx_k]) else 0.0
+                a_k = float(amt_col.iloc[idx_k]) / 1e8
+                is_ld_bar = (p_k <= -9.5) or (p_k <= -8.8 and abs(float(rec_cl.iloc[idx_k]) - float(rec_lo.iloc[idx_k])) <= 0.02)
+                is_yizi_lu = (p_k >= 9.5) and (abs(float(rec_hi.iloc[idx_k]) - float(rec_lo.iloc[idx_k])) <= 0.02)
+                if is_ld_bar:
+                    # Nuclear limit-down lockup shrinks volume artificially -> NEVER a healthy washout!
+                    if last_lu_idx >= 0 and (idx_k - last_lu_idx) in (1, 2):
+                        had_ld_crash = True
+                    continue
+                if is_yizi_lu or a_k <= 0 or peak_amt_yi <= 0:
+                    continue
+                healthy_ratios.append(a_k / peak_amt_yi * 100.0)
+            return (min(healthy_ratios) if healthy_ratios else 100.0), had_ld_crash
+
         # Incorporate live quote if today is NOT yet in daily_bars
         q = live_qmap.get(c, {})
         use_live = bool(include_live_quotes and q and latest_td < today_ymd and float(q.get("last_px") or 0.0) > 0)
@@ -189,10 +260,8 @@ def evaluate_second_wave_pool(
                 cur_amt_yi = float(proj_yi)
             else:
                 # 09:25-09:29 pre-open call auction: NEVER divide raw auction amount by full-day peak!
-                # Use prior trading day's full turnover for shrink reference & suppress READY_WATCH/BUY_SIGNAL until 09:30.
                 pre_open_auction = True
                 cur_amt_yi = eod_amt_yi
-            # Dynamic intraday MA5 uses last 4 closed days + today's live price!
             ma5_live = float((adj_closes.tail(4).sum() + cur_px * cur_af) / 5.0 / cur_af)
             ma5_cur = ma5_live
             ma5_slope = ma5_cur - ma5_eod
@@ -200,12 +269,9 @@ def evaluate_second_wave_pool(
             prev_amt_yi = eod_amt_yi
             is_live_lu = chg_pct >= 9.7
             t_plus_n = 0 if is_live_lu else (eod_days_since_lu + 1)
-            # Update peak_amt_yi if today is T+1/T+2 massive distribution day (only after 09:30 projection)
             if not pre_open_auction and t_plus_n in (1, 2) and cur_amt_yi > peak_amt_yi:
                 peak_amt_yi = cur_amt_yi
-            # Min shrinkage ratio seen in last 3 closed days (did it already shrink before today?)
-            recent_amts = [float(x) / 1e8 for x in amt_col.tail(3).tolist() if float(x) > 0]
-            min_recent_shrink = min((a / peak_amt_yi * 100.0) for a in recent_amts) if (peak_amt_yi > 0 and recent_amts) else 100.0
+            min_recent_shrink, had_ld_crash = _healthy_post_break_shrink(len(recent))
         else:
             cur_px = eod_close
             pre_c = float(pd.to_numeric(prev_row.get("close_raw"), errors="coerce") or eod_close)
@@ -216,8 +282,8 @@ def evaluate_second_wave_pool(
             prev_high = float(pd.to_numeric(prev_row.get("high_raw"), errors="coerce") or pre_c)
             prev_amt_yi = float(amt_col.iloc[-2]) / 1e8 if len(amt_col) >= 2 else eod_amt_yi
             t_plus_n = eod_days_since_lu
-            recent_amts = [float(x) / 1e8 for x in amt_col.tail(3).tolist() if float(x) > 0]
-            min_recent_shrink = min((a / peak_amt_yi * 100.0) for a in recent_amts) if (peak_amt_yi > 0 and recent_amts) else 100.0
+            # Exclude today's bar itself when checking prior washout before today's breakout!
+            min_recent_shrink, had_ld_crash = _healthy_post_break_shrink(len(recent) - 1)
 
         shrink_pct = (cur_amt_yi / peak_amt_yi * 100.0) if peak_amt_yi > 0 else 100.0
         target_shrink_yi = round(peak_amt_yi * 0.30, 2)
@@ -225,9 +291,32 @@ def evaluate_second_wave_pool(
         ma5_dist_pct = ((cur_px / ma5_cur) - 1.0) * 100.0 if ma5_cur > 0 else 0.0
         broke_prev_high = cur_px > prev_high and prev_high > 0
         vol_expand = (not pre_open_auction) and (prev_amt_yi > 0 and cur_amt_yi >= prev_amt_yi * 1.15)
+        is_today_ld = (chg_pct <= -9.5)
 
-        # Stage classification following the 3 hard rules
-        if t_plus_n == 0:
+        # Hard risk gates: negative announcements, RegPressure RED/YELLOW, and isolated Shenwan industry (<=1 limit-up)
+        neg_veto_title = neg_ann_map.get(c, "")
+        reg_status = "GREEN"
+        boards_left = 9.0
+        if idx_maps and "board" in bars.columns:
+            try:
+                from src.features.reg_pressure import compute_reg_pressure_series
+
+                rp_df = compute_reg_pressure_series(bars, idx_maps)
+                if not rp_df.empty:
+                    reg_status = str(rp_df["reg_status"].iloc[-1] or "GREEN")
+                    boards_left = float(rp_df["boards_left"].iloc[-1] or 9.0)
+            except Exception:
+                pass
+        ind_lu_cnt = int(ind_lu_map.get(ind, 0))
+
+        # Stage classification with strict risk gates (P0-1 fixed: NEVER false-trigger BUY_SIGNAL on limit-down/vetoed/isolated stocks!)
+        if neg_veto_title or reg_status == "RED":
+            stage_code = "VETOED"
+            veto_why = neg_veto_title or f"监管异动RED(剩{boards_left:.1f}板)"
+            stage_label = f"🚫红牌否决({veto_why})"
+            next_action = f"触发一票否决（{veto_why}），严禁参与二波博弈"
+            priority = 6
+        elif t_plus_n == 0:
             stage_code = "SEALING"
             stage_label = "⚪封板中(待断板起算T+1)"
             next_action = "继续观察，断板后再起算T+1，封板期间严禁追高"
@@ -243,28 +332,46 @@ def evaluate_second_wave_pool(
                 stage_label = f"🟡竞价观察(T+{t_plus_n}·待09:30量能确认)"
                 next_action = f"当前为集合竞价阶段(按昨收量参考缩量比{shrink_pct:.0f}%)，开盘后盯紧动态MA5({ma5_cur:.2f})与前高({prev_high:.2f})承接"
                 priority = 2
-            elif above_ma5 and broke_prev_high and vol_expand and min_recent_shrink <= 45.0:
-                stage_code = "BUY_SIGNAL"
-                stage_label = f"🟢二波买点触发(T+{t_plus_n}放量破前高)"
-                next_action = (
-                    f"前3日曾缩量至峰量{min_recent_shrink:.0f}%，今日放量({shrink_pct:.0f}%)站上MA5({ma5_cur:.2f})并破前高({prev_high:.2f})！"
-                    "可按轨四轻仓评估，止损设启动K线低点"
-                )
-                priority = 0
-            elif shrink_pct <= 35.0 and above_ma5:
+            elif is_today_ld:
+                stage_code = "WINDOW_WAIT"
+                stage_label = f"🔴跌停核按钮(T+{t_plus_n}禁碰)"
+                next_action = "今日跌停封死属核按钮缩量，绝非洗盘，严禁接飞刀"
+                priority = 4
+            elif above_ma5 and broke_prev_high and vol_expand and min_recent_shrink <= 35.0 and not (had_ld_crash and t_plus_n <= 3):
+                # Enforce regulatory YELLOW + isolated-sector gates before emitting green BUY_SIGNAL
+                if reg_status == "YELLOW" and boards_left <= 2.5:
+                    stage_code = "RISK_WARN"
+                    stage_label = f"⚠️异动高危(T+{t_plus_n}·YELLOW剩{boards_left:.1f}板禁追)"
+                    next_action = f"虽破前高但监管异动已YELLOW(距红线仅{boards_left:.1f}板)，极易停牌核查，严禁追买"
+                    priority = 3
+                elif ind_lu_cnt <= 1:
+                    stage_code = "ISOLATED_WATCH"
+                    stage_label = f"🟡孤立反抽(T+{t_plus_n}·同业涨停仅{ind_lu_cnt}家)"
+                    next_action = f"前日健康缩量至{min_recent_shrink:.0f}%且破前高，但申万[{ind}]仅{ind_lu_cnt}家涨停属孤立单点，仅观察不给🟢买点"
+                    priority = 2
+                else:
+                    stage_code = "BUY_SIGNAL"
+                    stage_label = f"🟢二波买点触发(T+{t_plus_n}放量破前高)"
+                    next_action = (
+                        f"断板后曾健康缩量至峰量{min_recent_shrink:.0f}%，今日放量({shrink_pct:.0f}%)站上MA5({ma5_cur:.2f})并破前高({prev_high:.2f})，"
+                        f"同业[{ind}]{ind_lu_cnt}家共振！可按轨四轻仓评估，止损设启动K线低点"
+                    )
+                    priority = 0
+            elif shrink_pct <= 35.0 and above_ma5 and not is_today_ld:
                 stage_code = "READY_WATCH"
                 stage_label = f"🟠一级预警(T+{t_plus_n}缩量站上MA5)"
-                next_action = f"已缩量({shrink_pct:.0f}%)并站上动态MA5({ma5_cur:.2f})，距买点仅差放量突破前高({prev_high:.2f})"
+                next_action = f"已健康缩量({shrink_pct:.0f}%)并站上动态MA5({ma5_cur:.2f})，距买点仅差放量突破前高({prev_high:.2f})"
                 priority = 1
-            elif shrink_pct <= 35.0:
+            elif shrink_pct <= 35.0 and not is_today_ld:
                 stage_code = "SHRUNK_BELOW_MA5"
                 stage_label = f"🟡缩量待站MA5(T+{t_plus_n})"
                 next_action = f"量能已缩至峰量{shrink_pct:.0f}%，等股价重新站上动态MA5({ma5_cur:.2f})"
                 priority = 2
             else:
                 stage_code = "WINDOW_WAIT"
-                stage_label = f"🟡窗口观察(T+{t_plus_n}未缩量)"
-                next_action = f"量能仍为峰量{shrink_pct:.0f}%（需≤30%即≤{target_shrink_yi:.1f}亿）且{'站上' if above_ma5 else '位于'}MA5({ma5_cur:.2f}){'上方' if above_ma5 else '下方'}"
+                ld_note = "（T+1/2曾核按钮跌停，需更充分换手筑底）" if had_ld_crash else ""
+                stage_label = f"🟡窗口观察(T+{t_plus_n}未达健康缩量)"
+                next_action = f"量能仍为峰量{shrink_pct:.0f}%（需健康缩量≤30%即≤{target_shrink_yi:.1f}亿）{ld_note}，动态MA5={ma5_cur:.2f}"
                 priority = 2
         else:
             if not in_wl:
@@ -345,3 +452,45 @@ def format_second_wave_markdown_lines(items: list[dict[str, Any]], compact: bool
     if buy_cnt == 0 and ready_cnt == 0:
         lines.append("→ *结论：当前 0 只到达二波买点，继续按纪律空仓观察，严禁在 T+1~T+2 禁区接飞刀。*")
     return lines
+
+
+def sync_second_wave_price_alerts(
+    ops: OpsDB | None = None,
+    wh: DuckDBWarehouse | None = None,
+) -> int:
+    """Post-close auto-sync: update active Track-4 MA5 breakout alerts to the latest closed dynamic MA5 & 30% peak-volume target."""
+    ops = ops or OpsDB()
+    wh = wh or DuckDBWarehouse()
+    alerts = ops.list_price_alerts(active_only=True)
+    if alerts.empty:
+        return 0
+    sw_items = evaluate_second_wave_pool(ops=ops, wh=wh, include_live_quotes=False, auto_discover=True)
+    if not sw_items:
+        return 0
+    sw_map = {str(x["code"]): x for x in sw_items}
+    updated = 0
+    now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for _, al in alerts.iterrows():
+        c = str(al["code"])
+        txt = str(al.get("action_text") or "")
+        if c not in sw_map:
+            continue
+        if str(al.get("alert_type") or "").upper() != "BREAKOUT" and ("轨四" not in txt and "MA5" not in txt.upper()):
+            continue
+        item = sw_map[c]
+        new_ma5 = round(float(item["ma5"]), 2)
+        new_vol_yi = round(float(item["target_shrink_yi"]), 1)
+        if new_ma5 <= 0:
+            continue
+        new_txt = (
+            f"轨四二波第一步(自动日更@{item['as_of']})：{item['name']}站上动态MA5({new_ma5:.2f})。"
+            f"站上≠买点，须先满足缩量≤{new_vol_yi:.1f}亿(峰量30%)+次日放量破前日高才是买点"
+        )
+        ops.execute(
+            "UPDATE price_alerts SET trigger_px = ?, action_text = ? WHERE alert_id = ?",
+            (new_ma5, new_txt, int(al["alert_id"])),
+        )
+        updated += 1
+    if updated:
+        log.info("Synced %d Track-4 dynamic MA5 price alerts", updated)
+    return updated

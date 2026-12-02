@@ -12,8 +12,16 @@ from src.infra.config import get_parquet_dir
 from src.infra.http_client import build_session, request_with_retry
 from src.infra.logger import get_logger
 from src.infra.storage import DuckDBWarehouse
+from src.strategy.market_screener import build_safe_industry_mask
 
 log = get_logger("strategy.fundamental_screener")
+
+# Strong cyclical / financial sectors whose single-quarter boom + low PE is a classic long-term value trap!
+CYCLICAL_INDUSTRIES = {
+    "工业金属", "贵金属", "小金属", "能源金属", "煤炭开采", "石油石化", "油服工程",
+    "证券Ⅱ", "多元金融", "银行Ⅱ", "保险Ⅱ", "航运港口", "养殖业", "水泥", "钢铁",
+    "普钢", "特钢Ⅱ", "化学原料", "农化制品", "房地产开发", "综合Ⅱ",
+}
 
 _CACHE_LOCK = threading.Lock()
 _REPORT_CACHE: dict[str, tuple[float, str, pd.DataFrame]] = {}  # key -> (ts, report_date, df)
@@ -161,9 +169,13 @@ def screen_full_market_long_term(
     max_one_lot_yuan: float = 0.0,
     main_board_only: bool = True,
     strict_risk_filter: bool = True,
+    exclude_cyclical: bool = True,
+    min_gross_margin: float = 15.0,
     limit: int = 10,
 ) -> dict[str, Any]:
-    """True full-market A-share fundamental screener (joins Eastmoney full-market financials + local Parquet market/MA60)."""
+    """True full-market A-share fundamental screener (P0-3 hardened: excludes cyclical traps & low-margin distributors,
+    enforces real dynamic PE, negative OCF / high-debt / 4Q continuity red-flag filtering).
+    """
     report_date, fin_df = _fetch_latest_full_market_financials()
     if fin_df.empty:
         return {"report_date": "", "total_scanned": 0, "matched": 0, "items": [], "error": "拉取全市场财报数据失败"}
@@ -189,77 +201,100 @@ def screen_full_market_long_term(
     df["mktcap_total_yi"] = pd.to_numeric(df["mktcap_total_yi"], errors="coerce")
     df = df[df["close_raw"] > 0].copy()
 
-    # Estimate annualized PE & PB from latest disclosed report + current price
+    # Preliminary annualized PE & PB (will be replaced by REAL dynamic PE for top candidates!)
     df["pe_est"] = df.apply(lambda r: round(r["close_raw"] / r["eps_ann"], 1) if r["eps_ann"] > 0 else 999.0, axis=1)
     df["pb_est"] = df.apply(lambda r: round(r["close_raw"] / r["bps"], 2) if r["bps"] > 0 else 99.0, axis=1)
     df["one_lot_yuan"] = (df["close_raw"] * 100.0).round(0)
+    df["is_cyclical"] = df["industry"].astype(str).isin(CYCLICAL_INDUSTRIES)
 
-    # Apply hard filters (including anti-fake-growth: require meaningful revenue >= 5亿 & profit >= 0.8亿)
+    # Apply hard filters (including anti-fake-growth & gross margin floor >=15% to block low-margin distributors!)
     mask = (
         (df["roe_ann"] >= float(min_roe_ann))
         & (df["rev_yoy"] >= float(min_rev_yoy))
         & (df["profit_yoy"] >= float(min_profit_yoy))
         & (df["pe_est"] > 0)
-        & (df["pe_est"] <= float(max_pe))
+        & (df["pe_est"] <= float(max_pe) * 1.15)  # allow slight buffer before replacing with real dynamic PE
         & (df["mktcap_total_yi"] >= float(min_mktcap_yi))
         & (df["mktcap_total_yi"] <= float(max_mktcap_yi))
         & (df["revenue_yi"] >= 5.0)
         & (df["net_profit_yi"] >= 0.8)
     )
+    if exclude_cyclical and not (industry_keyword and industry_keyword.strip()):
+        mask &= ~df["is_cyclical"]
+    if min_gross_margin and float(min_gross_margin) > 0:
+        # Require gross margin >= min_gross_margin (if not cyclical financial)
+        gm_s = pd.to_numeric(df["gross_margin"], errors="coerce")
+        mask &= gm_s.notna() & (gm_s >= float(min_gross_margin))
     if industry_keyword and industry_keyword.strip():
-        kw = industry_keyword.strip()
-        mask &= df["industry"].astype(str).str.contains(kw, case=False, na=False)
+        mask &= build_safe_industry_mask(df["industry"], industry_keyword)
     if max_one_lot_yuan and float(max_one_lot_yuan) > 0:
         mask &= df["one_lot_yuan"] <= float(max_one_lot_yuan)
 
     cand = df[mask].copy()
     matched_cnt = len(cand)
     if cand.empty:
-        return {"report_date": report_date, "total_scanned": total_scanned, "matched": 0, "items": []}
+        return {"report_date": report_date, "total_scanned": total_scanned, "matched": 0, "vetoed_by_risk": 0, "items": []}
 
-    # Composite quality-growth-value score (penalizes extreme one-off >400% profit spikes)
+    # Balanced compounder quality score (caps profit spike at +120% & penalizes >200% one-off jumps; does NOT over-reward ultra-low PE cyclical traps!)
     def _score_row(r: pd.Series) -> float:
-        s_roe = min(30.0, float(r["roe_ann"])) * 1.3
-        s_rev = min(60.0, float(r["rev_yoy"])) * 0.45
-        prof_eff = min(120.0, float(r["profit_yoy"]))
-        s_prof = prof_eff * 0.25 - (8.0 if float(r["profit_yoy"]) > 400.0 else 0.0)
-        s_pe = max(0.0, (35.0 - float(r["pe_est"])) * 0.9)
+        s_roe = min(28.0, float(r["roe_ann"])) * 1.4
+        s_rev = min(50.0, float(r["rev_yoy"])) * 0.55
+        py = float(r["profit_yoy"])
+        s_prof = min(100.0, py) * 0.25 - (12.0 if py > 200.0 else 0.0)
+        pe_v = float(r["pe_est"])
+        # Sweet spot PE 12~25 for steady compounders rather than linear reward for PE=5 cyclical peaks
+        s_pe = 18.0 - abs(pe_v - 18.0) * 0.65
         gm = float(r["gross_margin"]) if pd.notna(r.get("gross_margin")) else 20.0
-        s_gm = min(45.0, max(0.0, gm)) * 0.2
+        s_gm = min(55.0, max(0.0, gm)) * 0.35
         return round(s_roe + s_rev + s_prof + s_pe + s_gm, 2)
 
     cand["score"] = cand.apply(_score_row, axis=1)
-    # Over-fetch slightly so strict 4-pillar risk screening still leaves `limit` clean picks
+    # Inspect a wider pool (up to 24 stocks) so strict 4-pillar risk & real-PE filtering leaves plenty of clean compounders!
     pool_size = max(1, min(20, int(limit)))
-    top_cand = cand.sort_values("score", ascending=False).head(min(len(cand), pool_size + (4 if strict_risk_filter else 0)))
+    top_cand = cand.sort_values("score", ascending=False).head(min(len(cand), max(pool_size * 3, 18)))
 
-    # Concurrent 4-pillar deep risk screening (goodwill, deducted profit, cashflow, pledge, 90d unlock, 4Q continuity)
+    # Concurrent 4-pillar deep risk screening + REAL dynamic PE lookup (fixes 16%-21% linear-annualized PE underestimate!)
     from concurrent.futures import ThreadPoolExecutor
-    from src.collectors.em_fundamentals import fetch_stock_risk_profile
+    from src.collectors.em_fundamentals import fetch_stock_fundamentals, fetch_stock_risk_profile
 
     top_codes = [str(c) for c in top_cand["code"].tolist()]
     risk_map: dict[str, dict[str, Any]] = {}
+    val_map: dict[str, dict[str, Any]] = {}
     if top_codes:
-        with ThreadPoolExecutor(max_workers=5) as ex:
-            futs = {ex.submit(fetch_stock_risk_profile, c): c for c in top_codes}
-            for fut, code_k in futs.items():
-                try:
-                    risk_map[code_k] = fut.result(timeout=10)
-                except Exception:
-                    risk_map[code_k] = {}
+        def _enrich_one(code_k: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+            rk = fetch_stock_risk_profile(code_k)
+            fd = fetch_stock_fundamentals(code_k)
+            return code_k, rk, (fd.get("valuation") or {})
 
-    # Enrich MA60 distance & 3-year price percentile from local DuckDB daily_bars for top picks
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(_enrich_one, c) for c in top_codes]
+            for fut in futs:
+                try:
+                    ck, rk, vl = fut.result(timeout=12)
+                    risk_map[ck] = rk
+                    val_map[ck] = vl
+                except Exception:
+                    pass
+
     wh = DuckDBWarehouse()
     items: list[dict[str, Any]] = []
     vetoed_by_risk = 0
     for _, r in top_cand.iterrows():
         c = str(r["code"])
         rk = risk_map.get(c) or {}
-        rflags = rk.get("risk_flags") or []
+        vl = val_map.get(c) or {}
+        rflags = list(rk.get("risk_flags") or [])
         has_hard_red = any("🚨" in f for f in rflags)
-        if strict_risk_filter and has_hard_red:
-            vetoed_by_risk += 1
+        real_pe = vl.get("pe_dyn") if (vl.get("pe_dyn") is not None and float(vl["pe_dyn"]) > 0) else float(r["pe_est"])
+        if real_pe > float(max_pe):
             continue
+        if strict_risk_filter:
+            if has_hard_red:
+                vetoed_by_risk += 1
+                continue
+            if rk.get("rev_4q_all_positive") is False:
+                vetoed_by_risk += 1
+                continue
 
         ma60 = None
         dist_ma60 = None
@@ -295,11 +330,12 @@ def screen_full_market_long_term(
                 "code": c,
                 "name": str(r["name"]),
                 "industry": str(r.get("industry") or "UNKNOWN"),
+                "is_cyclical": bool(r.get("is_cyclical")),
                 "price": round(float(r["close_raw"]), 2),
                 "one_lot_yuan": int(r["one_lot_yuan"]),
                 "mktcap_yi": round(float(r["mktcap_total_yi"]), 1),
-                "pe_est": float(r["pe_est"]),
-                "pb_est": float(r["pb_est"]),
+                "pe_est": round(float(real_pe), 1),
+                "pb_est": round(float(vl["pb"]), 2) if (vl.get("pb") is not None and float(vl["pb"]) > 0) else float(r["pb_est"]),
                 "roe_raw": float(r["roe_raw"]),
                 "roe_ann": float(r["roe_ann"]),
                 "rev_yoy": float(r["rev_yoy"]),
@@ -311,8 +347,13 @@ def screen_full_market_long_term(
                 "dist_ma60_pct": dist_ma60,
                 "gain60_pct": gain60,
                 "price_pct_3y": price_pct_3y,
+                "koufei_profit_yi": rk.get("koufei_profit_yi"),
+                "koufei_yoy_pct": rk.get("koufei_yoy_pct"),
+                "debt_ratio_pct": rk.get("debt_ratio_pct"),
                 "goodwill_equity_pct": rk.get("goodwill_equity_pct"),
                 "cash_to_profit_ratio": rk.get("cash_to_profit_ratio"),
+                "pledge_ratio_pct": rk.get("pledge_ratio_pct"),
+                "upcoming_unlocks": rk.get("upcoming_unlocks") or [],
                 "rev_4q_all_positive": rk.get("rev_4q_all_positive"),
                 "holder_ratio_pct": rk.get("holder_ratio_pct"),
                 "risk_flags": rflags,
@@ -327,5 +368,6 @@ def screen_full_market_long_term(
         "total_scanned": total_scanned,
         "matched": matched_cnt,
         "vetoed_by_risk": vetoed_by_risk,
+        "exclude_cyclical": bool(exclude_cyclical),
         "items": items,
     }

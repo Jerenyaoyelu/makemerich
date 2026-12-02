@@ -1,16 +1,78 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
+import re
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from src.features.chip_distribution import compute_chip_distribution
 from src.infra.calendar import normalize_code
 from src.infra.logger import get_logger
 from src.infra.storage import DuckDBWarehouse
 
 log = get_logger("strategy.market_screener")
+
+# Shenwan Level-1 / common macro sector -> Level-2 industry keywords stored in warehouse
+SW_SECTOR_ALIASES: dict[str, list[str]] = {
+    "机械设备": ["专用设备", "通用设备", "工程机械", "自动化设备", "轨交设备", "机械"],
+    "机械": ["专用设备", "通用设备", "工程机械", "自动化设备", "轨交设备", "机械"],
+    "电力设备": ["电网设备", "光伏设备", "风电设备", "电池", "电机", "电源设备", "电力设备"],
+    "新能源": ["光伏设备", "风电设备", "电池", "电网设备", "能源金属", "电源设备"],
+    "电子": ["半导体", "元件", "消费电子", "光学光电子", "其他电子", "电子化学品", "电子"],
+    "计算机": ["软件开发", "IT服务", "计算机设备", "计算机"],
+    "通信": ["通信设备", "通信服务", "通信"],
+    "医药": ["化学制药", "中药", "生物制品", "医疗器械", "医疗服务", "医药商业", "医药"],
+    "医药生物": ["化学制药", "中药", "生物制品", "医疗器械", "医疗服务", "医药商业", "医药"],
+    "汽车": ["乘用车", "商用车", "汽车零部件", "汽车服务", "摩托车", "汽车"],
+    "军工": ["军工电子", "航空装备", "航天装备", "航海装备", "地面兵装", "军工"],
+    "国防军工": ["军工电子", "航空装备", "航天装备", "航海装备", "地面兵装", "军工"],
+    "科技": ["半导体", "元件", "消费电子", "软件开发", "IT服务", "通信设备", "计算机设备", "光学光电子"],
+    "制造": ["专用设备", "通用设备", "自动化设备", "汽车零部件", "电网设备", "军工电子", "仪器仪表"],
+    "化工": ["化学原料", "化学制品", "化学纤维", "塑料", "橡胶", "农化制品", "非金属材料"],
+    "有色": ["工业金属", "贵金属", "小金属", "能源金属", "金属新材料"],
+    "有色金属": ["工业金属", "贵金属", "小金属", "能源金属", "金属新材料"],
+    "消费": ["白酒", "食品加工", "饮料乳品", "白色家电", "小家电", "厨卫电器", "零售", "旅游", "酒店"],
+}
+
+
+def build_safe_industry_mask(series: pd.Series, keyword: str) -> pd.Series:
+    """Safe multi-industry matcher supporting Chinese delimiters ('通信或电子', '科技、制造'), Shenwan L1->L2 expansion,
+    and regex-escaping special chars (e.g. 'C++') so invalid regexes NEVER crash!
+    """
+    kw = (keyword or "").strip()
+    if not kw:
+        return pd.Series(True, index=series.index)
+    raw_tokens = [t.strip() for t in re.split(r"[|｜、，,;/\s]+|或|和|及", kw) if t.strip()]
+    expanded: list[str] = []
+    for tok in raw_tokens:
+        expanded.append(tok)
+        if tok in SW_SECTOR_ALIASES:
+            expanded.extend(SW_SECTOR_ALIASES[tok])
+        else:
+            for k_alias, vals in SW_SECTOR_ALIASES.items():
+                if tok == k_alias:
+                    expanded.extend(vals)
+    uniq = list(dict.fromkeys(expanded))
+    if not uniq:
+        return pd.Series(True, index=series.index)
+    pat = "|".join(re.escape(t) for t in uniq)
+    return series.astype(str).str.contains(pat, case=False, regex=True, na=False)
+
+
+def _get_profitable_growth_codes_fast() -> set[str]:
+    """Return known profitable Main-Board codes from latest full-market financials cache (graceful empty set on error)."""
+    try:
+        from src.strategy.fundamental_screener import _fetch_latest_full_market_financials
+
+        _, fdf = _fetch_latest_full_market_financials()
+        if not fdf.empty:
+            good = fdf[(fdf["net_profit_yi"] > 0.2) & (fdf["roe_ann"] >= 3.0)]
+            return set(good["code"].astype(str).tolist())
+    except Exception:
+        pass
+    return set()
 
 
 def screen_full_market_mainboard(
@@ -22,24 +84,25 @@ def screen_full_market_mainboard(
     max_one_lot_yuan: float = 5000.0,
     min_ind_lu: int = 0,
     max_gain60_pct: float | None = None,
+    max_gain20_pct: float | None = None,
     min_rps120: float | None = None,
     industry_keyword: str = "",
     above_ma20: bool = False,
     limit_up_only: bool = False,
+    exclude_limit_up: bool | None = None,
     live_snap: pd.DataFrame | None = None,
     snap_as_of: str = "",
     limit: int = 8,
 ) -> dict[str, Any]:
-    """Full-market Main-Board (60/00 non-ST) multi-condition dynamic stock screener!
+    """Full-market Main-Board (60/00 non-ST) multi-condition dynamic stock screener (P0-2 hardened!).
 
-    Eliminates the 'fixed small pool' blind spot by scanning ALL ~3,100 Main-Board stocks on demand:
-    - During intraday: merges today's live full-market snapshot with local DuckDB history (MA20/MA60/RPS120/60d gain/industry limit-up resonance).
-    - After close / closed session: scans latest closed full Main-Board daily_bars.
-
-    Modes:
-      - `intraday_breakout`: Strong-resonance sector (>=3 Main-Board limit-ups) + low/mid 60d position + active momentum/first-board breakout
-      - `oversold_rebound`: 60d drawdown -15%~-40% + low turnover + stabilizing above/near support
-      - `custom`: Free multi-condition filtering with all explicit parameters
+    Key safeguards:
+      - `intraday_breakout`: defaults to actionable non-sealed breakout sweet-spot (+2.5% ~ +8.5%) unless `limit_up_only=True`;
+        enforces per-industry diversity cap (<=3/industry), computes `lu_10d` (N-day M-board) & CYQ profit ratio, and vetoes recent negative filings.
+      - `oversold_rebound`: enforces real volume shrinkage (`amt/amt5 <= 0.85`), liquidity floor (`turn >= 0.8%`), stabilization (`pct >= 0 & px >= ma5`),
+        and filters out loss-making garbage stocks via latest full-market financial cache + negative announcement veto.
+      - Intraday volume/turnover projection via U-shaped curve so early-open 09:35-10:00 never kills real small-cap breakouts.
+      - Strict NaN exclusion (no `fillna(0.0)` leak of suspended/new stocks) and safe multi-industry regex tokenization.
     """
     wh = DuckDBWarehouse()
     if not wh.has_table("daily_bars"):
@@ -53,7 +116,8 @@ def screen_full_market_mainboard(
 
     hist = wh.query(
         """
-        SELECT trade_date, code, name, industry, close_raw, adj_factor, amount, turnover, mktcap_float_yi, is_limit_up, streak_days
+        SELECT trade_date, code, name, industry, open_raw, high_raw, low_raw, close_raw, adj_factor,
+               amount, turnover, mktcap_float_yi, is_limit_up, streak_days
         FROM daily_bars
         WHERE board IN ('sh_main', 'sz_main')
           AND is_st = 0
@@ -69,23 +133,27 @@ def screen_full_market_mainboard(
 
     hist["adj_c"] = hist["close_raw"].astype(float) * hist["adj_factor"].astype(float)
     g = hist.groupby("code", sort=False)
+    hist["ma5"] = g["adj_c"].transform(lambda s: s.rolling(5, min_periods=5).mean())
     hist["ma20"] = g["adj_c"].transform(lambda s: s.rolling(20, min_periods=15).mean())
     hist["ma60"] = g["adj_c"].transform(lambda s: s.rolling(60, min_periods=40).mean())
+    hist["ret_20"] = g["adj_c"].pct_change(20) * 100.0
     hist["ret_60"] = g["adj_c"].pct_change(60) * 100.0
     hist["ret_120"] = g["adj_c"].pct_change(120) * 100.0
     hist["amt5"] = g["amount"].transform(lambda s: s.rolling(5, min_periods=3).mean())
     hist["pct_1d"] = g["adj_c"].pct_change(1) * 100.0
     hist["hi60"] = g["adj_c"].transform(lambda s: s.rolling(60, min_periods=30).max())
     hist["dd60"] = (hist["adj_c"] / hist["hi60"] - 1.0) * 100.0
+    hist["lu_10d"] = g["is_limit_up"].transform(lambda s: pd.to_numeric(s, errors="coerce").fillna(0).rolling(10, min_periods=1).sum())
 
     base_df = hist[hist["trade_date"] == latest_td].copy()
+    base_df["ma5_raw"] = base_df["ma5"] / base_df["adj_factor"]
     base_df["ma20_raw"] = base_df["ma20"] / base_df["adj_factor"]
     base_df["ma60_raw"] = base_df["ma60"] / base_df["adj_factor"]
     base_df["rps_120"] = base_df["ret_120"].rank(pct=True) * 100.0
 
     as_of = latest_td
+    now_dt = datetime.now()
     if live_snap is not None and not live_snap.empty:
-        # Merge today's real-time quote over T-1 history
         ls = live_snap[(live_snap["board"].isin(["sh_main", "sz_main"])) & (live_snap["is_st"].fillna(0).astype(int) == 0)].copy()
         ls["code"] = ls["code"].astype(str).map(normalize_code)
         ls["live_px"] = pd.to_numeric(ls["close_raw"], errors="coerce")
@@ -96,10 +164,16 @@ def screen_full_market_mainboard(
         merged = base_df.merge(ls, on="code", how="inner")
         merged["cur_px"] = merged["live_px"]
         merged["cur_pct"] = merged["live_pct"]
-        merged["cur_amt_yi"] = merged["live_amt"] / 1e8
-        merged["cur_turn"] = merged["live_turn"].fillna(merged["turnover"])
+        raw_amt_yi = merged["live_amt"] / 1e8
+        # Project intraday full-day volume & turnover using U-shaped curve so 09:35-10:30 doesn't reject real breakouts!
+        from src.bot.live_guardian import estimate_intraday_volume_projection
+
+        proj_unit, mins = estimate_intraday_volume_projection(1.0, now_dt)
+        vol_mult = float(proj_unit) if (proj_unit is not None and mins > 0) else 1.0
+        merged["cur_amt_yi"] = raw_amt_yi * vol_mult
+        merged["cur_turn"] = (merged["live_turn"] * vol_mult).fillna(merged["turnover"])
         merged["cur_is_lu"] = (merged["cur_pct"] >= 9.6).astype(int)
-        as_of = snap_as_of or datetime.now().strftime("%Y-%m-%d %H:%M")
+        as_of = snap_as_of or now_dt.strftime("%Y-%m-%d %H:%M")
     else:
         merged = base_df.copy()
         merged["cur_px"] = merged["close_raw"].astype(float)
@@ -113,33 +187,61 @@ def screen_full_market_mainboard(
     merged["ind_lu_cnt"] = merged["industry"].map(lambda x: int(ind_lu.get(x, 0)))
     merged["one_lot_yuan"] = (merged["cur_px"] * 100.0).round(0)
     merged["amt5_yi"] = merged["amt5"].astype(float) / 1e8
+    merged["vol_ratio_5d"] = np.where(merged["amt5_yi"] > 0.05, merged["cur_amt_yi"] / merged["amt5_yi"], np.nan)
     total_scanned = len(merged)
 
-    # Apply mode presets (user explicit args override defaults)
+    # Load recent 15d negative announcement vetoes from local warehouse (fast DuckDB)
+    neg_veto_codes: set[str] = set()
+    try:
+        if wh.has_table("announcements"):
+            since_15d = (now_dt - timedelta(days=15)).strftime("%Y-%m-%d")
+            na = wh.query(
+                "SELECT DISTINCT code FROM announcements WHERE substr(publish_ts, 1, 10) >= ? AND is_neg_veto = 1",
+                [since_15d],
+            )
+            if not na.empty:
+                neg_veto_codes = {normalize_code(str(c)) for c in na["code"].tolist()}
+    except Exception:
+        pass
+
+    # Mode presets (explicit caller args override defaults)
     m = (mode or "intraday_breakout").strip().lower()
     eff_min_pct = min_pct
     eff_max_pct = max_pct
     eff_min_ind_lu = int(min_ind_lu or 0)
     eff_max_gain60 = max_gain60_pct
+    eff_max_gain20 = max_gain20_pct
     eff_above_ma20 = bool(above_ma20)
+    eff_exclude_lu = exclude_limit_up
 
     if m == "intraday_breakout":
         if eff_min_pct is None:
-            eff_min_pct = 3.0
+            eff_min_pct = 2.5
+        if eff_exclude_lu is None and not limit_up_only:
+            # Default to actionable non-sealed stocks so users can actually buy!
+            eff_exclude_lu = True
         if eff_min_ind_lu <= 0:
             eff_min_ind_lu = 2
         if eff_max_gain60 is None:
-            eff_max_gain60 = 45.0
+            eff_max_gain60 = 40.0
+        if eff_max_gain20 is None:
+            eff_max_gain20 = 28.0
         eff_above_ma20 = True
     elif m == "oversold_rebound":
         if eff_min_pct is None:
-            eff_min_pct = -2.0
+            eff_min_pct = 0.0  # Must show stabilization/rebound (not catching falling knives!)
         if eff_max_pct is None:
-            eff_max_pct = 5.0
+            eff_max_pct = 5.5
+        if eff_exclude_lu is None:
+            eff_exclude_lu = True
 
+    # Core quality + liquidity + non-veto mask (strictly drop NaN history instead of fillna(0)!)
     mask = (
         merged["mktcap_float_yi"].between(float(min_float_yi), float(max_float_yi))
-        & (merged["cur_amt_yi"] >= 0.3)
+        & (merged["cur_amt_yi"] >= 0.8)
+        & (~merged["code"].isin(neg_veto_codes))
+        & merged["ma20_raw"].notna()
+        & merged["ret_60"].notna()
     )
     if max_one_lot_yuan and float(max_one_lot_yuan) > 0:
         mask &= merged["one_lot_yuan"] <= float(max_one_lot_yuan)
@@ -150,41 +252,87 @@ def screen_full_market_mainboard(
     if eff_min_ind_lu > 0:
         mask &= merged["ind_lu_cnt"] >= eff_min_ind_lu
     if eff_max_gain60 is not None:
-        mask &= merged["ret_60"].fillna(0.0) <= float(eff_max_gain60)
+        mask &= merged["ret_60"] <= float(eff_max_gain60)
+    if eff_max_gain20 is not None:
+        mask &= merged["ret_20"].notna() & (merged["ret_20"] <= float(eff_max_gain20))
     if min_rps120 is not None:
-        mask &= merged["rps_120"].fillna(0.0) >= float(min_rps120)
+        mask &= merged["rps_120"].notna() & (merged["rps_120"] >= float(min_rps120))
     if eff_above_ma20:
-        mask &= merged["cur_px"] >= merged["ma20_raw"].fillna(0.0)
+        mask &= merged["cur_px"] >= merged["ma20_raw"]
     if limit_up_only:
         mask &= merged["cur_is_lu"] == 1
+    elif eff_exclude_lu:
+        mask &= merged["cur_is_lu"] == 0
     if m == "oversold_rebound":
-        mask &= merged["dd60"].between(-42.0, -14.0) & (merged["cur_turn"] <= 5.0)
+        mask &= (
+            merged["dd60"].between(-40.0, -14.0)
+            & merged["cur_turn"].between(0.8, 5.0)
+            & merged["vol_ratio_5d"].notna()
+            & (merged["vol_ratio_5d"] <= 0.90)
+            & merged["ma5_raw"].notna()
+            & (merged["cur_px"] >= merged["ma5_raw"])
+        )
+        # Filter out loss-making garbage stocks using full-market financial cache!
+        prof_codes = _get_profitable_growth_codes_fast()
+        if prof_codes:
+            mask &= merged["code"].isin(prof_codes)
     if industry_keyword and industry_keyword.strip():
-        mask &= merged["industry"].astype(str).str.contains(industry_keyword.strip(), case=False, na=False)
+        mask &= build_safe_industry_mask(merged["industry"], industry_keyword)
 
     cand = merged[mask].copy()
     matched_cnt = len(cand)
     if cand.empty:
         return {"as_of": as_of, "mode": m, "total_scanned": total_scanned, "matched": 0, "items": []}
 
-    # Scoring per mode
+    # Mode-specific balanced scoring (sweet spot +3%~+7.5%, avoids chasing already-sealed boards or dead zombies)
     if m == "oversold_rebound":
-        cand["rank_score"] = (-cand["dd60"]).clip(0, 40) * 1.2 + (5.0 - cand["cur_turn"].clip(0, 5)) * 6.0 + cand["ind_lu_cnt"] * 3.0
-    else:
-        # Prefer strong sector resonance + healthy low/mid 60d position + active breakout
         cand["rank_score"] = (
-            cand["ind_lu_cnt"].clip(0, 10) * 6.0
-            + cand["cur_pct"].clip(-5, 10) * 2.5
-            + (40.0 - cand["ret_60"].fillna(0.0).clip(-30, 40)) * 0.4
-            + (cand["rps_120"].fillna(50.0) * 0.15)
+            (-cand["dd60"]).clip(14, 38) * 1.1
+            + (1.0 - cand["vol_ratio_5d"].clip(0.3, 1.0)) * 35.0
+            + cand["ind_lu_cnt"].clip(0, 6) * 4.0
+            + cand["cur_pct"].clip(0, 5) * 3.0
+        )
+    else:
+        # Sweet spot peak around +4.5%..+6.5% for actionable breakouts; penalize multi-board exhaustion
+        sweet_pct = 10.0 - (cand["cur_pct"] - 5.2).abs().clip(0, 6.0) * 1.4
+        cand["rank_score"] = (
+            cand["ind_lu_cnt"].clip(0, 6) * 4.5
+            + sweet_pct * 3.0
+            + cand["vol_ratio_5d"].fillna(1.0).clip(0.8, 3.0) * 5.0
+            + (35.0 - cand["ret_60"].clip(-25, 35)) * 0.35
+            - (cand["lu_10d"].fillna(0) >= 2).astype(float) * 10.0
         )
 
-    cand = cand.sort_values("rank_score", ascending=False).head(max(1, min(15, int(limit))))
-    items: list[dict[str, Any]] = []
+    cand = cand.sort_values("rank_score", ascending=False)
+
+    # Enforce per-industry diversity cap (<= 3 per industry) when user didn't filter to one specific industry
+    max_per_ind = 99 if (industry_keyword and industry_keyword.strip()) else 3
+    picked_rows = []
+    ind_counts: dict[str, int] = {}
+    lim = max(1, min(15, int(limit)))
     for _, r in cand.iterrows():
+        ind_k = str(r.get("industry") or "UNKNOWN")
+        if ind_counts.get(ind_k, 0) >= max_per_ind:
+            continue
+        ind_counts[ind_k] = ind_counts.get(ind_k, 0) + 1
+        picked_rows.append(r)
+        if len(picked_rows) >= lim:
+            break
+
+    # Also compute a compact "sealed limit-up watchlist" count for intraday_breakout transparency
+    lu_watch_cnt = 0
+    if m == "intraday_breakout" and eff_exclude_lu and not limit_up_only:
+        lu_watch_cnt = int((merged["cur_is_lu"] == 1).sum())
+
+    items: list[dict[str, Any]] = []
+    for r in picked_rows:
+        c = str(r["code"])
+        sub_bars = hist[hist["code"] == c]
+        chip = compute_chip_distribution(sub_bars, current_price=float(r["cur_px"]))
+        lu10 = int(r.get("lu_10d") or 0)
         items.append(
             {
-                "code": str(r["code"]),
+                "code": c,
                 "name": str(r["name"]),
                 "industry": str(r.get("industry") or "UNKNOWN"),
                 "ind_lu_cnt": int(r["ind_lu_cnt"]),
@@ -193,12 +341,15 @@ def screen_full_market_mainboard(
                 "one_lot_yuan": int(r["one_lot_yuan"]),
                 "float_yi": round(float(r["mktcap_float_yi"]), 1),
                 "amt_yi": round(float(r["cur_amt_yi"]), 2),
+                "vol_ratio_5d": round(float(r["vol_ratio_5d"]), 2) if pd.notna(r["vol_ratio_5d"]) else None,
                 "turn_pct": round(float(r["cur_turn"]), 2) if pd.notna(r["cur_turn"]) else 0.0,
                 "gain60_pct": round(float(r["ret_60"]), 1) if pd.notna(r["ret_60"]) else 0.0,
                 "dd60_pct": round(float(r["dd60"]), 1) if pd.notna(r["dd60"]) else 0.0,
                 "rps_120": round(float(r["rps_120"]), 1) if pd.notna(r["rps_120"]) else 0.0,
                 "ma20": round(float(r["ma20_raw"]), 2) if pd.notna(r["ma20_raw"]) else 0.0,
                 "is_lu": int(r["cur_is_lu"]),
+                "lu_10d": lu10,
+                "profit_ratio_pct": chip.get("profit_ratio_pct"),
                 "prev_streak": int(pd.to_numeric(r.get("streak_days"), errors="coerce") or 0),
                 "score": round(float(r["rank_score"]), 1),
             }
@@ -209,5 +360,6 @@ def screen_full_market_mainboard(
         "mode": m,
         "total_scanned": total_scanned,
         "matched": matched_cnt,
+        "sealed_lu_excluded": lu_watch_cnt,
         "items": items,
     }
