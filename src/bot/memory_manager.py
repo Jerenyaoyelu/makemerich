@@ -43,14 +43,19 @@ def get_memory_model() -> str:
     return (os.getenv("LLM_MEMORY_MODEL") or MEMORY_ECONOMY_MODEL).strip()
 
 
-def _call_economy_llm(system_prompt: str, user_prompt: str, max_tokens: int = 800) -> str:
-    """Fast, low-cost economy LLM call dedicated to background memory filtering & consolidation."""
+def _call_economy_llm(
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 800,
+    disable_thinking: bool = False,
+) -> str:
+    """Fast, low-cost economy LLM call dedicated to background memory filtering, consolidation, and Red-Team critic."""
     api_key = (os.getenv("LLM_API_KEY") or "").strip()
     if not api_key:
         return ""
     base_url = (os.getenv("LLM_BASE_URL") or "https://ark.cn-beijing.volces.com/api/v3").rstrip("/")
     model = get_memory_model()
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "temperature": 0.1,
         "max_tokens": max_tokens,
@@ -59,6 +64,8 @@ def _call_economy_llm(system_prompt: str, user_prompt: str, max_tokens: int = 80
             {"role": "user", "content": user_prompt},
         ],
     }
+    if disable_thinking:
+        payload["thinking"] = {"type": "disabled"}
     try:
         with build_session(
             {
@@ -67,6 +74,9 @@ def _call_economy_llm(system_prompt: str, user_prompt: str, max_tokens: int = 80
             }
         ) as s:
             r = s.post(f"{base_url}/chat/completions", json=payload, timeout=30)
+            if r.status_code in (400, 422) and disable_thinking:
+                payload.pop("thinking", None)
+                r = s.post(f"{base_url}/chat/completions", json=payload, timeout=30)
             r.raise_for_status()
             j = r.json()
         return str(j["choices"][0]["message"].get("content") or "").replace("\ufffd", "").strip()

@@ -317,8 +317,8 @@ def _run_bear_red_team_critic(user_query: str, tool_evidence: str) -> str:
             "严禁编造数据、严禁客套。若确实无硬伤仅需提示1条最大盈亏比风险。用1/2/3编号精炼输出。"
         )
         user_p = f"【用户买入提问】{user_query[:260]}\n\n【本轮真实核验数据】\n{tool_evidence[:3200]}"
-        crit = _call_economy_llm(sys_p, user_p, max_tokens=260)
-        return (crit or "").strip()[:600]
+        crit = _call_economy_llm(sys_p, user_p, max_tokens=400, disable_thinking=True)
+        return (crit or "").strip()[:650]
     except Exception as exc:
         log.warning("Bear red-team critic skipped: %s", exc)
         return ""
