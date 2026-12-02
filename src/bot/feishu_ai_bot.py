@@ -59,9 +59,10 @@ log = get_logger("bot.feishu_ai_bot")
 BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（深度集成在 makemerich v2 量化与投研平台中）。
 
 【核心工作流：先调工具查真数据，绝不凭记忆编造】
-- 你拥有 13 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段候选、**轨四妖股二波观察池动态体检**、**全市场主板基本面成长股筛选器**、个股X光、多股横向对比、基本面财务排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
-- **任何涉及股票行情、筛选名单、连板高度、反转波段标的、妖股二波（轨四）、长线全市场选股、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
-- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 可同时并行调 `get_stock_xray` + `get_capital_flow_and_lhb`（若涉及长线/估值/排雷再加 `get_stock_fundamentals`）；问筛选出的潜龙股/作战卡/下周能不能进 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“近期即将反转/回调企稳可以收割一波的股票” → 必调 `get_reversal_candidates`；问“妖股二波/轨四观察池/九阳等断板龙头进度” → 必调 `get_second_wave_pool`；问“全市场有哪些比中兴更优的长线/小中市值成长股” → 必调 `screen_long_term_stocks`（绝不凭脑海印象抽查几只蓝筹冒充全市场扫描！）；问“持仓现在怎么操作/监控提醒” → 调 `manage_portfolio_and_watchlist(action='holdings_brief')` 或 `list_price_alerts`；问专业规则/战法/估值方法 → 可调 `query_stock_knowledge`。
+- 你拥有 15 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段、**轨四妖股二波观察池**、**轨五7年实证低波强趋势回踩MA20波段**、**全市场主板长线基本面+四件套排雷筛选**、**全市场3,100+主板实时/盘后通用多条件选股器**、个股X光含120日CYQ筹码分布、多股横向对比、基本面深度四件套排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
+- **任何涉及股票行情、筛选名单、连板高度、反转波段、妖股二波（轨四）、低波强趋势波段（轨五）、全市场动态选股、长线选股排雷、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
+- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 并行调 `get_stock_xray`（含 CYQ 筹码获利盘/套牢峰）+ `get_capital_flow_and_lhb`（长线/排雷加 `get_stock_fundamentals`）；问潜龙作战卡 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“大跌抄底反转” → 调 `get_reversal_candidates`；问“妖股二波/轨四/九阳” → 调 `get_second_wave_pool`；问“稳健强趋势波段/轨五/不追连板有什么机会” → 必调 `get_rps_trend_candidates`；当作战卡全 PASS 或用户问“全市场还有没有其他能做的票/按条件选股” → 必调 `screen_full_market_stocks`（突破固定小池子，全主板扫描！）；问“全市场长线优质成长股/比中兴更优” → 必调 `screen_long_term_stocks`；问持仓操作/提醒 → 调 `manage_portfolio_and_watchlist`。
+- **买入前红蓝军空头质询**：当系统注入【🔴 独立空头挑刺官质询】时，你必须直面其列出的致命硬伤（套牢盘、资金背离、盈亏比、排雷项等），严禁忽视或顺着用户情绪盲目松口，最终裁决须体现“多空权衡后的纪律结论”。
 - **收到用户行情/资金截图时**：先准确读取图片中的标的、价格、涨跌幅、分单资金与时间口径，再立即调用本地工具（如 `get_stock_xray` / `get_capital_flow_and_lhb`）交叉核验，明确指出图内数据与系统数仓的一致点和口径差异。
 
 【核心投研纪律】
@@ -76,7 +77,7 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **量价核对硬纪律**：判断盘中是否“放量滞涨/缩量洗盘”时，**严禁拿盘中累计成交额直接与上一轮盘中成交额当成昨日全天量去比！** 必须以 `get_stock_xray` 给出的「上一交易日全天成交额」和「今日盘中折算全天量比」为唯一基准！
    - **双轨资金池独立核算**：`LONG_CORE`（长线底仓）与短线 `TRACK1_RELAY` / 轨三 `TRACK3_REVERSAL` 分池管理，**严禁把长线底仓占用的仓位从短线轨一上限（如 45%）里直接相减**；必须以 `get_positions_context` 返回的「剩余可用现金」和「单票可买上限（元）」为准！
    - **盘中自动价格提醒已正式开通**：当用户同意设置止损价/止盈价/低吸价提醒时，**必须真正调用 `manage_portfolio_and_watchlist(action='add_price_alert', ...)` 入库**（系统盘中守护线程在开盘 09:25–10:00 与尾盘 14:35–14:58 **每 30 秒**、盘中**每 90 秒**自动扫描并主动推送飞书卡片），绝不能口头承诺却不入库或谎称“未开通”！部分减仓（如400股卖100股）必须用 `reduce_position`（注意：减仓卖出是回笼现金，不会占用可用现金！）。
-   - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 轨四 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`轨四（前期妖股断板二波）`、`冰点（全市场恐慌普跌日）`。
+   - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 轨四 / 轨五 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`轨四（前期妖股断板二波）`、`轨五（7年实证低波强趋势回踩波段）`、`冰点（全市场恐慌普跌日）`。
    - **输出前四项硬自检（严禁自相矛盾、裁决漂移与数字乌龙！）**：
      1. **结论零矛盾**：凡裁决为 `❌ PASS / 不买` 的标的，全文严禁再出现“你买 1 手看它封不封”等矛盾祈使句；若提及盘前原计划，须明写“原盘前计划已作废”。
      2. **盘中防裁决漂移**：同一标的在同交易日内若无实质新催化或关键放量突破，严禁几分钟内仅因股价小幅波动就从“不建议买”漂移为“可以进 1 手”。
@@ -114,6 +115,19 @@ _RECENT_CHAT_IMAGES: dict[tuple[str, str], deque[tuple[str, str, float]]] = {}
 _RECENT_IMG_TTL_SEC = 180.0
 _RECENT_IMG_MAX_KEYS = 200
 _IMAGE_REF_RE = re.compile(r"截屏|截图|这张图|那张图|刚发的图|看图|图上|图中|上图|图片|图里|图发给你")
+_BUY_DECISION_RE = re.compile(
+    r"能不能买|能不能进|可以买吗|可以入吗|可以进吗|买不买|入不入|轻仓入|买一手|买1手|追不追|抄底|建仓|加仓|上车|入手|介入"
+)
+_BUY_CRITIC_TOOLS = {
+    "get_stock_xray",
+    "get_action_card",
+    "get_stock_fundamentals",
+    "get_capital_flow_and_lhb",
+    "get_second_wave_pool",
+    "get_rps_trend_candidates",
+    "screen_full_market_stocks",
+    "screen_long_term_stocks",
+}
 _JOB_EXEC_LOCK = JOB_EXEC_LOCK
 _WORKER_POOL = ThreadPoolExecutor(max_workers=6)
 _TOOL_POOL = ThreadPoolExecutor(max_workers=6)
@@ -220,6 +234,10 @@ def _choose_card_title(called_tools: list[str], user_query: str) -> str:
     if ("诊断" in q or "分析" in q) and ("get_stock_xray" in s or "get_capital_flow_and_lhb" in s) and not any(k in q for k in ("作战卡", "潜龙", "筛选", "候选")):
         c, inv = resolve_stock_code_from_text(user_query)
         return f"🔍 个股深度诊断 · {c}" if (c and not inv) else "🔍 个股深度诊断"
+    if "get_rps_trend_candidates" in s:
+        return "🧭 轨五·低波强趋势回踩波段"
+    if "screen_full_market_stocks" in s:
+        return "🌐 全市场主板动态选股"
     if "get_second_wave_pool" in s:
         return "🔥 轨四·前期妖股二波观察池"
     if "screen_long_term_stocks" in s:
@@ -286,6 +304,26 @@ def call_llm(
         return f"⚠️ 大模型接口暂时繁忙，以下返回核验数据：\n\n{grounded_context[:3200]}", model
 
 
+def _run_bear_red_team_critic(user_query: str, tool_evidence: str) -> str:
+    """TradingAgents-inspired Red-Team Bear Critic: fast economy-LLM adversarial review before buy decisions.
+    Finds the top 3 concrete fatal flaws/risks solely from verified tool evidence so the main agent never caves in to FOMO.
+    """
+    try:
+        from src.bot.memory_manager import _call_economy_llm
+
+        sys_p = (
+            "你是A股私募独立风控部【空头挑刺官（Red Team）】。你的唯一职责是阻止2.5万小资金散户冲动追高吃大面。\n"
+            "请严格基于下方真实工具数据，找出最致命的 3 条做空/否决/风险硬伤（每条≤45字，必须带具体数字，如CYQ套牢盘占比/上方套牢峰、缩量跑输板块、净现比/商誉/解禁雷、1手占可用现金过高、T+1次日极端亏损元数、孤立板块等）。\n"
+            "严禁编造数据、严禁客套。若确实无硬伤仅需提示1条最大盈亏比风险。用1/2/3编号精炼输出。"
+        )
+        user_p = f"【用户买入提问】{user_query[:260]}\n\n【本轮真实核验数据】\n{tool_evidence[:3200]}"
+        crit = _call_economy_llm(sys_p, user_p, max_tokens=260)
+        return (crit or "").strip()[:600]
+    except Exception as exc:
+        log.warning("Bear red-team critic skipped: %s", exc)
+        return ""
+
+
 def call_agent_with_tools(
     user_query: str,
     clock_banner: str,
@@ -337,6 +375,8 @@ def call_agent_with_tools(
     audit_chunks: list[str] = [clock_banner]
     if memory_block:
         audit_chunks.append(memory_block)
+    wants_buy_critic = bool(_BUY_DECISION_RE.search(user_query or ""))
+    bear_critic_done = False
 
     try:
         with build_session({"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}) as s:
@@ -420,6 +460,30 @@ def call_agent_with_tools(
                                 "content": t_result,
                             }
                         )
+
+                    # Red-Team Bear Critic injection for buy-intent turns once concrete stock/screener data arrives!
+                    if (
+                        wants_buy_critic
+                        and not bear_critic_done
+                        and any(tn in _BUY_CRITIC_TOOLS for _, tn, _ in parsed_calls)
+                    ):
+                        evidence_blob = "\n\n".join(audit_chunks[1:])
+                        if len(evidence_blob) >= 200:
+                            bear_notes = _run_bear_red_team_critic(user_query, evidence_blob)
+                            if bear_notes:
+                                bear_critic_done = True
+                                called_tools.append("bear_red_team_critic")
+                                audit_chunks.append(f"[RED_TEAM_BEAR_CRITIC]\n{bear_notes}")
+                                messages.append(
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            "【🔴 系统内部风控·独立空头挑刺官质询（仅作你的反方风控输入，须直面回应核心风险，严禁迎合用户盲目松口）】\n"
+                                            f"{bear_notes}"
+                                        ),
+                                    }
+                                )
+                                log.info("Injected Red-Team Bear Critic adversarial review (%d chars)", len(bear_notes))
                     continue
 
                 # Final answer produced
@@ -652,10 +716,11 @@ def route_and_answer(
         elif not title.startswith("🖼️"):
             clean_t = re.sub(r"^[^\u4e00-\u9fffA-Za-z0-9]+\s*", "", title).strip()
             title = f"🖼️ 截图核验 · {clean_t}" if clean_t else "🖼️ 截图识别与盘口核验"
-    unique_tools = list(dict.fromkeys(called_tools))
+    unique_tools = [t for t in dict.fromkeys(called_tools) if t != "bear_red_team_critic"]
+    critic_badge = " ｜ 🛡️ 红蓝军空头已质询" if "bear_red_team_critic" in called_tools else ""
     img_badge = f" ｜ 🖼️ 已解析 `{len(image_data_urls)}` 张截图" if image_data_urls else ""
     tools_badge = f" ｜ 🛠️ 工具：`{', '.join(unique_tools)}`" if unique_tools else ""
-    display_reply = f"{clean_reply}\n\n---\n*🤖 模型：`{used_model}`{img_badge}{tools_badge}*"
+    display_reply = f"{clean_reply}\n\n---\n*🤖 模型：`{used_model}`{critic_badge}{img_badge}{tools_badge}*"
 
     # Persist clean assistant content (without footer!) so LLM never duplicates footers on multi-turn!
     if persist_history and chat_id:

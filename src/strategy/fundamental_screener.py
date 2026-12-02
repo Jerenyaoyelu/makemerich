@@ -160,6 +160,7 @@ def screen_full_market_long_term(
     industry_keyword: str = "",
     max_one_lot_yuan: float = 0.0,
     main_board_only: bool = True,
+    strict_risk_filter: bool = True,
     limit: int = 10,
 ) -> dict[str, Any]:
     """True full-market A-share fundamental screener (joins Eastmoney full-market financials + local Parquet market/MA60)."""
@@ -228,19 +229,45 @@ def screen_full_market_long_term(
         return round(s_roe + s_rev + s_prof + s_pe + s_gm, 2)
 
     cand["score"] = cand.apply(_score_row, axis=1)
-    cand = cand.sort_values("score", ascending=False).head(max(1, min(20, int(limit))))
+    # Over-fetch slightly so strict 4-pillar risk screening still leaves `limit` clean picks
+    pool_size = max(1, min(20, int(limit)))
+    top_cand = cand.sort_values("score", ascending=False).head(min(len(cand), pool_size + (4 if strict_risk_filter else 0)))
 
-    # Enrich MA60 distance & 60d gain from local DuckDB daily_bars for top picks
+    # Concurrent 4-pillar deep risk screening (goodwill, deducted profit, cashflow, pledge, 90d unlock, 4Q continuity)
+    from concurrent.futures import ThreadPoolExecutor
+    from src.collectors.em_fundamentals import fetch_stock_risk_profile
+
+    top_codes = [str(c) for c in top_cand["code"].tolist()]
+    risk_map: dict[str, dict[str, Any]] = {}
+    if top_codes:
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = {ex.submit(fetch_stock_risk_profile, c): c for c in top_codes}
+            for fut, code_k in futs.items():
+                try:
+                    risk_map[code_k] = fut.result(timeout=10)
+                except Exception:
+                    risk_map[code_k] = {}
+
+    # Enrich MA60 distance & 3-year price percentile from local DuckDB daily_bars for top picks
     wh = DuckDBWarehouse()
     items: list[dict[str, Any]] = []
-    for _, r in cand.iterrows():
+    vetoed_by_risk = 0
+    for _, r in top_cand.iterrows():
         c = str(r["code"])
+        rk = risk_map.get(c) or {}
+        rflags = rk.get("risk_flags") or []
+        has_hard_red = any("🚨" in f for f in rflags)
+        if strict_risk_filter and has_hard_red:
+            vetoed_by_risk += 1
+            continue
+
         ma60 = None
         dist_ma60 = None
         gain60 = None
+        price_pct_3y = None
         if wh.has_table("daily_bars"):
             b = wh.query(
-                "SELECT close_raw, adj_factor FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 65",
+                "SELECT close_raw, adj_factor FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 750",
                 [c],
             )
             if not b.empty:
@@ -248,6 +275,10 @@ def screen_full_market_long_term(
                 af_s = af_s.where(af_s > 0, 1.0).fillna(1.0)
                 cl_s = pd.to_numeric(b["close_raw"], errors="coerce")
                 cur_af = float(af_s.iloc[0])
+                adj_all = (cl_s * af_s).dropna()
+                if len(adj_all) >= 60:
+                    cur_adj = float(adj_all.iloc[0])
+                    price_pct_3y = round(float((adj_all <= cur_adj).mean() * 100.0), 0)
                 if len(b) >= 60 and cl_s.head(60).notna().all():
                     ma60_val = float((cl_s.head(60) * af_s.head(60)).mean() / cur_af)
                     if pd.notna(ma60_val) and ma60_val > 0:
@@ -279,13 +310,22 @@ def screen_full_market_long_term(
                 "ma60": round(ma60, 2) if (ma60 is not None and pd.notna(ma60) and ma60 > 0) else None,
                 "dist_ma60_pct": dist_ma60,
                 "gain60_pct": gain60,
+                "price_pct_3y": price_pct_3y,
+                "goodwill_equity_pct": rk.get("goodwill_equity_pct"),
+                "cash_to_profit_ratio": rk.get("cash_to_profit_ratio"),
+                "rev_4q_all_positive": rk.get("rev_4q_all_positive"),
+                "holder_ratio_pct": rk.get("holder_ratio_pct"),
+                "risk_flags": rflags,
                 "score": float(r["score"]),
             }
         )
+        if len(items) >= pool_size:
+            break
 
     return {
         "report_date": report_date,
         "total_scanned": total_scanned,
         "matched": matched_cnt,
+        "vetoed_by_risk": vetoed_by_risk,
         "items": items,
     }

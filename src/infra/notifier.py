@@ -154,6 +154,7 @@ def format_evening_card_markdown(
     watchlist_veto_lines: list[str] | None = None,
     reversal_df: pd.DataFrame | None = None,
     second_wave_lines: list[str] | None = None,
+    rps_trend_lines: list[str] | None = None,
     avail_cash_yuan: float | None = None,
 ) -> tuple[str, str, str]:
     """Build (title, header_color, markdown) for 18:15 daily post-close Feishu push."""
@@ -227,6 +228,10 @@ def format_evening_card_markdown(
     if second_wave_lines:
         lines.append("---")
         lines.extend(second_wave_lines)
+
+    if rps_trend_lines:
+        lines.append("---")
+        lines.extend(rps_trend_lines)
 
     lines.append("---")
     lines.append("⚠️ *纪律提醒：当前 0/41 机械开盘买点通过7年准入，严禁09:25盲目挂单，须等明日09:25推送后再结合09:30–10:30分时承接确认。*")

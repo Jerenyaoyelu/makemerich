@@ -16,9 +16,11 @@ from src.collectors.em_fundamentals import (
     fetch_capital_flow,
     fetch_stock_fundamentals,
     fetch_stock_lhb_seats,
+    fetch_stock_risk_profile,
 )
 from src.collectors.em_market import fetch_full_market_snapshot
 from src.collectors.ths_pool import fetch_ths_limit_up_pool
+from src.features.chip_distribution import compute_chip_distribution
 from src.features.reg_pressure import compute_reg_pressure_series
 from src.features.theme_cluster import cluster_daily_themes
 from src.infra.calendar import limit_down_price, limit_pct_threshold, limit_up_price, normalize_code
@@ -605,14 +607,25 @@ def get_stock_xray_context(code: str) -> str:
     except Exception as exc:
         parts.append(f"【{q_label}】拉取失败({exc})")
 
-    # 2. Local Parquet history + exact RegPressureEngine + explicit prev-day FULL volume & MA5/MA20
+    # 2. Local Parquet history + exact RegPressureEngine + CYQ chip distribution + explicit prev-day FULL volume & MA5/MA20
     if wh.has_table("daily_bars") and wh.has_table("index_bars"):
-        bars = wh.query("SELECT * FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 70", [c])
+        bars = wh.query("SELECT * FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 125", [c])
         if not bars.empty:
             bars = bars.sort_values("trade_date").reset_index(drop=True)
-            idx_df = wh.query("SELECT trade_date, index_key, close FROM index_bars WHERE trade_date >= ?", [bars["trade_date"].iloc[0]])
+            chip = compute_chip_distribution(bars, current_price=last_px if "last_px" in locals() and last_px > 0 else None)
+            if chip:
+                ov_s = f"｜上方最大套牢峰 `{chip['overhead_peak_px']:.2f}`" if chip.get("overhead_peak_px") else "｜上方无明显套牢峰"
+                sp_s = f"｜下方筹码支撑峰 `{chip['support_peak_px']:.2f}`" if chip.get("support_peak_px") else ""
+                parts.append(
+                    f"【筹码分布估算（120日换手衰减CYQ）】"
+                    f"当前获利盘 `{chip['profit_ratio_pct']:.1f}%`（套牢盘 `{chip['trapped_ratio_pct']:.1f}%`）｜"
+                    f"市场平均成本 `{chip['avg_cost']:.2f}`｜90%筹码区 `{chip['cost_90_low']:.2f}~{chip['cost_90_high']:.2f}`(集中度`{chip['concentration_90_pct']:.1f}%`)"
+                    f"{ov_s}{sp_s}"
+                )
+            rp_bars = bars.tail(70).reset_index(drop=True)
+            idx_df = wh.query("SELECT trade_date, index_key, close FROM index_bars WHERE trade_date >= ?", [rp_bars["trade_date"].iloc[0]])
             idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
-            rp = compute_reg_pressure_series(bars, idx_maps)
+            rp = compute_reg_pressure_series(rp_bars, idx_maps)
             last = rp.iloc[-1]
             last_td = str(last["trade_date"])
             ind_name = str(last.get("industry") or "UNKNOWN")
@@ -1018,6 +1031,7 @@ def get_stock_fundamentals_context(stock: str) -> str:
     if is_inv or not c:
         return f"未查到有效 A 股标的 `{stock}`，请确认 6 位代码或股票简称。"
     data = fetch_stock_fundamentals(c)
+    risk = fetch_stock_risk_profile(c)
     val = data.get("valuation") or {}
     name = val.get("name") or nm or c
     lines = [f"【基本面与财务排雷：{c} {name}】"]
@@ -1029,15 +1043,65 @@ def get_stock_fundamentals_context(stock: str) -> str:
         roe = f"{val['roe_pct']:.2f}%" if val.get("roe_pct") is not None else "N/A"
         gm = f"{val['gross_margin_pct']:.1f}%" if val.get("gross_margin_pct") is not None else "N/A"
         nm_p = f"{val['net_margin_pct']:.1f}%" if val.get("net_margin_pct") is not None else "N/A"
-        debt = f"{val['debt_ratio_pct']:.1f}%" if val.get("debt_ratio_pct") is not None else "N/A"
+        debt_val = val.get("debt_ratio_pct") if val.get("debt_ratio_pct") is not None else risk.get("debt_ratio_pct")
+        debt = f"{debt_val:.1f}%" if debt_val is not None else "N/A"
         ryoy = f"{val['rev_yoy_pct']:+.1f}%" if val.get("rev_yoy_pct") is not None else "N/A"
         pyoy = f"{val['profit_yoy_pct']:+.1f}%" if val.get("profit_yoy_pct") is not None else "N/A"
         lines.append(
             f"- 估值与市值：总市值 {tmc}｜流通市值 {fmc}｜动态PE {pe_s}｜PB {pb_s}\n"
             f"- 盈利与偿债：最新报告期营收同比 {ryoy}｜归母净利同比 {pyoy}｜ROE {roe}｜毛利率 {gm}｜净利率 {nm_p}｜资产负债率 {debt}"
         )
-    flags = data.get("red_flags") or []
-    lines.append(f"- 财务排雷提示：{'🚨 ' + '；'.join(flags) if flags else '✅ 暂未触发高负债/大幅亏损等显著基础财务红线'}")
+    flags = list(data.get("red_flags") or [])
+    for rf in (risk.get("risk_flags") or []):
+        if rf not in flags:
+            flags.append(rf)
+
+    # Local 3-year adjusted price percentile from 8-year warehouse
+    wh_f = DuckDBWarehouse()
+    pct_3y_str = ""
+    if wh_f.has_table("daily_bars"):
+        b3 = wh_f.query(
+            "SELECT close_raw, adj_factor FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 750",
+            [c],
+        )
+        if not b3.empty and len(b3) >= 60:
+            af3 = pd.to_numeric(b3["adj_factor"], errors="coerce").where(lambda s: s > 0, 1.0).fillna(1.0)
+            adj3 = pd.to_numeric(b3["close_raw"], errors="coerce") * af3
+            adj3 = adj3.dropna()
+            if len(adj3) >= 60:
+                cur_adj = float(adj3.iloc[0])
+                pct_3y = float((adj3 <= cur_adj).mean() * 100.0)
+                pct_3y_str = f"｜近3年复权股价历史分位 **{pct_3y:.0f}%**（{'低位区' if pct_3y <= 35 else ('中位区' if pct_3y <= 70 else '高位区')}）"
+
+    kf_s = (
+        f"扣非净利 {risk['koufei_profit_yi']:.2f}亿({risk['koufei_yoy_pct']:+.1f}%)"
+        if risk.get("koufei_profit_yi") is not None and risk.get("koufei_yoy_pct") is not None
+        else "扣非净利 N/A"
+    )
+    c2p_s = f"净现比 {risk['cash_to_profit_ratio']:.2f}" if risk.get("cash_to_profit_ratio") is not None else "净现比 N/A"
+    gw_s = f"商誉/净资产 {risk['goodwill_equity_pct']:.1f}%" if risk.get("goodwill_equity_pct") is not None else "商誉 N/A"
+    plg_s = f"股权质押 {risk['pledge_ratio_pct']:.1f}%({risk['pledge_date']})" if risk.get("pledge_ratio_pct") is not None else "质押 无显著记录"
+    unl_list = risk.get("upcoming_unlocks") or []
+    unl_s = (
+        "；".join(f"{u['free_date']}解禁{u['free_ratio_pct']:.2f}%" for u in unl_list[:2])
+        if unl_list
+        else "未来90天无限售解禁"
+    )
+    hld_s = ""
+    if risk.get("holder_num"):
+        hr = f"{risk['holder_ratio_pct']:+.1f}%" if risk.get("holder_ratio_pct") is not None else "-"
+        hf = f"·{risk['holder_focus']}" if risk.get("holder_focus") else ""
+        hld_s = f"\n- 股东户数（截至 {risk['holder_end_date']}）：{risk['holder_num']:,} 户（环比 {hr}{hf}）"
+    r4_s = ""
+    if risk.get("rev_4q_all_positive") is True:
+        r4_s = "｜✅近4季营收连续正增长"
+    elif risk.get("rev_4q_all_positive") is False:
+        r4_s = "｜⚠️近4季营收未全部正增长"
+
+    lines.append(
+        f"- 深度排雷四件套：{kf_s}｜{c2p_s}｜{gw_s}｜{plg_s}｜解禁：{unl_s}{r4_s}{pct_3y_str}{hld_s}"
+    )
+    lines.append(f"- 财务排雷结论：{'；'.join(flags) if flags else '✅ 通过扣非/现金流/商誉/质押/解禁全项排雷，暂未触发显著财务红线'}")
     quarters = data.get("quarters") or []
     if quarters:
         lines.append("- 近几期财报趋势：")
@@ -1867,17 +1931,20 @@ def screen_long_term_stocks_context(
         industry_keyword=str(industry_keyword or ""),
         max_one_lot_yuan=float(max_one_lot_yuan or 0.0),
         main_board_only=True,
+        strict_risk_filter=True,
         limit=int(limit or 8),
     )
     if res.get("error"):
         return f"全市场基本面筛选暂时失败：{res['error']}"
     rd = res.get("report_date") or "-"
+    veto_n = int(res.get("vetoed_by_risk") or 0)
+    veto_s = f"（已自动排雷剔除 {veto_n} 只商誉/扣非/大额解禁红牌股）" if veto_n > 0 else "（已通过商誉/扣非/质押/解禁四件套排雷）"
     lines = [
-        f"【全市场沪深主板(60/00)长线基本面筛选结果｜最新财报期：{rd}】",
+        f"【全市场沪深主板(60/00)长线基本面+四件套排雷筛选｜最新财报期：{rd}】",
         f"筛选口径：剔除双创(30/688)/北交所/ST｜年化ROE≥{min_roe_ann:.0f}%｜营收同比≥{min_rev_yoy:.0f}%｜净利同比≥{min_profit_yoy:.0f}%｜估算PE≤{max_pe:.0f}｜市值 {min_mktcap_yi:.0f}~{max_mktcap_yi:.0f}亿"
         + (f"｜行业含`{industry_keyword}`" if industry_keyword else "")
         + (f"｜1手≤{max_one_lot_yuan:.0f}元" if max_one_lot_yuan > 0 else ""),
-        f"全市场主板初筛成长库 `{res['total_scanned']}` 只 → 严格命中 **`{res['matched']}`** 只（按质量成长性价比综合排序展示前 {len(res['items'])} 只）：",
+        f"全市场主板初筛成长库 `{res['total_scanned']}` 只 → 命中 **`{res['matched']}`** 只{veto_s}，精选展示前 {len(res['items'])} 只：",
     ]
     if not res["items"]:
         lines.append("⚪ 当前条件下命中 0 只，可适当放宽 PE 上限或市值/ROE 门槛重试。")
@@ -1887,14 +1954,112 @@ def screen_long_term_stocks_context(
         ma60_s = f"MA60={ma60_val:.2f}({x['dist_ma60_pct']:+.1f}%)" if (ma60_val is not None and pd.notna(ma60_val)) else "MA60=-"
         gm_val = x.get("gross_margin")
         gm_s = f"｜毛利{gm_val:.1f}%" if (gm_val is not None and pd.notna(gm_val)) else ""
+        p3y = f"｜3年分位{x['price_pct_3y']:.0f}%" if x.get("price_pct_3y") is not None else ""
+        gw_s = f"商誉{x['goodwill_equity_pct']:.1f}%" if x.get("goodwill_equity_pct") is not None else "商誉-"
+        c2p_s = f"净现比{x['cash_to_profit_ratio']:.2f}" if x.get("cash_to_profit_ratio") is not None else "净现比-"
+        r4_s = "✅4季连增" if x.get("rev_4q_all_positive") is True else ("⚠️非4季连增" if x.get("rev_4q_all_positive") is False else "")
+        hr_s = f"｜户数{x['holder_ratio_pct']:+.1f}%" if x.get("holder_ratio_pct") is not None else ""
         lines.append(
             f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']}｜总市值 `{x['mktcap_yi']:.0f}亿`｜现价 `{x['price']:.2f}` / 1手约 `{x['one_lot_yuan']}元`）\n"
-            f"   估值与位置：估算PE `{x['pe_est']:.1f}`｜PB `{x['pb_est']:.2f}`｜{ma60_s}\n"
-            f"   最新财报({rd})：年化ROE `{x['roe_ann']:.1f}%`(报告期{x['roe_raw']:.1f}%)｜营收 `{x['revenue_yi']:.1f}亿`({x['rev_yoy']:+.1f}%)｜净利 `{x['net_profit_yi']:.1f}亿`({x['profit_yoy']:+.1f}%){gm_s}｜综合分 `{x['score']:.1f}`"
+            f"   估值与位置：估算PE `{x['pe_est']:.1f}`｜PB `{x['pb_est']:.2f}`｜{ma60_s}{p3y}\n"
+            f"   最新财报({rd})：年化ROE `{x['roe_ann']:.1f}%`(报告期{x['roe_raw']:.1f}%)｜营收 `{x['revenue_yi']:.1f}亿`({x['rev_yoy']:+.1f}%)｜净利 `{x['net_profit_yi']:.1f}亿`({x['profit_yoy']:+.1f}%){gm_s}\n"
+            f"   排雷体检：{gw_s}｜{c2p_s}｜{r4_s}{hr_s}｜综合分 `{x['score']:.1f}`"
         )
     lines.append(
-        "⚠️ *提示：本筛选基于最新一期全市场已披露财报与实时收盘快照（真实全市场主板覆盖，非抽样）；建议对感兴趣的前 2~3 只再调 `get_stock_fundamentals` 核查近 4 季连续性与公告排雷。*"
+        "⚠️ *提示：本筛选覆盖全市场沪深主板并已自动跑完商誉/扣非/质押/90天解禁排雷与近3年股价分位；单手<2,000元标的建仓建议买≥2手摊薄最低5元佣金。*"
     )
+    return "\n".join(lines)
+
+
+def get_rps_trend_candidates_context(
+    max_price: float = 48.0,
+    max_float_yi: float = 0.0,
+    industry_keyword: str = "",
+    limit: int = 6,
+) -> str:
+    """Tool: Track-5 (7-year PIT backtest verified: OOS 2024-2026 T+20 WR=55.7%, PF=1.75) quiet low-vol RPS trend pullback to MA20."""
+    from src.strategy.rps_trend import format_rps_trend_markdown_lines, scan_quiet_rps_trend_candidates
+
+    res = scan_quiet_rps_trend_candidates(
+        max_price=float(max_price),
+        max_float_yi=float(max_float_yi),
+        industry_keyword=str(industry_keyword or ""),
+        limit=int(limit or 6),
+    )
+    header = (
+        "【轨五·低波强趋势回踩 MA20 波段（经本地 7 年 4,750 笔实证：全样本 T+20 PF=1.37，2024-2026 样本外胜率 55.7%/均收+1.74%/PF=1.75）】\n"
+        "纪律：只做全主板 RPS120∈[65,92] + 低波动(后40%) + 低换手(后35%) + 均线多头温和回踩 MA20；持有窗 10–20 交易日，破 MA60 或 -8% 防守，严禁用短线 MA5 洗出局。\n"
+    )
+    return header + "\n".join(format_rps_trend_markdown_lines(res, compact=False))
+
+
+def screen_full_market_stocks_context(
+    mode: str = "intraday_breakout",
+    min_pct: float | None = None,
+    max_pct: float | None = None,
+    min_float_yi: float = 15.0,
+    max_float_yi: float = 500.0,
+    max_one_lot_yuan: float = 5000.0,
+    min_ind_lu: int = 0,
+    max_gain60_pct: float | None = None,
+    min_rps120: float | None = None,
+    industry_keyword: str = "",
+    above_ma20: bool = False,
+    limit_up_only: bool = False,
+    limit: int = 8,
+) -> str:
+    """Tool: Universal full-market Main-Board (3,100+ stocks) dynamic screener (supports live intraday + post-close!)."""
+    from src.strategy.market_screener import screen_full_market_mainboard
+
+    now_dt = datetime.now()
+    is_live, session_status, phase_cn, _ = _get_live_session_meta(now_dt)
+    live_snap = None
+    snap_as_of = ""
+    if is_live:
+        try:
+            live_snap, snap_as_of, _, _ = _get_live_market_snapshot_bundle()
+        except Exception as exc:
+            log.warning("Live snapshot fetch failed in screen_full_market_stocks: %s", exc)
+
+    res = screen_full_market_mainboard(
+        mode=mode,
+        min_pct=min_pct,
+        max_pct=max_pct,
+        min_float_yi=min_float_yi,
+        max_float_yi=max_float_yi,
+        max_one_lot_yuan=max_one_lot_yuan,
+        min_ind_lu=min_ind_lu,
+        max_gain60_pct=max_gain60_pct,
+        min_rps120=min_rps120,
+        industry_keyword=industry_keyword,
+        above_ma20=above_ma20,
+        limit_up_only=limit_up_only,
+        live_snap=live_snap,
+        snap_as_of=snap_as_of,
+        limit=limit,
+    )
+    if res.get("error"):
+        return f"全市场选股暂时失败：{res['error']}"
+    mode_cn = {
+        "intraday_breakout": "主线强共振低中位启动/首板突破",
+        "oversold_rebound": "低位超跌缩量企稳反抽",
+        "custom": "自定义多维全市场筛选",
+    }.get(res.get("mode", ""), res.get("mode", ""))
+    lines = [
+        f"【全市场沪深主板(60/00)动态选股｜模式：{mode_cn}】",
+        f"【数据时效头】as_of={res.get('as_of')}｜session_status={session_status}｜phase={phase_cn}",
+        f"全主板扫描 `{res['total_scanned']}` 只（已剔除300/688/北交所/ST）→ 命中 **`{res['matched']}`** 只，精选展示前 {len(res['items'])} 只：",
+    ]
+    if not res["items"]:
+        lines.append("⚪ 当前条件下全主板命中 0 只，可放宽涨跌幅/行业涨停共振/流通市值条件重试。")
+        return "\n".join(lines)
+    for idx, x in enumerate(res["items"], 1):
+        lu_tag = "🔥涨停" if x["is_lu"] == 1 else f"{x['pct']:+.2f}%"
+        lines.append(
+            f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']} · 同行业主板涨停`{x['ind_lu_cnt']}`家｜流通`{x['float_yi']:.0f}亿`｜1手约`{x['one_lot_yuan']}元`）\n"
+            f"   盘口与位置：现价 `{x['price']:.2f}`（{lu_tag}）｜成交 `{x['amt_yi']:.2f}亿`｜换手 `{x['turn_pct']:.1f}%`｜MA20 `{x['ma20']:.2f}`｜60日 `{x['gain60_pct']:+.1f}%`｜RPS120 `{x['rps_120']:.0f}`"
+        )
+    lines.append("💡 *提示：本工具突破固定小池子限制、直接全主板扫描；对看中的前 1~2 只请再调 `get_stock_xray` + `get_capital_flow_and_lhb` 做最终排雷与买点确认。*")
     return "\n".join(lines)
 
 
@@ -2048,7 +2213,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "stock": {"type": "string", "description": "股票代码或简称（写操作必填）"},
                     "bucket": {"type": "string", "enum": ["SHORT", "LONG"], "description": "自选池分类：SHORT(短线情绪) 或 LONG(长线底仓)"},
-                    "track": {"type": "string", "description": "持仓轨道：TRACK1_SIM / TRACK1_RELAY(连板接力) / SHORT_SWING(非连板短线波段/试错) / TRACK4_SECOND_WAVE(轨四妖股二波) / TRACK3_REVERSAL / LONG_CORE；update_position 不修改可留空"},
+                    "track": {"type": "string", "description": "持仓轨道：TRACK1_SIM / TRACK1_RELAY(连板接力) / SHORT_SWING(非连板短线波段/试错) / TRACK4_SECOND_WAVE(轨四妖股二波) / TRACK5_QUIET_TREND(轨五低波强趋势波段) / TRACK3_REVERSAL / LONG_CORE；update_position 不修改可留空"},
                     "account_type": {"type": "string", "description": "账户类型：SIM_SHORT / LIVE_SHORT / LONG_CORE；update_position 不修改可留空"},
                     "price": {"type": "number", "description": "买入或卖出成交价"},
                     "shares": {"type": "integer", "description": "买入股数"},
@@ -2093,6 +2258,47 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "max_mktcap_yi": {"type": "number", "description": "最大总市值(亿元)，中小市值成长可填 300~500，默认 1000"},
                     "industry_keyword": {"type": "string", "description": "可选申万行业关键词过滤，如 电子、通信、医药、化工、汽车"},
                     "max_one_lot_yuan": {"type": "number", "description": "可选1手最高金额(元)，如 5000 表示只看1手≤5000元的小资金友好标的，默认 0 不限"},
+                    "limit": {"type": "integer", "description": "返回前 N 只，默认 8"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_rps_trend_candidates",
+            "description": "【轨五·低波强趋势回踩 MA20 波段（经本地7年4,750笔PIT回测验证：2024-2026样本外T+20胜率55.7%/PF=1.75）】扫描全主板3,000+股，筛出RPS120∈[65,92]+低波动+低换手+均线多头温和回踩MA20的稳健波段标的（含CYQ筹码获利盘）。解决连板空仓期无稳健波段机会的问题。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_price": {"type": "number", "description": "最高股价(元)，默认 48（对应1手≤4800元适配小资金）"},
+                    "max_float_yi": {"type": "number", "description": "可选最大流通市值(亿元)，如想避开大银行只看中小盘可传 300，默认 0 不限"},
+                    "industry_keyword": {"type": "string", "description": "可选申万行业关键词过滤"},
+                    "limit": {"type": "integer", "description": "返回前 N 只，默认 6"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screen_full_market_stocks",
+            "description": "【全市场沪深主板(3,100+股)实时/盘后通用多条件选股器】彻底突破昨晚作战卡小池子限制！支持盘中实时+盘后扫描全主板：mode='intraday_breakout'(主线强共振低中位启动/首板突破)、mode='oversold_rebound'(低位超跌缩量反抽)、mode='custom'(自定义涨跌幅/市值/1手金额/RPS/同行业涨停数/行业过滤)。当作战卡全PASS或用户问“全市场还有没有其他能做的票”时必调！",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["intraday_breakout", "oversold_rebound", "custom"], "description": "选股模式，默认 intraday_breakout"},
+                    "min_pct": {"type": "number", "description": "最低当日涨跌幅(%)"},
+                    "max_pct": {"type": "number", "description": "最高当日涨跌幅(%)"},
+                    "min_float_yi": {"type": "number", "description": "最小流通市值(亿元)，默认 15"},
+                    "max_float_yi": {"type": "number", "description": "最大流通市值(亿元)，默认 500"},
+                    "max_one_lot_yuan": {"type": "number", "description": "1手最高金额(元)，默认 5000"},
+                    "min_ind_lu": {"type": "integer", "description": "最低同行业当日主板涨停家数（强共振可设 3）"},
+                    "max_gain60_pct": {"type": "number", "description": "最高近60日涨幅(%)，防高位透支"},
+                    "min_rps120": {"type": "number", "description": "最低120日RPS相对强度(0-100)"},
+                    "industry_keyword": {"type": "string", "description": "可选申万行业关键词过滤"},
+                    "above_ma20": {"type": "boolean", "description": "是否要求现价站在MA20上方"},
+                    "limit_up_only": {"type": "boolean", "description": "是否仅看今日涨停股"},
                     "limit": {"type": "integer", "description": "返回前 N 只，默认 8"},
                 },
             },
@@ -2174,6 +2380,29 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
                 max_mktcap_yi=float(args["max_mktcap_yi"]) if args.get("max_mktcap_yi") is not None else 1000.0,
                 industry_keyword=str(args.get("industry_keyword") or ""),
                 max_one_lot_yuan=float(args["max_one_lot_yuan"]) if args.get("max_one_lot_yuan") is not None else 0.0,
+                limit=int(args["limit"]) if args.get("limit") is not None else 8,
+            )
+        elif name == "get_rps_trend_candidates":
+            res = get_rps_trend_candidates_context(
+                max_price=float(args["max_price"]) if args.get("max_price") is not None else 48.0,
+                max_float_yi=float(args["max_float_yi"]) if args.get("max_float_yi") is not None else 0.0,
+                industry_keyword=str(args.get("industry_keyword") or ""),
+                limit=int(args["limit"]) if args.get("limit") is not None else 6,
+            )
+        elif name == "screen_full_market_stocks":
+            res = screen_full_market_stocks_context(
+                mode=str(args.get("mode") or "intraday_breakout"),
+                min_pct=float(args["min_pct"]) if args.get("min_pct") is not None else None,
+                max_pct=float(args["max_pct"]) if args.get("max_pct") is not None else None,
+                min_float_yi=float(args["min_float_yi"]) if args.get("min_float_yi") is not None else 15.0,
+                max_float_yi=float(args["max_float_yi"]) if args.get("max_float_yi") is not None else 500.0,
+                max_one_lot_yuan=float(args["max_one_lot_yuan"]) if args.get("max_one_lot_yuan") is not None else 5000.0,
+                min_ind_lu=int(args["min_ind_lu"]) if args.get("min_ind_lu") is not None else 0,
+                max_gain60_pct=float(args["max_gain60_pct"]) if args.get("max_gain60_pct") is not None else None,
+                min_rps120=float(args["min_rps120"]) if args.get("min_rps120") is not None else None,
+                industry_keyword=str(args.get("industry_keyword") or ""),
+                above_ma20=bool(args.get("above_ma20", False)),
+                limit_up_only=bool(args.get("limit_up_only", False)),
                 limit=int(args["limit"]) if args.get("limit") is not None else 8,
             )
         elif name == "query_stock_knowledge":

@@ -145,6 +145,36 @@ def evaluate_live_position_exit(
             reason=f"轨四二波持有中(浮盈{pnl:+.1f}%)→以启动K线最低点为止损，二波预期为首波30~50%(2~3板分批兑现)",
         )
 
+    if track == "TRACK5_QUIET_TREND":
+        if pnl <= -8.0:
+            return ExitAdvice(
+                code=code,
+                action="SELL_STOP_LOSS",
+                urgency="HIGH",
+                reason=f"轨五低波趋势触发硬防守(浮盈{pnl:+.1f}%<=-8%)→波段逻辑破坏，按纪律离场",
+            )
+        entry_dt_str = str(pos.get("entry_date") or "")[:10]
+        if entry_dt_str:
+            try:
+                from datetime import datetime as _dt
+
+                cal_days = (_dt.now() - _dt.strptime(entry_dt_str, "%Y-%m-%d")).days
+                if cal_days >= 28:
+                    return ExitAdvice(
+                        code=code,
+                        action="SELL_TIME_STOP",
+                        urgency="MEDIUM",
+                        reason=f"轨五低波波段已满约20交易日时间窗(浮盈{pnl:+.1f}%)→按实证纪律兑现或沿MA20移动止盈",
+                    )
+            except Exception:
+                pass
+        return ExitAdvice(
+            code=code,
+            action="HOLD_QUIET_TREND",
+            urgency="LOW",
+            reason=f"轨五低波强趋势波段持有中(浮盈{pnl:+.1f}%)→耐心持有10–20交易日，跌破MA60或-8%止损，不用MA5洗盘出局",
+        )
+
     if track in ("TRACK1_RELAY", "TRACK1_SIM"):
         return ExitAdvice(
             code=code,

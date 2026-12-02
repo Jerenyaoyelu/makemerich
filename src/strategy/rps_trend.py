@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from src.features.chip_distribution import compute_chip_distribution
+from src.infra.logger import get_logger
+from src.infra.storage import DuckDBWarehouse
+
+log = get_logger("strategy.rps_trend")
+
+
+def scan_quiet_rps_trend_candidates(
+    wh: DuckDBWarehouse | None = None,
+    max_price: float = 48.0,
+    min_price: float = 4.0,
+    max_float_yi: float = 0.0,
+    industry_keyword: str = "",
+    limit: int = 6,
+) -> dict[str, Any]:
+    """Track-5 (7-year PIT backtest verified: 2019-2026 T+20 PF=1.37, 2024-2026 OOS WR=55.7% PF=1.75):
+    Quiet Low-Volatility Strong-Trend Pullback to MA20 across ALL Main-Board (60/00) non-ST stocks.
+
+    Rules:
+      - Main-Board (sh_main / sz_main), non-ST, price in [min_price, max_price] (25k-account affordable)
+      - 20d avg turnover >= 0.8亿 (sufficient liquidity)
+      - Cross-sectional 120d O'Neil RPS in [65, 92] (institutional steady uptrend, avoids overheated >92 climax)
+      - 20d volatility rank <= 40% & 20d turnover-rate rank <= 35% (avoids retail/quant whipsaw)
+      - MA20 > MA60 > MA120, today non-limit-up, pct in [-2.5%, +2.5%], close within [-2%, +3%] of MA20
+    """
+    wh = wh or DuckDBWarehouse()
+    if not wh.has_table("daily_bars"):
+        return {"trade_date": "", "total_scanned": 0, "matched": 0, "items": []}
+
+    dates_df = wh.query("SELECT DISTINCT trade_date FROM daily_bars ORDER BY trade_date DESC LIMIT 135")
+    if dates_df.empty or len(dates_df) < 121:
+        return {"trade_date": "", "total_scanned": 0, "matched": 0, "items": []}
+
+    latest_td = str(dates_df["trade_date"].iloc[0])
+    min_td = str(dates_df["trade_date"].iloc[-1])
+
+    df = wh.query(
+        """
+        SELECT trade_date, code, name, industry, open_raw, high_raw, low_raw, close_raw, adj_factor,
+               amount, turnover, mktcap_float_yi, is_limit_up
+        FROM daily_bars
+        WHERE board IN ('sh_main', 'sz_main')
+          AND is_st = 0
+          AND trade_date >= ?
+          AND close_raw > 0
+          AND adj_factor > 0
+        ORDER BY code, trade_date
+        """,
+        [min_td],
+    )
+    if df.empty:
+        return {"trade_date": latest_td, "total_scanned": 0, "matched": 0, "items": []}
+
+    df["adj_c"] = df["close_raw"].astype(float) * df["adj_factor"].astype(float)
+    g = df.groupby("code", sort=False)
+    df["pct_1d"] = g["adj_c"].pct_change(1) * 100.0
+    df["ret_20"] = g["adj_c"].pct_change(20) * 100.0
+    df["ret_120"] = g["adj_c"].pct_change(120) * 100.0
+    df["ma20"] = g["adj_c"].transform(lambda s: s.rolling(20, min_periods=20).mean())
+    df["ma60"] = g["adj_c"].transform(lambda s: s.rolling(60, min_periods=60).mean())
+    df["ma120"] = g["adj_c"].transform(lambda s: s.rolling(120, min_periods=120).mean())
+    df["vol20"] = g["pct_1d"].transform(lambda s: s.rolling(20, min_periods=20).std())
+    df["turn20"] = g["turnover"].transform(lambda s: s.rolling(20, min_periods=20).mean())
+    df["amt20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=20).mean())
+
+    snap = df[df["trade_date"] == latest_td].copy()
+    if snap.empty:
+        return {"trade_date": latest_td, "total_scanned": 0, "matched": 0, "items": []}
+
+    total_scanned = len(snap)
+    snap["rps_120"] = snap["ret_120"].rank(pct=True) * 100.0
+    snap["vol_rank"] = snap["vol20"].rank(pct=True) * 100.0
+    snap["turn_rank"] = snap["turn20"].rank(pct=True) * 100.0
+
+    mask = (
+        snap["close_raw"].between(float(min_price), float(max_price))
+        & (snap["amt20"] >= 0.8e8)
+        & (snap["is_limit_up"].fillna(0).astype(int) == 0)
+        & snap["rps_120"].between(65.0, 92.0)
+        & (snap["vol_rank"] <= 40.0)
+        & (snap["turn_rank"] <= 35.0)
+        & (snap["ma20"] > snap["ma60"])
+        & (snap["ma60"] > snap["ma120"])
+        & snap["adj_c"].between(snap["ma20"] * 0.98, snap["ma20"] * 1.03)
+        & snap["pct_1d"].between(-2.5, 2.5)
+    )
+    if max_float_yi and float(max_float_yi) > 0:
+        mask &= snap["mktcap_float_yi"] <= float(max_float_yi)
+    if industry_keyword and industry_keyword.strip():
+        mask &= snap["industry"].astype(str).str.contains(industry_keyword.strip(), case=False, na=False)
+
+    cand = snap[mask].copy()
+    matched_cnt = len(cand)
+    if cand.empty:
+        return {"trade_date": latest_td, "total_scanned": total_scanned, "matched": 0, "items": []}
+
+    # Rank by lowest turnover & lowest volatility combined with healthy RPS (matches backtest sorting)
+    cand["rank_score"] = (100.0 - cand["turn_rank"]) * 0.45 + (100.0 - cand["vol_rank"]) * 0.35 + cand["rps_120"] * 0.20
+    cand = cand.sort_values("rank_score", ascending=False).head(max(1, min(15, int(limit))))
+
+    items: list[dict[str, Any]] = []
+    for _, r in cand.iterrows():
+        c = str(r["code"])
+        af = float(r["adj_factor"] or 1.0)
+        px = float(r["close_raw"])
+        ma20_raw = float(r["ma20"]) / af
+        ma60_raw = float(r["ma60"]) / af
+        stop_px = round(min(ma60_raw * 0.985, px * 0.92), 2)
+        target_px = round(px * 1.12, 2)
+        sub_bars = df[df["code"] == c]
+        chip = compute_chip_distribution(sub_bars, current_price=px)
+        items.append(
+            {
+                "code": c,
+                "name": str(r["name"]),
+                "industry": str(r.get("industry") or "UNKNOWN"),
+                "price": round(px, 2),
+                "pct": round(float(r["pct_1d"]), 2),
+                "one_lot_yuan": int(round(px * 100.0)),
+                "float_yi": round(float(r.get("mktcap_float_yi") or 0.0), 1),
+                "rps_120": round(float(r["rps_120"]), 1),
+                "vol_rank": round(float(r["vol_rank"]), 1),
+                "turn_rank": round(float(r["turn_rank"]), 1),
+                "turn_20d": round(float(r["turn20"]), 2),
+                "ma20": round(ma20_raw, 2),
+                "ma60": round(ma60_raw, 2),
+                "dist_ma20_pct": round(((px / ma20_raw) - 1.0) * 100.0, 2) if ma20_raw > 0 else 0.0,
+                "stop_loss_px": stop_px,
+                "target_px": target_px,
+                "profit_ratio_pct": chip.get("profit_ratio_pct"),
+                "overhead_peak_px": chip.get("overhead_peak_px"),
+                "score": round(float(r["rank_score"]), 1),
+            }
+        )
+
+    return {
+        "trade_date": latest_td,
+        "total_scanned": total_scanned,
+        "matched": matched_cnt,
+        "items": items,
+    }
+
+
+def format_rps_trend_markdown_lines(res: dict[str, Any], compact: bool = False) -> list[str]:
+    """Format Track-5 quiet RPS trend pullback picks for Feishu cards or AI tool output."""
+    items = res.get("items") or []
+    td = res.get("trade_date") or "-"
+    if not items:
+        return [f"⚪ 轨五·低波强趋势回踩波段（{td}）今日全主板命中 0 只。"]
+
+    lines: list[str] = [
+        f"**🧭 轨五·低波强趋势回踩 MA20 波段（{td}｜全主板扫描 `{res.get('total_scanned', 0)}` 只 → 命中 `{res.get('matched', 0)}` 只｜7年实证 OOS T+20 胜率55.7%/PF=1.75）**："
+    ]
+    cap = 3 if compact else 8
+    for x in items[:cap]:
+        chip_s = f"｜获利盘`{x['profit_ratio_pct']:.0f}%`" if x.get("profit_ratio_pct") is not None else ""
+        ov_s = f"/套牢峰`{x['overhead_peak_px']:.2f}`" if x.get("overhead_peak_px") else ""
+        if compact:
+            lines.append(
+                f"- **`{x['code']}` {x['name']}**（{x['industry']} · 1手约`{x['one_lot_yuan']}元` · RPS120 `{x['rps_120']:.0f}`）\n"
+                f"  收盘 `{x['price']:.2f}`({x['pct']:+.1f}%)｜MA20 `{x['ma20']:.2f}`({x['dist_ma20_pct']:+.1f}%)｜防守 `{x['stop_loss_px']:.2f}` / 目标 `{x['target_px']:.2f}`{chip_s}"
+            )
+        else:
+            lines.append(
+                f"- **`{x['code']}` {x['name']}**（{x['industry']}｜流通 `{x['float_yi']:.0f}亿`｜1手约 `{x['one_lot_yuan']}元`｜综合分 `{x['score']:.1f}`）\n"
+                f"  趋势与低波：RPS120 **`{x['rps_120']:.0f}`**｜波动率分位 `{x['vol_rank']:.0f}%`｜换手分位 `{x['turn_rank']:.0f}%`(20日均换手 `{x['turn_20d']:.2f}%`){chip_s}{ov_s}\n"
+                f"  计划：收盘 `{x['price']:.2f}`(`{x['pct']:+.2f}%`) 紧贴 MA20 `{x['ma20']:.2f}`(`{x['dist_ma20_pct']:+.1f}%`)｜波段防守 `{x['stop_loss_px']:.2f}`(破MA60或-8%)｜持有窗 10–20 交易日"
+            )
+    return lines

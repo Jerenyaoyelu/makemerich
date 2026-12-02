@@ -116,6 +116,14 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
             sw_lines = format_second_wave_markdown_lines(sw_items, compact=True)
         except Exception as exc:
             log.warning("Track-4 second-wave evaluation skipped in evening card: %s", exc)
+        rps_lines: list[str] = []
+        try:
+            from src.strategy.rps_trend import format_rps_trend_markdown_lines, scan_quiet_rps_trend_candidates
+
+            rps_res = scan_quiet_rps_trend_candidates(wh=wh, max_price=48.0, limit=3)
+            rps_lines = format_rps_trend_markdown_lines(rps_res, compact=True)
+        except Exception as exc:
+            log.warning("Track-5 quiet RPS trend scan skipped in evening card: %s", exc)
         avail_cash: float | None = None
         try:
             from src.bot.quant_tools import _compute_account_cash_summary
@@ -134,6 +142,7 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
             watchlist_veto_lines=watchlist_veto_lines,
             reversal_df=rev_sigs,
             second_wave_lines=sw_lines,
+            rps_trend_lines=rps_lines,
             avail_cash_yuan=avail_cash,
         )
         send_feishu_card(title, md, header_color=color)

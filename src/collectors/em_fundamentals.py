@@ -15,6 +15,7 @@ _FUND_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}  # code -> (ts,
 _FLOW_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
 _FLOW_LAST_GOOD: dict[str, tuple[float, dict[str, Any]]] = {}  # stale-on-error fallback
 _LHB_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
+_RISK_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}
 _EM_VAL_COOLDOWN_UNTIL = 0.0
 _EM_VAL_FAIL_STREAK = 0
 _EM_FLOW_COOLDOWN_UNTIL = 0.0
@@ -521,4 +522,180 @@ def fetch_stock_lhb_seats(code: str, ttl_sec: float = 300.0) -> dict[str, Any]:
         if len(_LHB_CACHE) > 500:
             _LHB_CACHE.clear()
         _LHB_CACHE[c] = (now, effective_ttl, out)
+    return out
+
+
+def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any]:
+    """Fetch 4-pillar A-share deep risk screening & chip concentration from Eastmoney datacenter:
+    1. Deducted net profit (扣非净利), operating cashflow/EPS (净现比), debt ratio, 4-quarter rev continuity
+    2. Goodwill / Total Equity ratio (商誉占净资产比)
+    3. Equity pledge ratio (股权质押率)
+    4. Upcoming 90-day restricted share unlocks (限售股解禁)
+    5. Latest shareholder count change (股东户数环比/筹码集中度)
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta
+
+    c = normalize_code(code)
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _RISK_CACHE.get(c)
+        if hit and now - hit[0] < hit[1]:
+            return hit[2]
+
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    flt = f'(SECURITY_CODE="{c}")'
+
+    def _q(report_name: str, sort_col: str, page_size: int = 4) -> list[dict[str, Any]]:
+        try:
+            with build_session() as s:
+                r = request_with_retry(
+                    s,
+                    url,
+                    params={
+                        "reportName": report_name,
+                        "columns": "ALL",
+                        "filter": flt,
+                        "pageNumber": 1,
+                        "pageSize": page_size,
+                        "sortColumns": sort_col,
+                        "sortTypes": "-1",
+                    },
+                    max_retries=2,
+                    timeout=7,
+                ).json()
+            return list((r.get("result") or {}).get("data") or [])
+        except Exception as exc:
+            log.warning("Risk profile query %s failed for %s: %s", report_name, c, exc)
+            return []
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_fin = ex.submit(_q, "RPT_F10_FINANCE_MAINFINADATA", "REPORT_DATE", 4)
+        f_bal = ex.submit(_q, "RPT_DMSK_FN_BALANCE", "REPORT_DATE", 2)
+        f_plg = ex.submit(_q, "RPT_CSDC_LIST", "TRADE_DATE", 1)
+        f_unl = ex.submit(_q, "RPT_LIFT_STAGE", "FREE_DATE", 5)
+        f_hld = ex.submit(_q, "RPT_F10_EH_HOLDERNUM", "END_DATE", 2)
+        fin_rows = f_fin.result()
+        bal_rows = f_bal.result()
+        plg_rows = f_plg.result()
+        unl_rows = f_unl.result()
+        hld_rows = f_hld.result()
+
+    out: dict[str, Any] = {
+        "code": c,
+        "report_date": "",
+        "koufei_profit_yi": None,
+        "koufei_yoy_pct": None,
+        "non_recurring_share_pct": None,
+        "ocf_per_share": None,
+        "eps": None,
+        "cash_to_profit_ratio": None,
+        "debt_ratio_pct": None,
+        "rev_4q_all_positive": None,
+        "goodwill_yi": None,
+        "goodwill_equity_pct": None,
+        "pledge_ratio_pct": None,
+        "pledge_date": "",
+        "upcoming_unlocks": [],
+        "holder_end_date": "",
+        "holder_num": None,
+        "holder_ratio_pct": None,
+        "holder_focus": "",
+        "risk_flags": [],
+    }
+    flags: list[str] = []
+
+    # 1. Main financial indicators (deducted profit, OCF/EPS, debt ratio, 4Q revenue continuity)
+    if fin_rows:
+        r0 = fin_rows[0]
+        out["report_date"] = str(r0.get("REPORT_DATE") or "")[:10]
+        kf = _safe_num(r0.get("KCFJCXSYJLR"), 1e8)
+        kf_yoy = _safe_num(r0.get("KCFJCXSYJLRTZ"), 1.0)
+        parent_np = _safe_num(r0.get("PARENTNETPROFIT"), 1e8)
+        ocf_ps = _safe_num(r0.get("MGJYXJJE"), 1.0)
+        eps = _safe_num(r0.get("EPSJB"), 1.0)
+        debt = _safe_num(r0.get("ZCFZL"), 1.0)
+        out["koufei_profit_yi"] = round(kf, 2) if kf is not None else None
+        out["koufei_yoy_pct"] = round(kf_yoy, 1) if kf_yoy is not None else None
+        out["ocf_per_share"] = round(ocf_ps, 3) if ocf_ps is not None else None
+        out["eps"] = round(eps, 3) if eps is not None else None
+        out["debt_ratio_pct"] = round(debt, 1) if debt is not None else None
+
+        if parent_np is not None and parent_np > 0 and kf is not None:
+            non_rec = ((parent_np - kf) / parent_np) * 100.0
+            out["non_recurring_share_pct"] = round(non_rec, 1)
+            if non_rec >= 40.0:
+                flags.append(f"🚨非经常性损益占归母净利 {non_rec:.1f}%(主业盈利含金量偏弱)")
+        if kf is not None and kf < 0:
+            flags.append(f"🚨最新期扣非净利润为负({kf:.2f}亿)")
+        if ocf_ps is not None and eps is not None and eps > 0:
+            c2p = ocf_ps / eps
+            out["cash_to_profit_ratio"] = round(c2p, 2)
+            if c2p < 0.5:
+                flags.append(f"⚠️净现比偏低({c2p:.2f}，经营现金流未充分覆盖利润)")
+        if debt is not None and debt >= 75.0:
+            flags.append(f"⚠️资产负债率偏高({debt:.1f}%)")
+
+        rev_yoy_list = [_safe_num(r.get("TOTALOPERATEREVETZ"), 1.0) for r in fin_rows[:4]]
+        valid_revs = [v for v in rev_yoy_list if v is not None]
+        if len(valid_revs) >= 4:
+            out["rev_4q_all_positive"] = all(v > 0 for v in valid_revs)
+
+    # 2. Goodwill / Total Equity
+    if bal_rows:
+        b0 = bal_rows[0]
+        gw = _safe_num(b0.get("GOODWILL"), 1e8)
+        eq = _safe_num(b0.get("TOTAL_EQUITY"), 1e8)
+        if gw is not None and eq is not None and eq > 0:
+            gw_pct = (gw / eq) * 100.0
+            out["goodwill_yi"] = round(gw, 2)
+            out["goodwill_equity_pct"] = round(gw_pct, 1)
+            if gw_pct >= 25.0:
+                flags.append(f"🚨商誉占净资产 {gw_pct:.1f}%({gw:.1f}亿，警惕年报减值雷)")
+        elif eq is not None and eq > 0:
+            out["goodwill_yi"] = 0.0
+            out["goodwill_equity_pct"] = 0.0
+
+    # 3. Equity pledge
+    if plg_rows:
+        p0 = plg_rows[0]
+        pr = _safe_num(p0.get("PLEDGE_RATIO"), 1.0)
+        pd_s = str(p0.get("TRADE_DATE") or "")[:10]
+        out["pledge_ratio_pct"] = round(pr, 2) if pr is not None else None
+        out["pledge_date"] = pd_s
+        if pr is not None and pr >= 25.0:
+            flags.append(f"🚨股权质押比例较高({pr:.1f}%，截至{pd_s})")
+
+    # 4. Upcoming 90-day restricted share unlocks
+    today_dt = datetime.now()
+    today_s = today_dt.strftime("%Y-%m-%d")
+    horizon_s = (today_dt + timedelta(days=90)).strftime("%Y-%m-%d")
+    upcoming: list[dict[str, Any]] = []
+    for ur in unl_rows:
+        fd = str(ur.get("FREE_DATE") or "")[:10]
+        if today_s <= fd <= horizon_s:
+            fr = _safe_num(ur.get("FREE_RATIO"), 1.0)
+            # Eastmoney FREE_RATIO can be decimal (0.05 = 5%) or percentage depending on table
+            fr_pct = (fr * 100.0) if (fr is not None and fr <= 1.0) else (fr or 0.0)
+            mc_yi = _safe_num(ur.get("LIFT_MARKET_CAP"), 1e8)
+            upcoming.append({"free_date": fd, "free_ratio_pct": round(fr_pct, 2), "market_cap_yi": round(mc_yi, 2) if mc_yi else None})
+            if fr_pct >= 5.0:
+                flags.append(f"🚨未来90天大额解禁({fd}解禁占总股本{fr_pct:.1f}%)")
+    out["upcoming_unlocks"] = upcoming
+
+    # 5. Latest shareholder count change
+    if hld_rows:
+        h0 = hld_rows[0]
+        out["holder_end_date"] = str(h0.get("END_DATE") or "")[:10]
+        hnum = _safe_num(h0.get("HOLDER_TOTAL_NUM"), 1.0) or _safe_num(h0.get("HOLDER_A_NUM"), 1.0)
+        hratio = _safe_num(h0.get("TOTAL_NUM_RATIO"), 1.0) or _safe_num(h0.get("HOLDER_ANUM_RATIO"), 1.0)
+        out["holder_num"] = int(hnum) if hnum is not None else None
+        out["holder_ratio_pct"] = round(hratio, 2) if hratio is not None else None
+        out["holder_focus"] = str(h0.get("HOLD_FOCUS") or "").strip()
+
+    out["risk_flags"] = flags
+    with _CACHE_LOCK:
+        if len(_RISK_CACHE) > 500:
+            _RISK_CACHE.clear()
+        _RISK_CACHE[c] = (now, ttl_sec, out)
     return out

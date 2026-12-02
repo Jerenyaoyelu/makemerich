@@ -85,14 +85,16 @@ def test_lhb_classifier_and_knowledge_base_and_tool_schemas():
     kb3 = query_stock_knowledge("封单比5%陷阱与潜龙分")
     assert "0.735" in kb3
 
-    assert len(TOOL_SCHEMAS) == 13
+    assert len(TOOL_SCHEMAS) == 15
     names = {t["function"]["name"] for t in TOOL_SCHEMAS}
     assert {
         "get_market_regime_and_breadth",
         "get_action_card",
         "get_reversal_candidates",
         "get_second_wave_pool",
+        "get_rps_trend_candidates",
         "screen_long_term_stocks",
+        "screen_full_market_stocks",
         "get_stock_xray",
         "compare_stocks",
         "get_stock_fundamentals",
@@ -543,3 +545,38 @@ def test_p1_second_wave_auction_guard_and_nan_safety(monkeypatch):
     assert len(items) == 1
     assert items[0]["stage_code"] == "WINDOW_WAIT"
     assert items[0]["shrink_pct"] > 50.0  # uses prior-day full turnover (24/30=80%), NOT 0.45/30=1.5%!
+
+
+def test_cyq_chip_distribution_and_track5_exit_and_buy_critic_trigger():
+    """Unit tests for CYQ chip distribution, TRACK5_QUIET_TREND exit rule, and Bear Critic trigger regex."""
+    import pandas as pd
+    from src.bot.feishu_ai_bot import _BUY_DECISION_RE
+    from src.features.chip_distribution import compute_chip_distribution
+    from src.strategy.exit_engine import evaluate_live_position_exit
+
+    bars = pd.DataFrame(
+        {
+            "high_raw": [10.5 + 0.1 * i for i in range(30)],
+            "low_raw": [9.8 + 0.1 * i for i in range(30)],
+            "close_raw": [10.1 + 0.1 * i for i in range(30)],
+            "adj_factor": [1.0] * 30,
+            "turnover": [2.5] * 30,
+        }
+    )
+    chip = compute_chip_distribution(bars, current_price=12.8)
+    assert 0.0 <= chip["profit_ratio_pct"] <= 100.0
+    assert chip["avg_cost"] > 0 and chip["cost_90_low"] <= chip["cost_90_high"]
+
+    adv_hold = evaluate_live_position_exit(
+        {"code": "000598", "track": "TRACK5_QUIET_TREND", "entry_price": 7.38, "entry_date": "2026-12-02"},
+        {"close_raw": 7.20, "is_limit_up": 0, "is_limit_down": 0},
+    )
+    assert adv_hold.action == "HOLD_QUIET_TREND"
+    adv_stop = evaluate_live_position_exit(
+        {"code": "000598", "track": "TRACK5_QUIET_TREND", "entry_price": 7.38, "entry_date": "2026-12-02"},
+        {"close_raw": 6.70, "is_limit_up": 0, "is_limit_down": 0},
+    )
+    assert adv_stop.action == "SELL_STOP_LOSS"
+
+    assert _BUY_DECISION_RE.search("拓维信息明天能不能买一手？") is not None
+    assert _BUY_DECISION_RE.search("帮我看看今天大盘情绪") is None
