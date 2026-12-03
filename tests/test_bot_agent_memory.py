@@ -443,13 +443,14 @@ def test_intraday_freshness_dual_track_and_parquet_guard(tmp_path, monkeypatch):
     assert "仅盘后18:00+公布" in flow_out
 
 
-def test_midday_live_snapshot_short_swing_and_feishu_post_parser():
+def test_midday_live_snapshot_short_swing_and_feishu_post_parser(monkeypatch):
     """Regression tests for 2026-12-02 audit fixes: midday live snapshot, SHORT_SWING exit, and Feishu post images."""
     from datetime import datetime
     from src.bot.feishu_ai_bot import FeishuAIBotRunner
     from src.bot.quant_tools import _get_live_session_meta, _is_trading_hours
     from src.strategy.exit_engine import evaluate_live_position_exit
 
+    monkeypatch.setattr("src.bot.live_guardian.is_today_a_share_trading_day", lambda now=None: True)
     assert _is_trading_hours(datetime(2026, 12, 2, 11, 42)) is True
     is_l, st, _, early = _get_live_session_meta(datetime(2026, 12, 2, 11, 42))
     assert is_l and st == "MIDDAY_BREAK" and not early
@@ -688,3 +689,118 @@ def test_uat_p0_p1_p2_regression_suite(tmp_path, monkeypatch):
     )
     assert "权限硬拦截" in title
     assert "❌" in md and "创业板" in md
+
+
+def test_20261203_live_audit_optimizations(tmp_path, monkeypatch):
+    """Regression tests for all 2026-12-03 live trading audit fixes."""
+    import pandas as pd
+
+    from src.bot import quant_tools as qt
+    from src.bot.memory_manager import build_memory_prompt_block
+    from src.infra.storage import OpsDB
+    from src.strategy.auction_rules import evaluate_auction_0925
+
+    ops_tmp = OpsDB(tmp_path / "ops_1203.db")
+    monkeypatch.setattr(qt, "OpsDB", lambda: ops_tmp)
+    monkeypatch.setattr(qt, "_resolve_single_stock", lambda s: (s if s.isdigit() else "600540", "测试股", False))
+
+    # 1) open_position auto-computes pos_pct from shares * price / 25000 when pos_pct omitted
+    out_open = qt.manage_portfolio_and_watchlist_context(
+        action="open_position",
+        stock="600540",
+        price=4.13,
+        shares=1100,
+        track="SHORT_SWING",
+        account_type="LIVE_SHORT",
+    )
+    assert "18%" in out_open
+    pos_row = ops_tmp.query_df("SELECT pos_pct FROM positions WHERE code = '600540' AND status = 'OPEN'").iloc[0]
+    assert abs(float(pos_row["pos_pct"]) - 0.1817) < 0.002
+
+    # 2) update_price_alert atomically edits an alert without deleting it
+    aid = ops_tmp.add_price_alert("000063", 28.60, "GTE", "TAKE_PROFIT", "旧备注", name="中兴通讯")
+    out_upd = qt.manage_portfolio_and_watchlist_context(
+        action="update_price_alert",
+        alert_id=aid,
+        alert_type="REDUCE",
+        note="压力位减100股(非回本止盈)",
+    )
+    assert "原子更新" in out_upd
+    al_after = ops_tmp.query_df("SELECT alert_type, trigger_px, action_text, status FROM price_alerts WHERE alert_id = ?", (aid,)).iloc[0]
+    assert al_after["alert_type"] == "REDUCE" and abs(float(al_after["trigger_px"]) - 28.60) < 1e-6
+    assert "压力位减100股" in al_after["action_text"] and al_after["status"] == "ACTIVE"
+
+    # 3) reduce_position reports broker diluted cost
+    qt.manage_portfolio_and_watchlist_context(
+        action="open_position", stock="000063", price=28.64, shares=400, track="LONG_CORE", account_type="LONG_CORE"
+    )
+    out_red = qt.manage_portfolio_and_watchlist_context(
+        action="reduce_position", stock="000063", price=27.72, shares=200, note="减半"
+    )
+    assert "29.560" in out_red and "摊薄成本" in out_red
+
+    # 4) close_position auto-archives STOCK_THESIS memories AND deletes orphan holding alerts
+    ops_tmp.add_price_alert("600540", 3.96, "LTE", "STOP_LOSS", "止损", name="测试股")
+    ops_tmp.execute(
+        "INSERT INTO bot_memory_items (chat_id, category, entity_code, content, salience, status, source, created_at, updated_at) "
+        "VALUES ('c1', 'STOCK_THESIS', '600540', '持仓新增：600540 测试', 0.8, 'active', 'position_sync', '2026-12-03 10:00:00', '2026-12-03 10:00:00')"
+    )
+    out_close = qt.manage_portfolio_and_watchlist_context(action="close_position", stock="600540", price=4.09, note="平仓")
+    assert "已自动归档旧持仓记忆" in out_close and "已自动清理该股旧持仓提醒" in out_close
+    assert ops_tmp.query_df("SELECT * FROM price_alerts WHERE code = '600540' AND status = 'ACTIVE'").empty
+    assert ops_tmp.query_df("SELECT * FROM bot_memory_items WHERE entity_code = '600540' AND status = 'active'").empty
+
+    # 5) build_memory_prompt_block also suppresses any lingering position_sync memory for closed codes
+    ops_tmp.execute(
+        "INSERT INTO bot_memory_items (chat_id, category, entity_code, content, salience, status, source, created_at, updated_at) "
+        "VALUES ('c1', 'STOCK_THESIS', '601138', '持仓改轨同步：601138 工业富联 明日竞价<=43.88走', 0.85, 'active', 'position_sync', '2026-12-02 20:00:00', '2026-12-02 20:00:00')"
+    )
+    mem_blk = build_memory_prompt_block(user_query="下午还能买什么", mentioned_codes=[], ops=ops_tmp)
+    assert "601138" not in mem_blk
+
+    # 6) Pre-open empty snapshot must NOT raise KeyError('lu_all_cnt')
+    empty_snap = pd.DataFrame(columns=["code", "name", "board", "is_st", "industry", "close_raw", "pre_close_raw", "pct", "amount"])
+    st = qt._compute_snapshot_breadth_and_industries(empty_snap)
+    assert st["valid_cnt"] == 0 and "lu_all_cnt" in st["ind_lu_df"].columns
+
+    # 7) Tightened 09:25 auction rules reject 002331-style 1-board +7.01% / 0.12亿 thin high-open trap
+    wl_df = pd.DataFrame(
+        [
+            {
+                "code": "002331",
+                "name": "皖通科技",
+                "role": "MID_ACTIVE",
+                "track": "TRACK1_RELAY",
+                "prev_close": 7.13,
+                "prev_amount": 1.30e8,
+                "pit_free_yi": 20.4,
+                "main_theme": "华为链",
+                "is_yizi_prev": 0,
+                "open_min_pct": 2.0,
+                "open_max_pct": 7.5,
+            },
+            {
+                "code": "600579",
+                "name": "健康首板",
+                "role": "MID_ACTIVE",
+                "track": "TRACK1_RELAY",
+                "prev_close": 7.00,
+                "prev_amount": 2.00e8,
+                "pit_free_yi": 18.0,
+                "main_theme": "华为链",
+                "is_yizi_prev": 0,
+                "open_min_pct": 2.0,
+                "open_max_pct": 7.5,
+            },
+        ]
+    )
+    q_df = pd.DataFrame(
+        [
+            {"code": "002331", "open_px": 7.63, "pre_close": 7.13, "open_pct": 7.01, "auc_amt_yi": 0.1208},
+            {"code": "600579", "open_px": 7.28, "pre_close": 7.00, "open_pct": 4.00, "auc_amt_yi": 0.22},
+        ]
+    )
+    dec = evaluate_auction_0925("2026-12-03", wl_df, q_df).set_index("code")
+    assert dec.loc["002331", "decision"] == "PASS"
+    assert "高开超限" in dec.loc["002331", "reason"] and "绝对额不足" in dec.loc["002331", "reason"]
+    assert dec.loc["600579", "decision"] == "GO"

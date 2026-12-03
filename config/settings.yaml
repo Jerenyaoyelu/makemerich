@@ -66,6 +66,8 @@ auction:
   watchlist_max_size: 80
   track1_turnover_open_min: 2.0
   track1_turnover_open_max: 7.5
+  track1_mid_open_max: 5.5
+  track1_min_auc_yi: 0.15
   track1_yizi_open_min: 3.0
   track1_yizi_open_max: 9.2
   track2_open_min: -1.5

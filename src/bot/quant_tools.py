@@ -333,10 +333,10 @@ def _compute_snapshot_breadth_and_industries(snap: pd.DataFrame) -> dict[str, An
             "ld_all": 0,
             "lu_main_non_st": 0,
             "ld_main_non_st": 0,
-            "intraday_sentiment": "数据暂缺",
-            "top_ind_gain": pd.DataFrame(),
-            "bot_ind_gain": pd.DataFrame(),
-            "ind_lu_df": pd.DataFrame(),
+            "intraday_sentiment": "盘前集合竞价/开盘前暂未形成连续成交",
+            "top_ind_gain": pd.DataFrame(columns=["n", "avg_pct"]),
+            "bot_ind_gain": pd.DataFrame(columns=["n", "avg_pct"]),
+            "ind_lu_df": pd.DataFrame(columns=["industry", "n", "avg_pct", "lu_main_cnt", "lu_all_cnt", "leaders"]),
             "lu_stocks_df": pd.DataFrame(),
         }
 
@@ -466,27 +466,34 @@ def get_realtime_market_context() -> str:
 
     ops = OpsDB()
     wh = DuckDBWarehouse()
-    today_ymd = datetime.now().strftime("%Y-%m-%d")
+    now_dt = datetime.now()
+    today_ymd = now_dt.strftime("%Y-%m-%d")
+    _, live_session_status, live_phase_cn, _ = _get_live_session_meta(now_dt)
     reg = ops.query_df("SELECT * FROM regime_history ORDER BY trade_date DESC LIMIT 1")
     latest_td = str(reg["trade_date"].iloc[0]) if not reg.empty else today_ymd
     parts: list[str] = []
 
     try:
-        snap, as_of, session_status, is_degraded = _get_live_market_snapshot_bundle(latest_td=latest_td)
+        snap, as_of, snap_status, is_degraded = _get_live_market_snapshot_bundle(latest_td=latest_td)
+        session_status = live_session_status if snap_status == "INTRADAY" else snap_status
         stats = _compute_snapshot_breadth_and_industries(snap)
         parts.append(
-            f"【数据时效头】as_of={as_of}｜session_status={session_status}｜"
-            f"intraday_realtime={'true' if session_status == 'INTRADAY' else 'false'}｜stale_fallback={'true' if is_degraded else 'false'}"
+            f"【数据时效头】as_of={as_of}｜session_status={session_status}｜phase={live_phase_cn}｜"
+            f"intraday_realtime={'true' if snap_status == 'INTRADAY' else 'false'}｜stale_fallback={'true' if is_degraded else 'false'}"
         )
-        if session_status == "INTRADAY":
+        if snap_status == "INTRADAY":
             deg_note = "（⚠️网络降级复用今日稍早快照）" if is_degraded else ""
-            snap_label = f"今日盘中实时全市场广度（{as_of} 实时主证据{deg_note}）"
+            snap_label = f"{live_phase_cn}全市场广度（{as_of} 主证据{deg_note}）"
         else:
             snap_label = f"最近已收盘全市场广度（{as_of} 收盘快照 · 当前休市）"
 
-        top_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in stats["top_ind_gain"].iterrows())
-        bot_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in stats["bot_ind_gain"].iterrows())
-        ind_lu_hot = stats["ind_lu_df"][stats["ind_lu_df"]["lu_all_cnt"] >= 1].head(8)
+        top_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in stats["top_ind_gain"].iterrows()) if not stats["top_ind_gain"].empty else "暂无"
+        bot_str = "、".join(f"{idx}({r['avg_pct']:+.2f}%)" for idx, r in stats["bot_ind_gain"].iterrows()) if not stats["bot_ind_gain"].empty else "暂无"
+        ind_lu_hot = (
+            stats["ind_lu_df"][stats["ind_lu_df"]["lu_all_cnt"] >= 1].head(8)
+            if (not stats["ind_lu_df"].empty and "lu_all_cnt" in stats["ind_lu_df"].columns)
+            else pd.DataFrame()
+        )
         lu_ind_str = (
             "、".join(
                 f"{r['industry']}(主板{int(r['lu_main_cnt'])}家/全{int(r['lu_all_cnt'])}家)"
@@ -501,8 +508,8 @@ def get_realtime_market_context() -> str:
             f"全市场中位涨跌幅 {stats['med_pct']:+.2f}%｜两市总成交额 {stats['tot_amt_tril']:.2f} 万亿｜"
             f"非ST涨停 {stats['lu_all']} 家（主板 {stats['lu_main_non_st']} 家） / 非ST跌停 {stats['ld_all']} 家（主板 {stats['ld_main_non_st']} 家）"
         )
-        if session_status == "INTRADAY":
-            snap_block += f"\n【轨B · 盘中实时情绪粗判 ({as_of} · 主证据)】{stats['intraday_sentiment']}"
+        if snap_status == "INTRADAY":
+            snap_block += f"\n【轨B · {live_phase_cn}情绪粗判 ({as_of} · 主证据)】{stats['intraday_sentiment']}"
         snap_block += (
             f"\n【申万行业涨停家数 Top8 ({as_of} · 口径：申万行业)】{lu_ind_str}"
             f"\n【领涨行业 ({as_of} · 申万行业)】{top_str}"
@@ -913,10 +920,39 @@ def get_action_card_and_auction_context() -> str:
     hhmm_now = now_dt.strftime("%H:%M")
     sig_td = str(sigs["trade_date"].iloc[0]) if not sigs.empty else ""
     if not dec.empty and (str(dec["trade_date"].iloc[0]) == today or now_dt.weekday() >= 5 or hhmm_now < "09:25"):
-        td2 = dec["trade_date"].iloc[0]
+        td2 = str(dec["trade_date"].iloc[0])
         parts.append(f"【最近已发生的 09:25 竞价定盘 ({td2})】：")
+        # Live intraday verification for TODAY's GO stocks after 09:30 so afternoon replies NEVER praise a failed GO trap!
+        go_live_map: dict[str, dict[str, Any]] = {}
+        if td2 == today and now_dt.weekday() < 5 and ("09:30" <= hhmm_now <= "15:35"):
+            go_codes = [str(x) for x in dec[dec["decision"] == "GO"]["code"].tolist()]
+            if go_codes:
+                try:
+                    gq = fetch_auction_batch(go_codes)
+                    if not gq.empty and "code" in gq.columns:
+                        go_live_map = gq.set_index("code").to_dict("index")
+                except Exception:
+                    pass
         for _, r in dec.iterrows():
-            parts.append(f"- [{r['decision']}] {r['code']} {r['name']} 开{r['open_px']}({r['open_pct']:+.2f}%)：{r['reason']}")
+            c_dec = str(r["code"])
+            live_suffix = ""
+            if str(r["decision"]) == "GO" and c_dec in go_live_map:
+                gq_r = go_live_map[c_dec]
+                lpx = float(gq_r.get("last_px") or 0.0)
+                vwap = float(gq_r.get("vwap") or 0.0)
+                pre_c = float(gq_r.get("pre_close") or r.get("pre_close") or 0.0)
+                opx = float(r.get("open_px") or 0.0)
+                if lpx > 0 and pre_c > 0:
+                    lpct = (lpx / pre_c - 1.0) * 100.0
+                    from_open = ((lpx / opx) - 1.0) * 100.0 if opx > 0 else 0.0
+                    vwap_ok = (vwap <= 0) or (lpx >= vwap * 0.997)
+                    if vwap_ok and from_open >= -1.5:
+                        vtag = "✅盘中承接有效"
+                    else:
+                        vtag = f"❌盘中承接失败/高开回落({from_open:+.1f}% vs开盘，破均线严禁再称为机会！)"
+                    vw_s = f"/均线{vwap:.2f}" if vwap > 0 else ""
+                    live_suffix = f" ｜ 【{hhmm_now}实时复核】现价{lpx:.2f}({lpct:+.2f}%{vw_s})→{vtag}"
+            parts.append(f"- [{r['decision']}] {c_dec} {r['name']} 开{r['open_px']}({r['open_pct']:+.2f}%)：{r['reason']}{live_suffix}")
     elif now_dt.weekday() < 5 and ("09:25" <= hhmm_now <= "15:10") and not sigs.empty and sig_td < today:
         # Live Tencent fallback ONLY during active trading day for PRIOR-day's action card (NEVER post-close against tomorrow's card!)
         try:
@@ -1712,6 +1748,34 @@ def manage_portfolio_and_watchlist_context(
             return f"未找到编号为 `#{int(alert_id)}` 的价格提醒，无需删除。"
         return f"🗑️ 已删除价格提醒 `#{int(alert_id)}`。"
 
+    if act == "update_price_alert":
+        aid = int(alert_id)
+        if aid <= 0:
+            return "修改提醒失败：请提供有效的 alert_id 编号。"
+        existing = ops.query_df("SELECT * FROM price_alerts WHERE alert_id = ? LIMIT 1", (aid,))
+        if existing.empty:
+            return f"修改提醒失败：未找到编号为 `#{aid}` 的价格提醒。"
+        er = existing.iloc[0]
+        new_px = float(trigger_px or price or 0.0)
+        if new_px <= 0:
+            new_px = float(er["trigger_px"])
+        raw_dir = str(direction or "").strip().upper()
+        if raw_dir in ("GTE", ">=", "UP", "ABOVE"):
+            new_dir = "GTE"
+        elif raw_dir in ("LTE", "<=", "DOWN", "BELOW"):
+            new_dir = "LTE"
+        else:
+            new_dir = str(er["direction"]).upper()
+        raw_type = str(alert_type or "").strip().upper()
+        new_type = raw_type if raw_type else str(er["alert_type"]).upper()
+        new_note = note.strip() if (note and note.strip()) else str(er.get("action_text") or "")
+        ops.execute(
+            "UPDATE price_alerts SET trigger_px = ?, direction = ?, alert_type = ?, action_text = ?, status = 'ACTIVE' WHERE alert_id = ?",
+            (new_px, new_dir, new_type, new_note, aid),
+        )
+        sym = "≥" if new_dir == "GTE" else "≤"
+        return f"✅ 已原子更新价格提醒 `#{aid}`：`{er['code']} {er['name']}` **{sym} `{new_px:.2f}` 元**（{new_type}｜{new_note}）。"
+
     if act == "list_watchlist":
         wl = ops.list_watchlist()
         if wl.empty:
@@ -1769,6 +1833,44 @@ def manage_portfolio_and_watchlist_context(
         sym = "≥" if dir_norm == "GTE" else "≤"
         return f"✅ 已开通盘中自动价格提醒 `#{aid}`：`{c} {nm}` **{sym} `{px:.2f}` 元**（{eff_type}｜{note or '按纪律执行'}）。全天交易时段自动扫描，触价即刻主动推送飞书预警卡片！"
 
+    def _cleanup_closed_position_side_effects(code_k: str) -> list[str]:
+        """Auto-archive stale STOCK_THESIS memories & delete orphan holding price alerts once a code has 0 OPEN positions."""
+        notes: list[str] = []
+        rem_open = ops.query_df("SELECT 1 FROM positions WHERE code = ? AND status = 'OPEN' LIMIT 1", (code_k,))
+        if not rem_open.empty:
+            return notes
+        try:
+            m_df = ops.query_df(
+                "SELECT id FROM bot_memory_items WHERE entity_code = ? AND category = 'STOCK_THESIS' AND status = 'active'",
+                (code_k,),
+            )
+            if not m_df.empty:
+                ops.execute(
+                    "UPDATE bot_memory_items SET status = 'archived', updated_at = ? WHERE entity_code = ? AND category = 'STOCK_THESIS' AND status = 'active'",
+                    (now_s, code_k),
+                )
+                notes.append(f"已自动归档旧持仓记忆 {len(m_df)} 条（防止后续对话误引已平仓旧规则）")
+        except Exception as exc:
+            log.warning("Auto-archive closed memory failed for %s: %s", code_k, exc)
+        try:
+            al_df = ops.query_df(
+                "SELECT alert_id, alert_type, action_text FROM price_alerts WHERE code = ? AND status = 'ACTIVE'",
+                (code_k,),
+            )
+            if not al_df.empty:
+                del_ids = [
+                    int(r["alert_id"])
+                    for _, r in al_df.iterrows()
+                    if not (str(r.get("alert_type") or "").upper() == "BREAKOUT" and "轨四" in str(r.get("action_text") or ""))
+                ]
+                for aid_k in del_ids:
+                    ops.delete_price_alert(aid_k)
+                if del_ids:
+                    notes.append(f"已自动清理该股旧持仓提醒 {len(del_ids)} 条({','.join('#'+str(i) for i in del_ids)})")
+        except Exception as exc:
+            log.warning("Auto-cleanup closed alerts failed for %s: %s", code_k, exc)
+        return notes
+
     if act == "reduce_position":
         if price <= 0 or int(shares) <= 0:
             return f"部分减仓记录失败：请同时提供卖出价 price({price}) 与卖出股数 shares({shares})。"
@@ -1789,10 +1891,14 @@ def manage_portfolio_and_watchlist_context(
                 "UPDATE positions SET status='CLOSED', exit_date=?, exit_price=?, exit_reason=?, pnl_pct=?, updated_at=? WHERE pos_id=?",
                 (today, float(price), note or "全部减仓平仓", pnl_pct, now_s, pid),
             )
-            return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）。"
+            c_notes = _cleanup_closed_position_side_effects(c)
+            c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
+            return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）{c_str}。"
         rem_sh = cur_sh - sell_sh
+        total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
         old_pct = float(row.get("pos_pct") or 0.10)
-        new_pct = round(old_pct * (rem_sh / cur_sh), 4)
+        new_pct = round((rem_sh * entry_px) / total_yuan, 4) if (total_yuan > 0 and entry_px > 0) else round(old_pct * (rem_sh / cur_sh), 4)
+        diluted_cost = round((entry_px * cur_sh - float(price) * sell_sh) / rem_sh, 3) if rem_sh > 0 else entry_px
         # Log partial closed leg for realized P&L & 60-trade stats, and update remaining OPEN holding
         ops.execute(
             """
@@ -1811,8 +1917,8 @@ def manage_portfolio_and_watchlist_context(
             (rem_sh, new_pct, now_s, pid),
         )
         return (
-            f"✅ 已记录部分减仓：`{c} {nm}` 卖出 **`{sell_sh}` 股** @ `{price:.2f}`（成本 `{entry_px:.2f}`｜该笔盈亏 **`{pnl_pct:+.2f}%`**）。\n"
-            f"- 剩余持仓：`{rem_sh}` 股（估算仓位 `{new_pct*100:.0f}%`），已同步更新账本。"
+            f"✅ 已记录部分减仓：`{c} {nm}` 卖出 **`{sell_sh}` 股** @ `{price:.2f}`（原成本 `{entry_px:.2f}`｜该笔盈亏 **`{pnl_pct:+.2f}%`**）。\n"
+            f"- 剩余持仓：`{rem_sh}` 股（估算仓位 `{new_pct*100:.1f}%`）｜**双口径成本参考**：原买入价 `{entry_px:.2f}` 元 / 理论摊薄成本(含已实现盈亏) **`{diluted_cost:.3f}` 元**（若券商显示摊薄成本有差异，可用 `update_position` 同步券商口径，修改旧提醒请用 `update_price_alert` 原子更新）。"
         )
 
     if act == "add_watchlist":
@@ -1831,10 +1937,16 @@ def manage_portfolio_and_watchlist_context(
             return f"建仓记录失败：请提供有效的买入价格（当前 price={price}）。"
         tr = (track or "").strip() or "TRACK1_SIM"
         acc = (account_type or "").strip() or (
-            "LONG_CORE" if tr == "LONG_CORE" else ("LIVE_SHORT" if tr == "TRACK1_RELAY" else "SIM_SHORT")
+            "LONG_CORE" if tr == "LONG_CORE" else ("LIVE_SHORT" if tr in ("TRACK1_RELAY", "SHORT_SWING", "TRACK4_SECOND_WAVE", "TRACK2_CAPACITY") else "SIM_SHORT")
         )
-        raw_pct = float(pos_pct) if pos_pct and float(pos_pct) > 0 else 0.10
-        norm_pct = raw_pct / 100.0 if raw_pct > 1.0 else raw_pct
+        total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+        if pos_pct and float(pos_pct) > 0:
+            raw_pct = float(pos_pct)
+            norm_pct = raw_pct / 100.0 if raw_pct > 1.0 else raw_pct
+        elif int(shares) > 0 and total_yuan > 0:
+            norm_pct = round((int(shares) * float(price)) / total_yuan, 4)
+        else:
+            norm_pct = 0.10
         norm_note = (note or "").strip()
         reg_df = ops.query_df("SELECT state FROM regime_history ORDER BY trade_date DESC LIMIT 1")
         cur_reg = str(reg_df["state"].iloc[0]) if not reg_df.empty else ""
@@ -1954,7 +2066,9 @@ def manage_portfolio_and_watchlist_context(
             return f"删除失败：未找到 `{c} {nm}` 的 OPEN 持仓记录。"
         pid = int(open_pos["pos_id"].iloc[0])
         ops.execute("DELETE FROM positions WHERE pos_id = ?", (pid,))
-        return f"🗑️ 已删除错记/重复持仓 `#{pid}`（`{c} {nm}` 原轨道 `{open_pos['track'].iloc[0]}`）。"
+        c_notes = _cleanup_closed_position_side_effects(c)
+        c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
+        return f"🗑️ 已删除错记/重复持仓 `#{pid}`（`{c} {nm}` 原轨道 `{open_pos['track'].iloc[0]}`）{c_str}。"
 
     if act == "close_position":
         if price <= 0:
@@ -1976,10 +2090,12 @@ def manage_portfolio_and_watchlist_context(
             """,
             (today, float(price), note or "飞书指令平仓", note or "", pnl_pct, now_s, pid),
         )
+        c_notes = _cleanup_closed_position_side_effects(c)
+        c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
         extra = ""
         if pnl_pct <= -3.0:
             extra = "\n📝 **复盘提醒**：本笔亏损达到 `-3%` 以上，建议直接回一句 `记住教训：...`（追高违纪 / 龙头核按钮拖累 / 炸板未走），自动沉淀进你的错题本！"
-        return f"✅ 已记录平仓：`{c} {nm}`｜成本 `{entry_px:.2f}` → 卖出 `{price:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**（原因：{note or '手动平仓'}）。{extra}"
+        return f"✅ 已记录平仓：`{c} {nm}`｜成本 `{entry_px:.2f}` → 卖出 `{price:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**（原因：{note or '手动平仓'}）{c_str}。{extra}"
 
     return f"不支持的 portfolio action: `{act}`。"
 
@@ -2331,6 +2447,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "delete_position",
                             "close_position",
                             "add_price_alert",
+                            "update_price_alert",
                             "list_price_alerts",
                             "delete_price_alert",
                         ],

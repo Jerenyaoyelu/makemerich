@@ -54,6 +54,11 @@ def evaluate_auction_0925(
         is_yizi = int(r.get("is_yizi_prev", 0))
         o_min = float(r.get("open_min_pct", 2.0))
         o_max = float(r.get("open_max_pct", 7.5))
+        role_s = str(r.get("role") or "")
+        track_s = str(r.get("track") or "")
+        # Non-leader 1-board/mid-active turnover stocks gapping >+5.5% are classic high-open traps (e.g. 002331 +7.01% -> -5.8%!)
+        if track_s == "TRACK1_RELAY" and is_yizi == 0 and role_s != "SPACE_LEADER":
+            o_max = min(o_max, float(cfg.get("track1_mid_open_max", 5.5)))
         th = str(r.get("main_theme", ""))
 
         auc_ratio = (auc_yi / prev_amt_yi) if prev_amt_yi > 0 else 0.0
@@ -74,6 +79,9 @@ def evaluate_auction_0925(
                 elif auc_free_pct > float(cfg["yizi_auc_free_max"]):
                     reasons.append(f"一字首开竞价爆量溃逃({auc_free_pct:.1f}%)")
             else:
+                min_abs_yi = float(cfg.get("track1_min_auc_yi", 0.15))
+                if track_s == "TRACK1_RELAY" and auc_yi < min_abs_yi:
+                    reasons.append(f"竞价绝对额不足({auc_yi:.2f}亿<{min_abs_yi:.2f}亿，虚高易回落)")
                 if prev_amt_yi > 0:
                     if auc_ratio > float(cfg["auc_ratio_dump"]):
                         reasons.append(f"竞价爆量抢跑出货(量比{auc_ratio:.2f}>0.30)")

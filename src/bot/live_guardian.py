@@ -412,6 +412,124 @@ def send_holdings_brief_card(
     return send_feishu_card(title, md, header_color=color)
 
 
+def build_intraday_breakout_radar_markdown(
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+    limit: int = 5,
+) -> tuple[str, str, str] | None:
+    """10:05 Proactive Intraday Mainline Breakout Radar (breaks yesterday-only Action Card blind spot!).
+    Scans 3,100+ Main-Board stocks live after opening chaos settles, checks 09:25 GO承接, and anchors to remaining short budget.
+    """
+    from src.bot.quant_tools import _compute_snapshot_breadth_and_industries, _get_live_market_snapshot_bundle
+    from src.strategy.market_screener import screen_full_market_mainboard
+
+    ops = ops or OpsDB()
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+
+    snap, snap_as_of, _, _ = _get_live_market_snapshot_bundle(force_fresh=True)
+    if snap.empty:
+        return None
+    stats = _compute_snapshot_breadth_and_industries(snap)
+    ci = compute_account_cash_summary(ops)
+    rem_short = float(ci["remaining_short_budget_yuan"])
+    avail_cash = float(ci["avail_cash_yuan"])
+
+    ind_hot = (
+        stats["ind_lu_df"][stats["ind_lu_df"]["lu_main_cnt"] >= 2].head(5)
+        if (not stats["ind_lu_df"].empty and "lu_main_cnt" in stats["ind_lu_df"].columns)
+        else pd.DataFrame()
+    )
+    hot_str = (
+        "、".join(f"{r['industry']}(主板{int(r['lu_main_cnt'])}家)" for _, r in ind_hot.iterrows())
+        if not ind_hot.empty
+        else "暂无≥2家涨停主线"
+    )
+
+    lines: list[str] = [
+        f"**时间**：`{snap_as_of}` ｜ **实时广度**：涨 `{stats['up_cnt']}` / 跌 `{stats['dn_cnt']}` ｜ 中位 `{stats['med_pct']:+.2f}%` ｜ 主板非ST涨停 `{stats['lu_main_non_st']}` 家 / 跌停 `{stats['ld_main_non_st']}` 家",
+        f"- **轨B实时情绪**：{stats['intraday_sentiment']}",
+        f"- **今日真主线（申万口径）**：{hot_str}",
+    ]
+
+    # 1. Live承接 check on today's 09:25 GO stocks
+    dec = ops.query_df("SELECT code, name, open_px, open_pct FROM auction_decisions WHERE trade_date = ? AND decision = 'GO'", (today,))
+    if not dec.empty:
+        gq = fetch_auction_batch(dec["code"].astype(str).tolist())
+        qmap = gq.set_index("code").to_dict("index") if (not gq.empty and "code" in gq.columns) else {}
+        go_lines: list[str] = []
+        for _, dr in dec.iterrows():
+            c_g = str(dr["code"])
+            q = qmap.get(c_g, {})
+            lpx = float(q.get("last_px") or 0.0)
+            vwap = float(q.get("vwap") or 0.0)
+            opx = float(dr.get("open_px") or 0.0)
+            if lpx > 0:
+                ok = (vwap <= 0 or lpx >= vwap * 0.997) and (opx <= 0 or lpx >= opx * 0.985)
+                tag = "✅站稳均线" if ok else "❌高开回落/破均线放弃"
+                go_lines.append(f"`{c_g}` {dr['name']} 开{opx:.2f}→现**{lpx:.2f}**(均{vwap:.2f}) {tag}")
+        if go_lines:
+            lines.append("- **09:25 GO 盘中承接复核**：" + " ｜ ".join(go_lines))
+
+    # 2. Full-market live actionable Main-Board breakout scan (excludes sealed limit-ups, requires ind_lu >= 3)
+    res = screen_full_market_mainboard(
+        mode="intraday_breakout",
+        min_ind_lu=3,
+        max_one_lot_yuan=5000.0,
+        exclude_limit_up=True,
+        live_snap=snap,
+        snap_as_of=snap_as_of,
+        limit=int(limit),
+    )
+    items = res.get("items") or []
+    is_meltdown = "退潮" in str(stats.get("intraday_sentiment") or "")
+    lines.append("\n---")
+    if is_meltdown:
+        lines.append("🛑 **当前轨B处于盘中退潮/分歧偏弱期，按纪律仅观察不追高！**")
+    elif not items:
+        lines.append("⚪ **全主板主线强共振（同行业主板涨停≥3家）未封板启动股当前命中 `0` 只**，继续空等不硬买杂毛。")
+    else:
+        # Enrich top candidates with live VWAP via Tencent so we flag any stock already below intraday VWAP!
+        cand_codes = [x["code"] for x in items]
+        cq = fetch_auction_batch(cand_codes)
+        cmap = cq.set_index("code").to_dict("index") if (not cq.empty and "code" in cq.columns) else {}
+        lines.append(f"**🌐 全主板主线可买启动雷达（同行业主板涨停≥3家｜已剔除封死板/双创/负面公告，命中 `{res['matched']}` 只，精选前 `{len(items)}` 只）**：")
+        for idx, x in enumerate(items, 1):
+            c_q = cmap.get(x["code"], {})
+            vw = float(c_q.get("vwap") or 0.0)
+            vw_tag = ""
+            if vw > 0:
+                vw_tag = "｜✅站上均线" if x["price"] >= vw else f"｜⚠️破均线({vw:.2f})"
+            cyq_s = f"｜获利盘`{x['profit_ratio_pct']:.0f}%`" if x.get("profit_ratio_pct") is not None else ""
+            lines.append(
+                f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']}·主板涨停`{x['ind_lu_cnt']}`家｜1手`{x['one_lot_yuan']}元`）\n"
+                f"   现价 `{x['price']:.2f}`(`{x['pct']:+.2f}%`){vw_tag}｜换手`{x['turn_pct']:.1f}%`｜60日`{x['gain60_pct']:+.1f}%`{cyq_s}"
+            )
+        lines.append("*💡 看中某只请在群里直接回复 `分析 代码` 做最终筹码/资金/空头质询排雷，严禁未核验盲目下单。*")
+
+    # 3. Unified remaining short budget anchor
+    lines.append("\n---")
+    if rem_short < 2000:
+        lines.append(
+            f"💰 **短线预算硬约束**：当前可用现金 `{avail_cash:.0f}` 元，但剩余可新开短线额度仅 **`{rem_short:.0f}` 元**（<2,000元佣金门槛/已达上限），**本雷达仅供盯盘观察，平仓释放额度前严禁新开短线！**"
+        )
+    else:
+        lines.append(
+            f"💰 **短线预算**：可用现金 `{avail_cash:.0f}` 元｜当前可新开短线额度 **`{rem_short:.0f}` 元**（单笔≥2,000元摊薄佣金，10:30 后未确认买点关闸）。"
+        )
+
+    color = "red" if is_meltdown else ("green" if (items and rem_short >= 2000) else "blue")
+    return f"📡 10:05 盘中主线启动雷达（{today}）", color, "\n".join(lines)
+
+
+def send_intraday_breakout_radar_card(ops: OpsDB | None = None, now: datetime | None = None) -> bool:
+    built = build_intraday_breakout_radar_markdown(ops=ops, now=now)
+    if not built:
+        return False
+    title, color, md = built
+    return send_feishu_card(title, md, header_color=color)
+
+
 def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> list[dict[str, str]]:
     """Single lightweight scan of OPEN positions + custom price_alerts + watchlist target dip-buy prices."""
     ops = ops or OpsDB()
@@ -724,6 +842,9 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
     if "09:26:30" <= hhmmss <= "09:34:00":
         _once("holdings_open", lambda: send_holdings_brief_card("OPEN_AUCTION", ops=ops, now=now))
 
+    if "10:05:00" <= hhmmss <= "10:12:00":
+        _once("intraday_radar_1005", lambda: send_intraday_breakout_radar_card(ops=ops, now=now))
+
     if "11:31:00" <= hhmmss <= "11:38:00":
         _once("holdings_midday", lambda: send_holdings_brief_card("MIDDAY", ops=ops, now=now))
 
@@ -772,7 +893,7 @@ def start_intraday_guardian() -> None:
             _SCHEDULER_STARTED = True
 
             def _sched_loop() -> None:
-                log.info("Built-in weekday scheduler started (08:45 pre_market / 09:25 auction / 09:26&11:31&14:45 holdings brief / 15:35 post_close / 18:15 evening).")
+                log.info("Built-in weekday scheduler started (08:45 pre_market / 09:25 auction / 09:26&11:31&14:45 holdings brief / 10:05 intraday_radar / 15:35 post_close / 18:15 evening).")
                 while True:
                     try:
                         run_scheduler_tick()

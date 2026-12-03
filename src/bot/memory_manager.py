@@ -244,6 +244,15 @@ def build_memory_prompt_block(
     lessons: list[tuple[float, int, str]] = []
     theses: list[tuple[float, int, str, bool]] = []
 
+    # Cross-check live OPEN positions so stale holding-sync memories for CLOSED stocks NEVER leak into prompts!
+    open_codes: set[str] = set()
+    try:
+        op_df = ops.query_df("SELECT code FROM positions WHERE status = 'OPEN'")
+        if not op_df.empty:
+            open_codes = {str(x).strip() for x in op_df["code"].tolist() if x}
+    except Exception:
+        pass
+
     for _, r in df.iterrows():
         valid_until = str(r.get("valid_until") or "").strip()
         if valid_until and valid_until < today:
@@ -251,7 +260,11 @@ def build_memory_prompt_block(
         cat = str(r["category"])
         mid = int(r["id"])
         ent = str(r.get("entity_code") or "").strip()
+        src = str(r.get("source") or "").strip()
         content = str(r["content"]).strip()
+        if cat == "STOCK_THESIS" and ent and ent not in open_codes:
+            if src == "position_sync" or content.startswith(("持仓新增", "持仓改轨")):
+                continue
         score = compute_effective_score(
             cat,
             float(r.get("salience") or 0.7),
