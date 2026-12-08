@@ -16,6 +16,8 @@ from src.infra.storage import DuckDBWarehouse, OpsDB, write_parquet_atomic, writ
 log = get_logger("jobs.catchup_sync")
 
 _STARTUP_SYNC_LOCK = threading.Lock()
+MIN_MAINBOARD_ROWS_PER_DAY = 2500
+MIN_COMPLETENESS_RATIO = 0.75
 
 
 def _is_intraday_now(now: datetime | None = None) -> bool:
@@ -66,13 +68,28 @@ def detect_missing_trade_dates(
     latest_idx = all_idx[-1]
 
     bars_dates: set[str] = set()
+    partial_bars: list[str] = []
     latest_bars = ""
     if wh.has_table("daily_bars"):
-        bd = wh.query("SELECT DISTINCT trade_date FROM daily_bars WHERE trade_date >= ? ORDER BY trade_date", [recent_idx[0]])
-        bars_dates = set(bd["trade_date"].astype(str).tolist())
-        mx = wh.query("SELECT MAX(trade_date) AS d FROM daily_bars")
+        bd = wh.query(
+            "SELECT trade_date, COUNT(*) AS cnt FROM daily_bars WHERE trade_date >= ? GROUP BY trade_date ORDER BY trade_date",
+            [recent_idx[0]],
+        )
+        for _, br in bd.iterrows():
+            td_s = str(br["trade_date"])
+            cnt_n = int(br["cnt"] or 0)
+            if cnt_n >= MIN_MAINBOARD_ROWS_PER_DAY:
+                bars_dates.add(td_s)
+            else:
+                partial_bars.append(f"{td_s}({cnt_n}行)")
+        mx = wh.query(
+            "SELECT MAX(trade_date) AS d FROM (SELECT trade_date, COUNT(*) AS cnt FROM daily_bars GROUP BY trade_date HAVING COUNT(*) >= ?)",
+            [MIN_MAINBOARD_ROWS_PER_DAY],
+        )
         if not mx.empty and pd.notna(mx["d"].iloc[0]):
             latest_bars = str(mx["d"].iloc[0])
+        if partial_bars:
+            log.warning("Detected incomplete daily_bars date(s) requiring re-heal: %s", partial_bars)
 
     pool_dates: set[str] = set()
     if wh.has_table("limit_up_pool"):
@@ -106,6 +123,8 @@ def run_catchup_sync(
     missing_lhb = gap["missing_lhb"]
 
     healed_bars_rows = 0
+    healed_bars_days: list[str] = []
+    incomplete_bars_days: list[str] = []
     healed_pool_days = 0
     healed_lhb_days = 0
 
@@ -118,7 +137,8 @@ def run_catchup_sync(
         meta_df = pd.DataFrame()
         if snap_path.exists():
             snap = pd.read_parquet(snap_path)
-            meta_df = snap[snap["board"].isin(["sh_main", "sz_main"])][
+            valid_mask = snap["board"].isin(["sh_main", "sz_main"]) & (pd.to_numeric(snap["close_raw"], errors="coerce").fillna(0) > 0)
+            meta_df = snap[valid_mask][
                 ["code", "name", "board", "is_st", "industry", "close_raw", "mktcap_float_yi"]
             ].drop_duplicates(subset=["code"])
         elif wh.has_table("daily_bars") and gap["latest_bars_date"]:
@@ -179,6 +199,24 @@ def run_catchup_sync(
 
                 sub = kdf[kdf["trade_date"].isin(target_set)].copy()
                 if not sub.empty:
+                    # Fail-Closed completeness gate: never write partial/corrupted daily_bars that poison regime_history!
+                    min_req = max(int(len(meta_df) * MIN_COMPLETENESS_RATIO), min(MIN_MAINBOARD_ROWS_PER_DAY, len(meta_df)))
+                    valid_days: list[str] = []
+                    for td_chk in missing_bars:
+                        cnt_td = int((sub["trade_date"] == td_chk).sum())
+                        if cnt_td >= min_req:
+                            valid_days.append(td_chk)
+                        else:
+                            incomplete_bars_days.append(f"{td_chk}({cnt_td}/{len(meta_df)})")
+                            log.error(
+                                "FAIL-CLOSED: Refusing to write incomplete daily_bars for %s (%d/%d rows < threshold %d)!",
+                                td_chk,
+                                cnt_td,
+                                len(meta_df),
+                                min_req,
+                            )
+                    sub = sub[sub["trade_date"].isin(set(valid_days))].copy()
+                if not sub.empty:
                     sub["name"] = sub["code"].map(lambda c: meta_map.get(c, {}).get("name", ""))
                     sub["board"] = sub["code"].map(lambda c: meta_map.get(c, {}).get("board", "sz_main"))
                     sub["is_st"] = sub["code"].map(lambda c: int(meta_map.get(c, {}).get("is_st", 0)))
@@ -203,7 +241,10 @@ def run_catchup_sync(
                         sub[keep_cols], "daily_bars", date_col="trade_date", dedup_keys=["trade_date", "code"]
                     )
                     healed_bars_rows = len(sub)
-                    log.info("Healed %d Main-Board daily_bars rows for %s", healed_bars_rows, missing_bars)
+                    healed_bars_days = sorted(sub["trade_date"].unique().tolist())
+                    log.info("Healed %d Main-Board daily_bars rows for %s", healed_bars_rows, healed_bars_days)
+                elif missing_bars and not incomplete_bars_days:
+                    incomplete_bars_days.extend([f"{d}(0/{len(meta_df)})" for d in missing_bars])
 
     # 2. Heal missing limit_up_pool dates
     for d in missing_pool:
@@ -229,6 +270,8 @@ def run_catchup_sync(
         "latest_index_date": gap["latest_index_date"],
         "missing_bars": missing_bars,
         "healed_bars_rows": healed_bars_rows,
+        "healed_bars_days": healed_bars_days,
+        "incomplete_bars": incomplete_bars_days,
         "healed_pool_days": healed_pool_days,
         "healed_lhb_days": healed_lhb_days,
     }
@@ -282,7 +325,24 @@ def maybe_auto_catchup_on_startup() -> None:
             # If latest closed index date is newer than our local regime_history or daily_bars, heal & run post-close!
             if gap["missing_bars"] or latest_reg < latest_idx:
                 log.info("Startup auto-catchup triggered: latest_idx=%s, latest_reg=%s, missing_bars=%s", latest_idx, latest_reg, gap["missing_bars"])
-                run_catchup_sync(lookback_days=8, refresh_index=False)
+                sync_res = run_catchup_sync(lookback_days=8, refresh_index=False)
+                if any(latest_idx in item for item in (sync_res.get("incomplete_bars") or [])):
+                    log.error(
+                        "Startup auto-catchup aborted post_close for %s because daily_bars heal was incomplete: %s",
+                        latest_idx,
+                        sync_res.get("incomplete_bars"),
+                    )
+                    try:
+                        from src.infra.notifier import send_feishu_card
+
+                        send_feishu_card(
+                            f"🚨 缺日补齐未通过完整度门禁（{latest_idx}）",
+                            f"开机自动补齐 `{latest_idx}` 主板日线失败（残缺：`{', '.join(sync_res.get('incomplete_bars') or [])}`），已触发 **Fail-Closed 拒绝入库**，避免污染情绪状态机。\n请稍后发送 `补齐数据` 重试。",
+                            header_color="red",
+                        )
+                    except Exception:
+                        pass
+                    return
                 from src.jobs.job_evening_enrich import run_evening_enrich
                 from src.jobs.job_post_close import run_post_close
 

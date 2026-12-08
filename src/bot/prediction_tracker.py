@@ -16,12 +16,58 @@ log = get_logger("bot.prediction_tracker")
 VALID_VERDICTS = ("BULL", "NEUTRAL", "AVOID")
 
 
+def _norm_stock_name(s: str) -> str:
+    return re.sub(r"[\s\*＊Ａ-Ｚ]", "", str(s or "")).upper().replace("ST", "")
+
+
+def _validate_and_fix_code_name(
+    code: str,
+    name: str,
+    code_to_name: dict[str, str],
+    name_to_code: dict[str, str],
+) -> tuple[str, str] | None:
+    """Strictly verify extracted (code, name) against authoritative A-share directory.
+    Prevents economy LLM from hallucinating wrong 6-digit codes (e.g. 002543 for 楚天龙 003040)!
+    """
+    c = normalize_code(code) if code else ""
+    nm = (name or "").strip()[:20]
+    actual_nm = code_to_name.get(c, "") if re.match(r"^\d{6}$", c) else ""
+
+    if actual_nm:
+        if not nm:
+            return c, actual_nm[:20]
+        n1, n2 = _norm_stock_name(nm), _norm_stock_name(actual_nm)
+        if n1 == n2 or (len(n1) >= 2 and (n1 in n2 or n2 in n1)):
+            return c, actual_nm[:20]
+        # Mismatch! Try resolving true code by name
+        fixed_c = name_to_code.get(nm) or name_to_code.get(n1)
+        if fixed_c and fixed_c in code_to_name:
+            log.warning(
+                "Prediction code/name mismatch auto-corrected: (%s, %s) -> (%s, %s)",
+                c,
+                nm,
+                fixed_c,
+                code_to_name[fixed_c],
+            )
+            return fixed_c, code_to_name[fixed_c][:20]
+        log.warning("Rejected mismatched prediction (%s=%s vs extracted name=%s)", c, actual_nm, nm)
+        return None
+
+    # Code not found in directory -> try resolving by exact name
+    if nm:
+        fixed_c = name_to_code.get(nm) or name_to_code.get(_norm_stock_name(nm))
+        if fixed_c and fixed_c in code_to_name:
+            return fixed_c, code_to_name[fixed_c][:20]
+    return None
+
+
 def record_predictions_from_turn(
     chat_id: str,
     user_text: str,
     assistant_reply: str,
     model: str = "",
     ops: OpsDB | None = None,
+    tool_codes: list[str] | None = None,
 ) -> int:
     """Extract explicit stock verdicts (BULL/NEUTRAL/AVOID) from an AI reply and store in bot_predictions."""
     if not assistant_reply or len(assistant_reply.strip()) < 40:
@@ -43,11 +89,30 @@ def record_predictions_from_turn(
 严格输出 JSON（不要多余文字）：
 {"predictions": [{"code": "6位代码", "name": "简称", "verdict": "BULL|NEUTRAL|AVOID", "confidence": 0.75, "rationale": "一句核心理由(<=50字)"}]}"""
 
-    user_p = f"【用户问题】\n{user_text[:400]}\n\n【AI 助理回复】\n{assistant_reply[:2400]}"
+    code_hint_s = f"\n\n【本轮工具已核验股票代码参考（严禁臆造代码）】\n{', '.join(tool_codes[:12])}" if tool_codes else ""
+    user_p = f"【用户问题】\n{user_text[:400]}{code_hint_s}\n\n【AI 助理回复】\n{assistant_reply[:2400]}"
     raw = _call_economy_llm(sys_p, user_p, max_tokens=500)
     parsed = _parse_json_block(raw)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("predictions"), list):
         return 0
+
+    # Load authoritative code <-> name directory to prevent hallucinated stock codes
+    code_to_name: dict[str, str] = {}
+    name_to_code: dict[str, str] = {}
+    try:
+        from src.bot.quant_tools import _load_stock_meta_cache
+
+        raw_name_map, _ = _load_stock_meta_cache()
+        for nm_k, c_v in raw_name_map.items():
+            c_norm = normalize_code(str(c_v))
+            nm_s = str(nm_k).strip()
+            if re.match(r"^\d{6}$", c_norm) and nm_s:
+                if c_norm not in code_to_name:
+                    code_to_name[c_norm] = nm_s
+                name_to_code[nm_s] = c_norm
+                name_to_code[_norm_stock_name(nm_s)] = c_norm
+    except Exception as exc:
+        log.warning("Could not load stock directory for prediction validation: %s", exc)
 
     now_dt = datetime.now()
     today_ymd = now_dt.strftime("%Y-%m-%d")
@@ -69,10 +134,36 @@ def record_predictions_from_turn(
         pred_date = latest_closed
     now_s = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    # Pre-fetch live quote prices during intraday so base_price reflects real quote at prediction time (not T-1 close!)
-    cand_items = [it for it in parsed["predictions"][:5] if isinstance(it, dict)]
-    cand_codes = [normalize_code(str(it.get("code") or "")) for it in cand_items]
-    cand_codes = [c for c in cand_codes if re.match(r"^\d{6}$", c)]
+    # Validate & normalize extracted (code, name) BEFORE fetching live quotes!
+    validated_items: list[dict[str, Any]] = []
+    for it in parsed["predictions"][:5]:
+        if not isinstance(it, dict):
+            continue
+        verdict = str(it.get("verdict") or "").upper()
+        if verdict not in VALID_VERDICTS:
+            continue
+        raw_c = str(it.get("code") or "")
+        raw_nm = str(it.get("name") or "").strip()[:20]
+        if code_to_name:
+            checked = _validate_and_fix_code_name(raw_c, raw_nm, code_to_name, name_to_code)
+            if not checked:
+                continue
+            fixed_c, fixed_nm = checked
+        else:
+            fixed_c = normalize_code(raw_c)
+            fixed_nm = raw_nm
+            if not re.match(r"^\d{6}$", fixed_c):
+                continue
+        it_copy = dict(it)
+        it_copy["code"] = fixed_c
+        it_copy["name"] = fixed_nm
+        it_copy["verdict"] = verdict
+        validated_items.append(it_copy)
+
+    if not validated_items:
+        return 0
+
+    cand_codes = list(dict.fromkeys(it["code"] for it in validated_items))
     live_px_map: dict[str, tuple[float, str]] = {}
     if is_intraday_pred and latest_closed < today_ymd and cand_codes:
         try:
@@ -90,12 +181,10 @@ def record_predictions_from_turn(
             log.warning("Live price fetch for prediction base_price failed: %s", exc)
 
     saved = 0
-    for item in cand_items:
-        code = normalize_code(str(item.get("code") or ""))
-        verdict = str(item.get("verdict") or "").upper()
-        if not re.match(r"^\d{6}$", code) or verdict not in VALID_VERDICTS:
-            continue
-        name = str(item.get("name") or "").strip()[:20]
+    for item in validated_items:
+        code = item["code"]
+        verdict = item["verdict"]
+        name = item["name"]
         conf = min(1.0, max(0.3, float(item.get("confidence") or 0.65)))
         rationale = str(item.get("rationale") or "").strip()[:120]
 
@@ -106,9 +195,14 @@ def record_predictions_from_turn(
         )
         base_px = 0.0
         if code in live_px_map:
-            base_px, live_nm = live_px_map[code]
-            if not name and live_nm:
-                name = live_nm[:20]
+            live_px, live_nm = live_px_map[code]
+            # Secondary safety guard: live quote name must agree with validated name
+            if live_nm and name and _norm_stock_name(live_nm) != _norm_stock_name(name) and _norm_stock_name(name) not in _norm_stock_name(live_nm):
+                log.warning("Skipped live_px for %s due to quote name mismatch (%s vs %s)", code, live_nm, name)
+            else:
+                base_px = live_px
+                if not name and live_nm:
+                    name = live_nm[:20]
         if base_px <= 0 and wh.has_table("daily_bars"):
             b = wh.query("SELECT close_raw, name FROM daily_bars WHERE code = ? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 1", [code, pred_date])
             if not b.empty:

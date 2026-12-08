@@ -190,7 +190,20 @@ def get_working_memory_context(
     fresh = [r for r in rows if r["id"] > last_sum_id]
     if not fresh:
         fresh = rows[-min(4, len(rows)) :]
-    recent = [{"role": r["role"], "content": r["content"]} for r in fresh[-keep_recent_msgs:]]
+    today_ymd = datetime.now().strftime("%Y-%m-%d")
+    recent: list[dict[str, str]] = []
+    for r in fresh[-keep_recent_msgs:]:
+        ts = str(r.get("created_at") or "").strip()
+        content = str(r["content"] or "")
+        if ts:
+            msg_date = ts[:10]
+            hhmm = ts[11:16] if len(ts) >= 16 else ""
+            if msg_date != today_ymd:
+                prefix = f"[往日历史 {msg_date} {hhmm} · 非今日] "
+            else:
+                prefix = f"[今日 {hhmm}] "
+            content = prefix + content
+        recent.append({"role": r["role"], "content": content})
     return summary, recent
 
 
@@ -215,6 +228,7 @@ def maybe_compress_session_summary(chat_id: str, ops: OpsDB | None = None) -> bo
     sys_p = (
         "你是会话摘要压缩器。请把【已有摘要】与【新增历史对话】合并压缩为 220 字以内的中文摘要。\n"
         "只保留：用户正在研究哪些股票/主题、用户提出的核心疑问与前提条件、助理给出的关键结论框架。\n"
+        "硬红线：必须严格区分“助理建议操作”与“用户已确认成交”！除非用户明确说出已成交的价格/股数，否则一律写“助理建议清仓/止损（待执行）”，严禁把建议错写成“已清仓/已止损/已买入”！\n"
         "严禁照抄过时的盘口价格细节，不要输出多余寒暄。"
     )
     user_p = f"【已有摘要】\n{summary or '（无）'}\n\n【新增历史对话】\n{transcript}"
@@ -458,6 +472,7 @@ def schedule_background_memory_tasks(
     user_text: str,
     assistant_reply: str,
     model: str = "",
+    tool_codes: list[str] | None = None,
 ) -> None:
     """Run L1 summary compression + L3 write-gate + live prediction extraction serially in background."""
     if not chat_id:
@@ -470,7 +485,14 @@ def schedule_background_memory_tasks(
             govern_memory_turn(chat_id, user_text, assistant_reply, ops=ops)
             from src.bot.prediction_tracker import record_predictions_from_turn
 
-            record_predictions_from_turn(chat_id, user_text, assistant_reply, model=model, ops=ops)
+            record_predictions_from_turn(
+                chat_id,
+                user_text,
+                assistant_reply,
+                model=model,
+                ops=ops,
+                tool_codes=tool_codes,
+            )
         except Exception as exc:
             log.warning("Background memory/prediction worker error: %s", exc)
 

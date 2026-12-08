@@ -259,17 +259,25 @@ def test_audit_regressions_bot_and_funnel(tmp_path: Path, monkeypatch):
     assert abs(float(row0["pos_pct"]) - 0.44) < 1e-6
     assert row0["review_note"] == "长线底仓初始建仓"
 
-    # Partial update: ONLY shares provided -> must NOT clobber track/account_type/pos_pct!
+    # Partial update: ONLY shares provided -> preserves track/account_type & recalculates pos_pct accurately!
     r_upd = qt.execute_tool_call(
         "manage_portfolio_and_watchlist",
         {"action": "update_position", "stock": "000063", "shares": 500},
     )
-    assert "LONG_CORE" in r_upd and "500" in r_upd and "44%" in r_upd
+    assert "LONG_CORE" in r_upd and "500" in r_upd
     row1 = test_db.query_df("SELECT * FROM positions WHERE code = '000063'").iloc[0]
     assert row1["track"] == "LONG_CORE"
     assert row1["account_type"] == "LONG_CORE"
     assert int(row1["shares"]) == 500
-    assert abs(float(row1["pos_pct"]) - 0.44) < 1e-6
+    assert abs(float(row1["pos_pct"]) - round(500 * 28.64 / 25000.0, 4)) < 1e-4
+    # Note-only partial update preserves pos_pct unchanged
+    r_upd2 = qt.execute_tool_call(
+        "manage_portfolio_and_watchlist",
+        {"action": "update_position", "stock": "000063", "note": "仅更新纪律备注"},
+    )
+    assert "LONG_CORE" in r_upd2
+    row2 = test_db.query_df("SELECT * FROM positions WHERE code = '000063'").iloc[0]
+    assert abs(float(row2["pos_pct"]) - float(row1["pos_pct"])) < 1e-6
 
     # 3) Fast auction regex supports 万 / 万元 and shares fast-path detection
     m = _FAST_AUCTION_RE.match("竞价 002331 6.72 1400万")
@@ -460,6 +468,7 @@ def test_midday_live_snapshot_short_swing_and_feishu_post_parser(monkeypatch):
     adv = evaluate_live_position_exit(
         {"code": "601138", "track": "SHORT_SWING", "entry_price": 44.77, "entry_date": "2026-12-02"},
         {"close_raw": 44.46, "is_limit_up": 0, "is_limit_down": 0},
+        now=datetime(2026, 12, 3, 14, 0, 0),
     )
     assert adv.action == "HOLD_SHORT_SWING"
 

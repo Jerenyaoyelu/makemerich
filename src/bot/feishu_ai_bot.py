@@ -165,16 +165,25 @@ EXACT_POSTCLOSE_CMDS = {
     "立刻跑盘后更新",
     "盘后更新",
     "跑盘后",
+    "跑一下盘后",
+    "跑一下盘后数据",
+    "跑下盘后",
+    "跑下盘后数据",
+    "盘后数据跑一下",
     "重跑盘后",
     "重跑潜龙筛选",
     "重新跑一下潜龙股筛选",
     "重新筛选潜龙股",
     "重新跑潜龙筛选",
 }
-EXACT_CATCHUP_CMDS = {"/catchup", "补齐数据", "补齐缺日数据"}
+EXACT_CATCHUP_CMDS = {"/catchup", "补齐数据", "补齐缺日数据", "昨天的盘后数据跑一下", "补跑昨天盘后"}
 
 _QUESTION_GUARD_RE = re.compile(r"[?？]|吗|没有|怎么|为什么|啥|什么|是不是|能否|可以|要不要|有没有")
-_IMPERATIVE_POSTCLOSE_RE = re.compile(r"^(?:请)?(?:帮我|给我)?(?:立刻|立即|马上|重新|重|手动|再)(?:去|给)?(?:跑|刷|算|更新|筛选|执行).{0,10}(?:盘后|潜龙|作战卡|选股|反转)")
+_IMPERATIVE_POSTCLOSE_RE = re.compile(
+    r"^(?:请)?(?:帮我|给我)?(?:(?:立刻|立即|马上|重新|重|手动|再|赶紧)?(?:去|给)?(?:跑|刷|算|更新|筛选|执行)(?:一下|下)?|(?:把)?(?:今天|今日)?(?:的)?(?:盘后|潜龙|作战卡|反转)(?:数据)?(?:给|帮我)?(?:跑|刷|算|更新)(?:一下|下)?)"
+    r".{0,10}(?:盘后|潜龙|作战卡|选股|反转|一下|下)"
+)
+_YESTERDAY_CATCHUP_RE = re.compile(r"(?:昨天|昨日|前天|缺日|历史).{0,8}(?:盘后|日线|数据).{0,6}(?:跑|补|更新|刷)")
 _IMPERATIVE_AUCTION_RE = re.compile(r"^(?:请)?(?:帮我|给我)?(?:立刻|立即|马上|重新|手动|拉取|读取|刷新|更新).{0,8}竞价(?:数据)?(?:并更新)?$")
 _FAST_AUCTION_RE = re.compile(
     r"^竞价\s+([^\s]+)\s+(\d+(?:\.\d+)?)(?:\s*元)?(?:\s+(\d+(?:\.\d+)?)\s*(万|万元|亿|亿元)?)?$"
@@ -195,7 +204,17 @@ def _is_postclose_command(q: str) -> bool:
     s = (q or "").strip()
     if s in EXACT_POSTCLOSE_CMDS:
         return True
-    if len(s) <= 24 and not _QUESTION_GUARD_RE.search(s) and _IMPERATIVE_POSTCLOSE_RE.search(s):
+    if len(s) <= 24 and not _QUESTION_GUARD_RE.search(s):
+        if _IMPERATIVE_POSTCLOSE_RE.search(s) and any(k in s for k in ("盘后", "潜龙", "作战卡", "选股", "反转")):
+            return True
+    return False
+
+
+def _is_catchup_command(q: str) -> bool:
+    s = (q or "").strip()
+    if s in EXACT_CATCHUP_CMDS:
+        return True
+    if len(s) <= 24 and not _QUESTION_GUARD_RE.search(s) and _YESTERDAY_CATCHUP_RE.search(s):
         return True
     return False
 
@@ -693,16 +712,32 @@ def route_and_answer(
         finally:
             _JOB_EXEC_LOCK.release()
 
-    if q in EXACT_CATCHUP_CMDS:
+    if _is_catchup_command(q):
         if not _is_admin_sender(sender_open_id):
             return "🔒 无权限", "远程写库指令仅限管理员执行。"
         if not _JOB_EXEC_LOCK.acquire(blocking=False):
             return "⏳ 任务执行中", "后台已有写库任务正在运行，请稍后再试。"
         try:
             res = run_catchup_sync(lookback_days=10, refresh_index=True)
+            inc = res.get("incomplete_bars") or []
+            if inc:
+                return (
+                    "⚠️ 缺日补齐未通过完整度门禁（已拒绝写入残缺数据）",
+                    f"最新已收盘交易日：`{res['latest_index_date']}`｜残缺拦截：`{', '.join(inc)}`｜已补齐涨停池 `{res['healed_pool_days']}` 天｜龙虎榜 `{res['healed_lhb_days']}` 天。\n"
+                    f"请稍后网络恢复时再发 `补齐数据` 重试。",
+                )
+            extra_pc = ""
+            latest_idx = str(res.get("latest_index_date") or "")
+            if latest_idx and (res.get("healed_bars_rows", 0) > 0 or "盘后" in q):
+                r1 = run_post_close(trade_date=latest_idx, skip_fetch=True)
+                r2 = run_evening_enrich(r1["trade_date"])
+                extra_pc = (
+                    f"\n已同步重算 `{r1['trade_date']}` 盘后：情绪 `{r1['regime']}`｜作战卡 `{r1['candidates']}` 只｜"
+                    f"轨三 `{r1.get('reversals', 0)}` 只｜龙虎榜 `{r2['lhb']}` 只。"
+                )
             return (
                 "🔄 本地数仓缺日检查与补齐完成",
-                f"最新官方交易日：`{res['latest_index_date']}`｜补齐主板日线 `{res['healed_bars_rows']}` 行｜补齐涨停池 `{res['healed_pool_days']}` 天｜补齐龙虎榜 `{res['healed_lhb_days']}` 天。",
+                f"最新已收盘交易日：`{latest_idx}`｜补齐主板日线 `{res['healed_bars_rows']}` 行｜补齐涨停池 `{res['healed_pool_days']}` 天｜补齐龙虎榜 `{res['healed_lhb_days']}` 天。{extra_pc}",
             )
         finally:
             _JOB_EXEC_LOCK.release()
@@ -835,7 +870,8 @@ def route_and_answer(
         ops.append_chat_turn(chat_id, "user", q, tool_context=audit_log, model=used_model)
         ops.append_chat_turn(chat_id, "assistant", clean_reply, tool_context="", model=used_model)
         if run_bg_memory and is_owner:
-            schedule_background_memory_tasks(chat_id, q, clean_reply, model=used_model)
+            turn_codes = list(dict.fromkeys(mentioned_codes + re.findall(r"\b[036]\d{5}\b", audit_log)))[:15]
+            schedule_background_memory_tasks(chat_id, q, clean_reply, model=used_model, tool_codes=turn_codes)
 
     return title, display_reply
 

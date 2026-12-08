@@ -1,9 +1,52 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import pandas as pd
+
+
+def count_trading_days_held(entry_dt_str: str, now: datetime | None = None) -> int:
+    """Count actual A-share trading days elapsed strictly AFTER entry_date (excluding weekends/holidays).
+    Uses local `index_bars` calendar when available, with a weekday-only fallback.
+    """
+    if not entry_dt_str:
+        return 0
+    now = now or datetime.now()
+    entry_ymd = str(entry_dt_str)[:10]
+    today_ymd = now.strftime("%Y-%m-%d")
+    if entry_ymd >= today_ymd:
+        return 0
+    try:
+        from src.infra.storage import DuckDBWarehouse
+
+        wh = DuckDBWarehouse()
+        if wh.has_table("index_bars"):
+            df = wh.query(
+                "SELECT DISTINCT trade_date FROM index_bars WHERE index_key = 'sh_main' AND trade_date > ? AND trade_date <= ? ORDER BY trade_date",
+                [entry_ymd, today_ymd],
+            )
+            dates = set(df["trade_date"].astype(str).tolist()) if not df.empty else set()
+            # During an active weekday trading session before post-close index update, include today once >= 09:25
+            if now.weekday() < 5 and now.strftime("%H:%M") >= "09:25" and today_ymd > entry_ymd:
+                dates.add(today_ymd)
+            if dates:
+                return len(dates)
+    except Exception:
+        pass
+    try:
+        d0 = datetime.strptime(entry_ymd, "%Y-%m-%d").date()
+        d1 = now.date()
+        cnt = 0
+        cur = d0 + timedelta(days=1)
+        while cur <= d1:
+            if cur.weekday() < 5:
+                cnt += 1
+            cur += timedelta(days=1)
+        return cnt
+    except Exception:
+        return 0
 
 
 @dataclass
@@ -18,6 +61,8 @@ def evaluate_live_position_exit(
     pos: dict[str, Any],
     latest_bar: dict[str, Any],
     ma5: float | None = None,
+    vwap: float | None = None,
+    now: datetime | None = None,
 ) -> ExitAdvice:
     """Monster-stock dedicated exit discipline (strictly separated from +8%/+12% trend caps!).
     Rules:
@@ -78,20 +123,15 @@ def evaluate_live_position_exit(
         entry_dt_str = str(pos.get("entry_date") or "")[:10]
         hold_note = ""
         if entry_dt_str:
-            try:
-                from datetime import datetime as _dt
-
-                cal_days = (_dt.now() - _dt.strptime(entry_dt_str, "%Y-%m-%d")).days
-                if cal_days >= 7:
-                    return ExitAdvice(
-                        code=code,
-                        action="SELL_TIME_STOP",
-                        urgency="MEDIUM",
-                        reason=f"轨三反转已满5个交易日时间窗(浮盈{pnl:+.1f}%)→按8年实证纪律收盘/反抽兑现离场",
-                    )
-                hold_note = f"（已持约{cal_days}自然日，5交易日满窗兑现）"
-            except Exception:
-                pass
+            td_held = count_trading_days_held(entry_dt_str, now=now)
+            if td_held >= 5:
+                return ExitAdvice(
+                    code=code,
+                    action="SELL_TIME_STOP",
+                    urgency="MEDIUM",
+                    reason=f"轨三反转已满{td_held}个交易日时间窗(浮盈{pnl:+.1f}%)→按8年实证纪律收盘/反抽兑现离场",
+                )
+            hold_note = f"（已持{td_held}个交易日，5交易日满窗兑现）"
         return ExitAdvice(
             code=code,
             action="HOLD_SWING",
@@ -100,7 +140,7 @@ def evaluate_live_position_exit(
         )
 
     if track == "SHORT_SWING":
-        # Non-limit-up short swing / trial trade: follow user's custom stop/take-profit alerts & 3-day time-stop (not -4% relay rule!)
+        # Non-limit-up short swing / trial trade: follow user's custom stop/take-profit alerts & trading-day window
         if pnl <= -5.0:
             return ExitAdvice(
                 code=code,
@@ -110,24 +150,31 @@ def evaluate_live_position_exit(
             )
         entry_dt_str = str(pos.get("entry_date") or "")[:10]
         if entry_dt_str:
-            try:
-                from datetime import datetime as _dt
-
-                cal_days = (_dt.now() - _dt.strptime(entry_dt_str, "%Y-%m-%d")).days
-                if cal_days >= 5:
+            td_held = count_trading_days_held(entry_dt_str, now=now)
+            if td_held >= 3:
+                above_vwap = bool(vwap and vwap > 0 and close_px >= vwap)
+                above_ma5 = bool(ma5 and ma5 > 0 and close_px >= ma5)
+                if pnl >= 0.0 or (above_vwap and above_ma5):
                     return ExitAdvice(
                         code=code,
-                        action="SELL_TIME_STOP",
+                        action="REVIEW_TIME_WINDOW",
                         urgency="MEDIUM",
-                        reason=f"短线波段已达时间止损窗(持仓{cal_days}自然日，浮盈{pnl:+.1f}%)→未达止盈目标则主动离场，腾出短线弹药",
+                        reason=(
+                            f"短线波段已满{td_held}个交易日(浮盈{pnl:+.1f}%)，但当前已翻红或站稳均线→"
+                            f"不机械按天数强砍，可结合放量与MA20/分时均线设客观宽限条件(至多延1–2日，破硬止损立即离场)"
+                        ),
                     )
-            except Exception:
-                pass
+                return ExitAdvice(
+                    code=code,
+                    action="SELL_TIME_STOP",
+                    urgency="MEDIUM",
+                    reason=f"短线波段已满{td_held}个交易日且仍浮亏偏弱(浮盈{pnl:+.1f}%)→未见资金转强则择机离场，腾出短线弹药",
+                )
         return ExitAdvice(
             code=code,
             action="HOLD_SHORT_SWING",
             urgency="LOW",
-            reason=f"短线波段持有中(浮盈{pnl:+.1f}%)→严格执行已设止损/止盈提醒与3交易日时间止损，不套用连板-4%规则",
+            reason=f"短线波段持有中(浮盈{pnl:+.1f}%)→严格执行已设止损/止盈提醒与量价纪律，不套用连板-4%规则",
         )
 
     if track == "TRACK4_SECOND_WAVE":
@@ -155,19 +202,14 @@ def evaluate_live_position_exit(
             )
         entry_dt_str = str(pos.get("entry_date") or "")[:10]
         if entry_dt_str:
-            try:
-                from datetime import datetime as _dt
-
-                cal_days = (_dt.now() - _dt.strptime(entry_dt_str, "%Y-%m-%d")).days
-                if cal_days >= 28:
-                    return ExitAdvice(
-                        code=code,
-                        action="SELL_TIME_STOP",
-                        urgency="MEDIUM",
-                        reason=f"轨五低波波段已满约20交易日时间窗(浮盈{pnl:+.1f}%)→按实证纪律兑现或沿MA20移动止盈",
-                    )
-            except Exception:
-                pass
+            td_held = count_trading_days_held(entry_dt_str, now=now)
+            if td_held >= 20:
+                return ExitAdvice(
+                    code=code,
+                    action="SELL_TIME_STOP",
+                    urgency="MEDIUM",
+                    reason=f"轨五低波波段已满{td_held}个交易日时间窗(浮盈{pnl:+.1f}%)→按实证纪律兑现或沿MA20移动止盈",
+                )
         return ExitAdvice(
             code=code,
             action="HOLD_QUIET_TREND",

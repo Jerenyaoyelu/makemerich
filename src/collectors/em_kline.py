@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -27,6 +29,38 @@ log = get_logger("collectors.em_kline")
 
 EM_KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+SOHU_BATCH_KLINE_URL = "https://q.stock.sohu.com/hisHq"
+
+# Thread-safe circuit breaker for Eastmoney push2his + gentle concurrency cap for Tencent fallback
+_EM_KLINE_LOCK = threading.Lock()
+_EM_KLINE_FAIL_STREAK = 0
+_EM_KLINE_COOLDOWN_UNTIL = 0.0
+_EM_KLINE_BACKOFF_STEPS = (300.0, 900.0, 1800.0)
+_TENCENT_KLINE_SEM = threading.Semaphore(4)
+
+
+def _is_em_kline_in_cooldown() -> bool:
+    with _EM_KLINE_LOCK:
+        return time.time() < _EM_KLINE_COOLDOWN_UNTIL
+
+
+def _record_em_kline_failure() -> tuple[int, float]:
+    global _EM_KLINE_FAIL_STREAK, _EM_KLINE_COOLDOWN_UNTIL
+    with _EM_KLINE_LOCK:
+        _EM_KLINE_FAIL_STREAK += 1
+        cd = 0.0
+        if _EM_KLINE_FAIL_STREAK >= 3:
+            step_idx = min(_EM_KLINE_FAIL_STREAK - 3, len(_EM_KLINE_BACKOFF_STEPS) - 1)
+            cd = _EM_KLINE_BACKOFF_STEPS[step_idx]
+            _EM_KLINE_COOLDOWN_UNTIL = max(_EM_KLINE_COOLDOWN_UNTIL, time.time() + cd)
+        return _EM_KLINE_FAIL_STREAK, cd
+
+
+def _record_em_kline_success() -> None:
+    global _EM_KLINE_FAIL_STREAK, _EM_KLINE_COOLDOWN_UNTIL
+    with _EM_KLINE_LOCK:
+        _EM_KLINE_FAIL_STREAK = 0
+        _EM_KLINE_COOLDOWN_UNTIL = 0.0
 
 
 def _secid_to_tencent_sym(secid: str) -> str:
@@ -54,13 +88,16 @@ def _fetch_tencent_kline_raw(
         chunk_end_yr = min(end_yr, yr + 3)
         c_beg = beg_fmt if yr == start_yr else f"{yr}-01-01"
         c_end = end_fmt if chunk_end_yr == end_yr else f"{chunk_end_yr}-12-31"
-        resp = request_with_retry(
-            s,
-            TENCENT_KLINE_URL,
-            params={"param": f"{sym},day,{c_beg},{c_end},1500,"},
-            timeout=12,
-            max_retries=2,
-        )
+        with _TENCENT_KLINE_SEM:
+            resp = request_with_retry(
+                s,
+                TENCENT_KLINE_URL,
+                params={"param": f"{sym},day,{c_beg},{c_end},1500,"},
+                timeout=12,
+                max_retries=3,
+                backoff=0.6,
+            )
+            time.sleep(0.04)
         node = (resp.json().get("data") or {}).get(sym) or {}
         bars = node.get("day") or []
         for b in bars:
@@ -99,15 +136,22 @@ def _fetch_kline_raw(
         "beg": beg.replace("-", ""),
         "end": end.replace("-", ""),
     }
+    if fqt == 0 and _is_em_kline_in_cooldown():
+        return _fetch_tencent_kline_raw(secid, beg=beg, end=end, session=s)
+
     try:
-        resp = request_with_retry(s, EM_KLINE_URL, params=params, timeout=10)
+        resp = request_with_retry(s, EM_KLINE_URL, params=params, timeout=10, max_retries=2)
         data = resp.json().get("data") or {}
         lines = data.get("klines") or []
         if lines:
+            _record_em_kline_success()
             return lines
     except Exception as exc:
         if fqt == 0:
-            log.warning("EM push2his failed for %s (%s); falling back to Tencent K-line", secid, exc)
+            streak, cd = _record_em_kline_failure()
+            if streak <= 3 or streak % 50 == 0:
+                cd_note = f" (tripped {int(cd)}s circuit breaker)" if cd > 0 else ""
+                log.warning("EM push2his failed for %s (%s)%s; falling back to Tencent K-line", secid, exc, cd_note)
             return _fetch_tencent_kline_raw(secid, beg=beg, end=end, session=s)
         raise
     return []
@@ -287,13 +331,193 @@ def fetch_stock_kline_dual(
     return df
 
 
+def _fetch_sohu_batch_chunk(
+    codes: list[str], beg_ymd: str, end_ymd: str, session=None
+) -> dict[str, list[dict[str, Any]]]:
+    """Fetch raw daily OHLCV + exact amount + exact turnover for a batch of codes via Sohu hisHq."""
+    if not codes:
+        return {}
+    s = session or build_session()
+    code_param = ",".join(f"cn_{c}" for c in codes)
+    resp = request_with_retry(
+        s,
+        SOHU_BATCH_KLINE_URL,
+        params={"code": code_param, "start": beg_ymd, "end": end_ymd},
+        timeout=12,
+        max_retries=2,
+        backoff=0.8,
+    )
+    payload = resp.json()
+    if not isinstance(payload, list):
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {}
+    for item in payload:
+        if not isinstance(item, dict) or item.get("status") != 0:
+            continue
+        raw_code = str(item.get("code") or "")
+        c = normalize_code(raw_code.replace("cn_", ""))
+        hq = item.get("hq") or []
+        parsed_rows: list[dict[str, Any]] = []
+        # Sohu returns newest-first -> reverse to ascending chronological order
+        for r in reversed(hq):
+            if not isinstance(r, list) or len(r) < 10:
+                continue
+            try:
+                td = str(r[0])[:10]
+                o, cl = float(r[1]), float(r[2])
+                pct = float(str(r[4]).replace("%", "").strip() or 0.0)
+                lo, hi = float(r[5]), float(r[6])
+                vol = float(r[7])  # lots (手)
+                amt = float(r[8]) * 10000.0  # 万元 -> 元
+                turn = float(str(r[9]).replace("%", "").strip() or 0.0)
+                if cl <= 0 or vol <= 0:
+                    continue
+                parsed_rows.append(
+                    {
+                        "trade_date": td,
+                        "open_raw": o,
+                        "high_raw": hi,
+                        "low_raw": lo,
+                        "close_raw": cl,
+                        "pct": pct,
+                        "vol": vol,
+                        "amount": amt,
+                        "turnover": turn,
+                    }
+                )
+            except Exception:
+                continue
+        if parsed_rows:
+            out[c] = parsed_rows
+    return out
+
+
+def fetch_sohu_kline_batch(
+    meta_df: pd.DataFrame,
+    beg: str,
+    end: str,
+    batch_size: int = 35,
+) -> pd.DataFrame:
+    """Fast, exact-amount/turnover multi-stock batch historical K-line fetcher via Sohu hisHq (~90 calls for 3,200 stocks)."""
+    beg_ymd = beg.replace("-", "")
+    end_ymd = end.replace("-", "")
+    meta_clean = meta_df[["code", "name", "industry"]].drop_duplicates(subset=["code"]).copy()
+    meta_clean["code"] = meta_clean["code"].map(normalize_code)
+    meta_map = meta_clean.set_index("code").to_dict("index")
+    all_codes = meta_clean["code"].tolist()
+    actions_idx = build_actions_index(load_cached_corporate_actions(refresh_if_missing=False))
+
+    s = build_session()
+    raw_by_code: dict[str, list[dict[str, Any]]] = {}
+
+    def _fetch_resilient(chunk: list[str]) -> None:
+        if not chunk:
+            return
+        try:
+            got = _fetch_sohu_batch_chunk(chunk, beg_ymd, end_ymd, session=s)
+            raw_by_code.update(got)
+            time.sleep(0.18)
+        except Exception:
+            if len(chunk) <= 4:
+                for sc in chunk:
+                    try:
+                        time.sleep(0.15)
+                        got = _fetch_sohu_batch_chunk([sc], beg_ymd, end_ymd, session=s)
+                        raw_by_code.update(got)
+                    except Exception:
+                        pass
+            else:
+                mid = len(chunk) // 2
+                time.sleep(0.4)
+                _fetch_resilient(chunk[:mid])
+                _fetch_resilient(chunk[mid:])
+
+    total_batches = (len(all_codes) + batch_size - 1) // batch_size
+    for b_idx in range(0, len(all_codes), batch_size):
+        chunk = all_codes[b_idx : b_idx + batch_size]
+        _fetch_resilient(chunk)
+        cur_b = b_idx // batch_size + 1
+        if cur_b % 20 == 0 or cur_b == total_batches:
+            log.info(
+                "Sohu batch kline progress: batch %d/%d (ok=%d/%d)",
+                cur_b,
+                total_batches,
+                len(raw_by_code),
+                len(all_codes),
+            )
+
+    frames: list[pd.DataFrame] = []
+    for c, rows in raw_by_code.items():
+        m = meta_map.get(c, {})
+        name = str(m.get("name") or "")
+        ind = str(m.get("industry") or "UNKNOWN")
+        board = detect_board(c)
+        is_st = int(("ST" in name.upper()) or ("退" in name))
+        df = pd.DataFrame(rows).sort_values("trade_date").reset_index(drop=True)
+        df["code"] = c
+        df["name"] = name
+        df["board"] = board
+        df["is_st"] = is_st
+        df["industry"] = ind
+        df["adj_factor"] = 1.0
+        df = recompute_stock_multiplicative_adjustment(df, actions=actions_idx.get(c, []), anchor_latest_one=True)
+        raw_cap = np.where(
+            (df["turnover"] >= 0.3) & (df["amount"] > 0),
+            (df["amount"] / (df["turnover"] / 100.0)) / 1e8,
+            np.nan,
+        )
+        df["mktcap_float_yi"] = pd.Series(raw_cap).rolling(10, min_periods=1).median().ffill().bfill()
+        frames.append(df)
+
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
 def fetch_kline_batch(
     meta_df: pd.DataFrame,
     beg: str = "20181001",
     end: str = "20261231",
     workers: int = 10,
 ) -> pd.DataFrame:
-    """Concurrently fetch clean multiplicative-adjusted klines for stocks in meta_df(code, name, industry)."""
+    """Concurrently fetch clean multiplicative-adjusted klines for stocks in meta_df(code, name, industry).
+    Automatically uses fast Sohu multi-stock batch fallback when Eastmoney push2his is unavailable/in cooldown!
+    """
+    # Quick probe when batch is large (>50 stocks): if EM push2his is down/in cooldown, use Sohu batch (35x fewer HTTP calls!)
+    if len(meta_df) > 50:
+        if not _is_em_kline_in_cooldown():
+            try:
+                probe_c = normalize_code(str(meta_df["code"].iloc[0]))
+                with build_session() as ps:
+                    r_p = request_with_retry(
+                        ps,
+                        EM_KLINE_URL,
+                        params={
+                            "secid": em_secid(probe_c),
+                            "fields1": "f1,f2,f3",
+                            "fields2": "f51,f52,f53",
+                            "klt": 101,
+                            "fqt": 0,
+                            "beg": beg.replace("-", ""),
+                            "end": end.replace("-", ""),
+                        },
+                        timeout=6,
+                        max_retries=1,
+                    )
+                    if (r_p.json().get("data") or {}).get("klines"):
+                        _record_em_kline_success()
+                    else:
+                        for _ in range(3):
+                            _record_em_kline_failure()
+            except Exception as exc:
+                log.warning("EM push2his batch probe failed (%s); switching batch backfill to Sohu multi-stock API!", exc)
+                for _ in range(3):
+                    _record_em_kline_failure()
+        if _is_em_kline_in_cooldown():
+            sohu_df = fetch_sohu_kline_batch(meta_df, beg=beg, end=end, batch_size=35)
+            if not sohu_df.empty:
+                return sohu_df
+
     results: list[pd.DataFrame] = []
     failed = 0
     actions_idx = build_actions_index(load_cached_corporate_actions(refresh_if_missing=False))

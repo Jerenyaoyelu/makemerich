@@ -175,7 +175,18 @@ def get_market_clock_banner(latest_trade_date: str | None = None) -> str:
     else:
         status = "盘后已收盘"
     td = latest_trade_date or get_latest_trade_date()
-    banner = f"【当前真实时间】{now.strftime('%Y-%m-%d %H:%M')}（{wd_cn} · {status}｜本地数仓最新已收盘交易日：{td}）"
+    wd_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    cal_items = []
+    for offset in range(1, 6):
+        fut_dt = now + timedelta(days=offset)
+        f_wd = wd_names[fut_dt.weekday()]
+        rest_tag = "休" if fut_dt.weekday() >= 5 else ""
+        cal_items.append(f"{fut_dt.strftime('%m-%d')}({f_wd}{rest_tag})")
+    cal_str = "｜".join(cal_items)
+    banner = (
+        f"【当前真实时间】{now.strftime('%Y-%m-%d %H:%M')}（{wd_cn} · {status}｜本地数仓最新已收盘交易日：{td}）\n"
+        f"【未来5日日历对照（严禁算错星期几）】{cal_str}"
+    )
     try:
         from src.jobs.catchup_sync import check_data_freshness
 
@@ -515,6 +526,28 @@ def get_realtime_market_context() -> str:
             f"\n【领涨行业 ({as_of} · 申万行业)】{top_str}"
             f"\n【领跌行业 ({as_of} · 申万行业)】{bot_str}"
         )
+        # Also attach real-time THS concept limit-up Top4 so market breadth never misses concept mainlines!
+        if snap_status == "INTRADAY":
+            try:
+                live_ths, ths_as_of = _get_live_ths_intraday_pool(today_ymd)
+                if not live_ths.empty:
+                    cl_live, sm_live = cluster_daily_themes(live_ths)
+                    if not sm_live.empty:
+                        c_parts = []
+                        for _, cr in sm_live.head(4).iterrows():
+                            th_nm = str(cr["theme"])
+                            sub_c = cl_live[cl_live["main_theme"] == th_nm].sort_values(
+                                ["boards", "order_amount"], ascending=[False, False]
+                            )
+                            top_ldr = ""
+                            if not sub_c.empty:
+                                x0 = sub_c.iloc[0]
+                                hd_lbl = str(x0.get("high_days") or f"{int(x0['boards'])}板")
+                                top_ldr = f"|龙头:{x0['code']}{x0['name']}({hd_lbl})"
+                            c_parts.append(f"{th_nm}[{int(cr['theme_cnt'])}家|梯队{cr['ladder']}{top_ldr}]")
+                        snap_block += f"\n【同花顺概念实时涨停 Top4 ({ths_as_of} · 口径：概念题材，选主线优先看此口径！)】" + "；".join(c_parts)
+            except Exception:
+                pass
         parts.append(snap_block)
     except Exception as exc:
         idx_fb = _fetch_tencent_major_indices_line()
@@ -647,7 +680,11 @@ def get_stock_xray_context(code: str) -> str:
             chip = compute_chip_distribution(bars, current_price=last_px if "last_px" in locals() and last_px > 0 else None)
             if chip:
                 ov_s = f"｜上方最大套牢峰 `{chip['overhead_peak_px']:.2f}`" if chip.get("overhead_peak_px") else "｜上方无明显套牢峰"
-                sp_s = f"｜下方筹码支撑峰 `{chip['support_peak_px']:.2f}`" if chip.get("support_peak_px") else ""
+                sp_s = (
+                    f"｜下方筹码支撑峰 `{chip['support_peak_px']:.2f}`"
+                    if chip.get("support_peak_px")
+                    else f"｜下方无明显筹码支撑峰（获利盘仅 {chip['profit_ratio_pct']:.1f}%，严禁把现价附近当支撑峰设止损）"
+                )
                 parts.append(
                     f"【筹码分布估算（120日换手衰减CYQ）】"
                     f"当前获利盘 `{chip['profit_ratio_pct']:.1f}%`（套牢盘 `{chip['trapped_ratio_pct']:.1f}%`）｜"
@@ -1243,6 +1280,13 @@ def get_capital_flow_and_lhb_context(stock: str) -> str:
     if days:
         latest_flow_d = str(days[-1].get("date") or "")[:10]
         stale_note = "（⚠️网络瞬断降级缓存）" if flow.get("stale_fallback") else ""
+        src_tag = str(flow.get("source") or "eastmoney")
+        if src_tag == "sina_fallback":
+            lines.append(
+                "- 🚨【数据源降级警示：东财主力资金接口暂不可用，当前已自动降级为新浪财经 Level-1 分单口径】"
+                "新浪口径在大跌/分歧日与东财、同花顺终端的 Level-2「主力净额」可能显著偏离甚至方向相反！"
+                "**严禁单凭以下新浪数值下“主力吸筹/资金承接”结论，必须主动向用户说明已降级，并优先以折算量比+分时均线判断承接！**"
+            )
         if is_live and latest_flow_d < today_ymd:
             lines.append(
                 f"- ⚠️【仅收盘有效 / intraday_available=false{stale_note}】近 {len(days)} 个已收盘交易日（截至 {latest_flow_d}，不含今日盘中分单！）主力净流入合计：{flow['sum_main_yi']:+.2f} 亿（超大单合计 {flow['sum_super_yi']:+.2f} 亿）。"
@@ -1473,7 +1517,10 @@ def get_sector_rotation_and_leaders_context(theme_keyword: str = "") -> str:
                 for _, r in sm_live.head(6).iterrows():
                     th = str(r["theme"])
                     sub = cl_live[cl_live["main_theme"] == th].sort_values(["boards", "order_amount"], ascending=[False, False])
-                    leaders = "、".join(f"{x['code']}{x['name']}({int(x['boards'])}板)" for _, x in sub.head(3).iterrows())
+                    leaders = "、".join(
+                        f"{x['code']}{x['name']}({str(x.get('high_days') or '').strip() or str(int(x['boards'])) + '板'})"
+                        for _, x in sub.head(3).iterrows()
+                    )
                     lines.append(f"  - {th}：实时 {int(r['theme_cnt'])} 家｜梯队 {r['ladder']}｜前排：{leaders}")
             if kw and not cl_live.empty:
                 hit_live = cl_live[
@@ -1535,7 +1582,8 @@ def get_sector_rotation_and_leaders_context(theme_keyword: str = "") -> str:
                 ["boards", "order_amount"], ascending=[False, False]
             )
             leaders = "、".join(
-                f"{x['code']}{x['name']}({int(x['boards'])}板)" for _, x in sub.head(4).iterrows()
+                f"{x['code']}{x['name']}({str(x.get('high_days') or '').strip() or str(int(x['boards'])) + '板'})"
+                for _, x in sub.head(4).iterrows()
             )
             lines.append(
                 f"  - **{th}**：({latest_d}收盘) {int(r['theme_cnt'])}家涨停｜梯队 {r['ladder']}｜近5日上榜 {persist} 天｜核心前排：{leaders}"
@@ -1988,7 +2036,15 @@ def manage_portfolio_and_watchlist_context(
         new_px = float(price) if price and float(price) > 0 else float(row["entry_price"])
         new_sh = int(shares) if shares and int(shares) > 0 else int(row.get("shares") or 0)
         raw_pct = float(pos_pct) if pos_pct and float(pos_pct) > 0 else 0.0
-        new_pct = (raw_pct / 100.0 if raw_pct > 1.0 else raw_pct) if raw_pct > 0 else float(row.get("pos_pct") or 0.10)
+        total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+        if raw_pct > 0:
+            new_pct = raw_pct / 100.0 if raw_pct > 1.0 else raw_pct
+        elif new_sh > 0 and new_px > 0 and total_yuan > 0 and (
+            (shares and int(shares) > 0) or (price and float(price) > 0)
+        ):
+            new_pct = round((new_sh * new_px) / total_yuan, 4)
+        else:
+            new_pct = float(row.get("pos_pct") or 0.10)
         old_note = str(row.get("review_note") or "").strip()
         if note and note.strip():
             new_note = note.strip()

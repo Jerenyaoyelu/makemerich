@@ -278,7 +278,7 @@ def build_holdings_brief_markdown(
             "is_limit_up": int(chg_pct >= 9.7),
             "is_limit_down": int(chg_pct <= -9.7),
         }
-        adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5)
+        adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5, vwap=vwap_px if vwap_px > 0 else None, now=now)
 
         # Volume analysis (U-shaped intraday curve vs strict prior-day FULL turnover)
         proj_yi, mins = estimate_intraday_volume_projection(cur_amt_yi, now)
@@ -771,8 +771,11 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
 
 
 def _job_already_ran_today(ops: OpsDB, job_name: str, today: str) -> bool:
+    """Check whether `job_name` already succeeded for `trade_date == today` (NOT `started_at == today`!).
+    Prevents a morning startup catch-up for yesterday (`trade_date=T-1`) from blocking today's 15:35 post_close!
+    """
     df = ops.query_df(
-        "SELECT 1 FROM job_runs WHERE job_name = ? AND substr(started_at, 1, 10) = ? AND status = 'OK' LIMIT 1",
+        "SELECT 1 FROM job_runs WHERE job_name = ? AND trade_date = ? AND status = 'OK' LIMIT 1",
         (job_name, today),
     )
     return not df.empty

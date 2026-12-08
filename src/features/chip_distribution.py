@@ -88,13 +88,25 @@ def compute_chip_distribution(
         ov_dist = dist[overhead_mask]
         overhead_peak_px = round(float(ov_grid[int(np.argmax(ov_dist))]), 2)
 
-    # Support peak below ref_px
+    # True support peak strictly below ref_px: must be a real local maximum (not the monotonic right-edge truncation
+    # boundary at ref_px!) and have meaningful below-price chip mass (>= 8%)!
     support_mask = grid <= ref_px
+    support_pct = float(dist[support_mask].sum()) * 100.0
     support_peak_px = None
-    if support_mask.any():
-        sp_grid = grid[support_mask]
-        sp_dist = dist[support_mask]
-        support_peak_px = round(float(sp_grid[int(np.argmax(sp_dist))]), 2)
+    if support_mask.any() and support_pct >= 8.0:
+        # Restrict candidates to bins strictly below ref_px * 0.995 with local-maximum check on the full dist curve
+        local_peaks: list[tuple[float, float]] = []
+        n_bins = len(dist)
+        for i in range(n_bins):
+            if grid[i] >= ref_px * 0.995:
+                break
+            left_ok = (i == 0) or (dist[i] >= dist[i - 1])
+            right_ok = (i + 1 < n_bins) and (dist[i] >= dist[i + 1])
+            if left_ok and right_ok and dist[i] > 1e-6:
+                local_peaks.append((float(dist[i]), float(grid[i])))
+        if local_peaks:
+            local_peaks.sort(key=lambda x: x[0], reverse=True)
+            support_peak_px = round(local_peaks[0][1], 2)
 
     return {
         "ref_px": round(ref_px, 2),
