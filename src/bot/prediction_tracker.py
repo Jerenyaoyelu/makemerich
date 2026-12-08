@@ -328,6 +328,61 @@ def grade_pending_predictions(ops: OpsDB | None = None) -> dict[str, int]:
     return {"graded": graded_cnt, "pending": rem_n}
 
 
+def compute_prediction_calibration(ops: OpsDB | None = None, recent_days: int = 10) -> dict[str, Any]:
+    """Compute live BULL/AVOID ratio, T+3 win-rate/dodge-rate, and auto-calibration health alert."""
+    ops = ops or OpsDB()
+    df = ops.query_df("SELECT * FROM bot_predictions ORDER BY pred_date DESC, pred_id DESC LIMIT 200")
+    if df.empty:
+        return {"total": 0, "recent_total": 0, "recent_bull": 0, "bull_win_pct": None, "avoid_dodge_pct": None, "alert": ""}
+
+    recent_dates = sorted(df["pred_date"].astype(str).unique().tolist())[-int(recent_days) :]
+    rec = df[df["pred_date"].astype(str).isin(set(recent_dates))]
+    recent_total = len(rec)
+    recent_bull = int((rec["verdict"] == "BULL").sum())
+    recent_avoid = int((rec["verdict"] == "AVOID").sum())
+
+    graded3 = df[df["ret_t3"].notna()]
+    bull_g = graded3[graded3["verdict"] == "BULL"]
+    bull_buy = bull_g[bull_g["t1_buyable"] == 1] if not bull_g.empty else bull_g
+    bull_win_pct = float((bull_buy["ret_t3"] > 0).mean() * 100.0) if not bull_buy.empty else None
+    bull_mean = float(bull_buy["ret_t3"].mean()) if not bull_buy.empty else None
+
+    avoid_g = graded3[(graded3["verdict"] == "AVOID") & (graded3["close_ret_t3"].notna())]
+    avoid_dodge_pct = float((avoid_g["close_ret_t3"] < 0).mean() * 100.0) if not avoid_g.empty else None
+
+    alert = ""
+    if recent_total >= 8 and recent_bull == 0:
+        alert = f"⚠️【进攻端过严预警】近{len(recent_dates)}个交易日共{recent_total}条裁决中 BULL=0（全员防守），警惕风控过度收紧导致踏空真主线！"
+    elif bull_win_pct is not None and len(bull_buy) >= 5 and bull_win_pct < 45.0:
+        alert = f"⚠️【进攻端放水预警】BULL 可买T+3胜率仅 {bull_win_pct:.0f}%（均收益 {bull_mean:+.2f}%），须收紧进攻准入！"
+    return {
+        "total": len(df),
+        "recent_days_cnt": len(recent_dates),
+        "recent_total": recent_total,
+        "recent_bull": recent_bull,
+        "recent_avoid": recent_avoid,
+        "bull_graded_cnt": len(bull_buy),
+        "bull_win_pct": bull_win_pct,
+        "bull_mean": bull_mean,
+        "avoid_dodge_pct": avoid_dodge_pct,
+        "alert": alert,
+    }
+
+
+def format_prediction_calibration_oneliner(ops: OpsDB | None = None) -> str:
+    """Compact 1-line AI prediction calibration footer for evening cards."""
+    cal = compute_prediction_calibration(ops=ops)
+    if cal["total"] == 0:
+        return ""
+    b_pct = (cal["recent_bull"] / cal["recent_total"] * 100.0) if cal["recent_total"] > 0 else 0.0
+    b_str = f"BULL T+3胜率 `{cal['bull_win_pct']:.0f}%`({cal['bull_mean']:+.2f}%)" if cal["bull_win_pct"] is not None else "BULL 待T+3样本"
+    a_str = f"AVOID 躲跌率 `{cal['avoid_dodge_pct']:.0f}%`" if cal["avoid_dodge_pct"] is not None else "AVOID 待对账"
+    line = f"📊 **AI实盘校准**（近{cal['recent_days_cnt']}日 BULL占比 `{cal['recent_bull']}/{cal['recent_total']}`={b_pct:.0f}%）：{b_str} ｜ {a_str}"
+    if cal["alert"]:
+        line += f"\n> {cal['alert']}"
+    return line
+
+
 def format_prediction_scorecard_markdown(ops: OpsDB | None = None) -> str:
     """Format live AI prediction calibration scorecard for Feishu & Web."""
     ops = ops or OpsDB()
@@ -336,7 +391,10 @@ def format_prediction_scorecard_markdown(ops: OpsDB | None = None) -> str:
         return "【AI 实盘预测战绩榜】暂无已记录的实盘个股裁决（下周开始你在飞书问个股时，系统将自动登记并在 T+1/T+3/T+5 盘后自动核对真实涨跌幅）。"
 
     graded3 = df[df["ret_t3"].notna()]
+    cal = compute_prediction_calibration(ops=ops)
     lines = [f"**📈 AI 实盘前瞻预测自动对账榜**（累计登记 `{len(df)}` 条｜已满 T+3 对账 `{len(graded3)}` 条）："]
+    if cal.get("alert"):
+        lines.append(f"- {cal['alert']}")
     if not graded3.empty:
         for v_code, v_cn in (("BULL", "🟢 看多关注"), ("NEUTRAL", "🟡 观察试错"), ("AVOID", "❌ 排雷规避")):
             sub = graded3[graded3["verdict"] == v_code]

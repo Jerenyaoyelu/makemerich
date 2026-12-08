@@ -421,7 +421,13 @@ def build_intraday_breakout_radar_markdown(
     """10:05 Proactive Intraday Mainline Breakout Radar (breaks yesterday-only Action Card blind spot!).
     Scans 3,100+ Main-Board stocks live after opening chaos settles, checks 09:25 GO承接, and anchors to remaining short budget.
     """
-    from src.bot.quant_tools import _compute_snapshot_breadth_and_industries, _get_live_market_snapshot_bundle
+    from src.bot.quant_tools import (
+        _compute_snapshot_breadth_and_industries,
+        _get_live_market_snapshot_bundle,
+        _get_live_ths_intraday_pool,
+        get_daily_primary_battlefield,
+    )
+    from src.features.theme_cluster import cluster_daily_themes
     from src.strategy.market_screener import screen_full_market_mainboard
 
     ops = ops or OpsDB()
@@ -447,10 +453,25 @@ def build_intraday_breakout_radar_markdown(
         else "暂无≥2家涨停主线"
     )
 
+    concept_str = ""
+    try:
+        live_ths, _ = _get_live_ths_intraday_pool(today)
+        if not live_ths.empty:
+            _, sm_live = cluster_daily_themes(live_ths)
+            if not sm_live.empty:
+                concept_str = "；".join(
+                    f"{r['theme']}[{int(r['theme_cnt'])}家|梯队{r['ladder']}]"
+                    for _, r in sm_live.head(3).iterrows()
+                )
+    except Exception:
+        concept_str = ""
+
     lines: list[str] = [
+        get_daily_primary_battlefield(str(ci["regime_state"])),
         f"**时间**：`{snap_as_of}` ｜ **实时广度**：涨 `{stats['up_cnt']}` / 跌 `{stats['dn_cnt']}` ｜ 中位 `{stats['med_pct']:+.2f}%` ｜ 主板非ST涨停 `{stats['lu_main_non_st']}` 家 / 跌停 `{stats['ld_main_non_st']}` 家",
         f"- **轨B实时情绪**：{stats['intraday_sentiment']}",
-        f"- **今日真主线（申万口径）**：{hot_str}",
+        f"- **今日概念主线（同花顺口径·优先）**：{concept_str or '暂未形成概念梯队'}",
+        f"- **今日行业热度（申万口径）**：{hot_str}",
     ]
 
     # 1. Live承接 check on today's 09:25 GO stocks

@@ -291,6 +291,38 @@ def test_intraday_drop_volume_ratio_classification_and_distilled_knowledge():
     assert "急跌放量立马撤" in kb_play and "晚间复盘三件套" in kb_play
 
 
+def test_four_system_optimizations_battlefield_resonance_calibration(tmp_path: Path):
+    from src.bot.prediction_tracker import compute_prediction_calibration, format_prediction_calibration_oneliner
+    from src.bot.quant_tools import get_action_card_and_auction_context, get_daily_primary_battlefield
+
+    # 1) Single-track primary battlefield router
+    assert "轨三" in get_daily_primary_battlefield("S0_MELTDOWN")
+    assert "轨五" in get_daily_primary_battlefield("S1_ICE_SWITCH")
+    assert "轨一/轨二" in get_daily_primary_battlefield("S2_RELAY_BULL")
+
+    # 2) Action card dual-scope resonance: 603112 in 人形机器人[19家|5-2-1] must NOT be mislabeled as 孤立单点!
+    card_txt = get_action_card_and_auction_context()
+    assert "今日唯一主战场" in card_txt
+    if "603112" in card_txt:
+        assert "概念主线强共振" in card_txt
+
+    # 3) Prediction calibration auto-alerts when 10 recent verdicts have 0 BULL (overly conservative)
+    db = OpsDB(db_path=tmp_path / "ops_cal.db")
+    for i in range(9):
+        db.execute(
+            """
+            INSERT INTO bot_predictions (chat_id, pred_date, code, name, verdict, confidence, base_price, rationale, model, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("c1", "2026-12-08", f"60000{i}", f"测试{i}", "AVOID", 0.85, 10.0, "test", "m", "2026-12-08 10:00:00"),
+        )
+    cal = compute_prediction_calibration(ops=db)
+    assert cal["recent_bull"] == 0 and "进攻端过严预警" in cal["alert"]
+    one = format_prediction_calibration_oneliner(ops=db)
+    assert "AI实盘校准" in one and "进攻端过严预警" in one
+
+
+
     em_kline._record_em_kline_failure()
     em_kline._record_em_kline_failure()
     assert em_kline._is_em_kline_in_cooldown() is False
@@ -344,5 +376,37 @@ def test_intraday_drop_volume_ratio_classification_and_distilled_knowledge():
     assert "证伪黑名单" in kb_emp or "PF=0.68" in kb_emp
     kb_play = query_stock_knowledge("急跌放量 一进二 买不到第一顺位 晚间复盘三件套")
     assert "急跌放量立马撤" in kb_play and "晚间复盘三件套" in kb_play
+
+
+def test_four_system_optimizations_battlefield_resonance_calibration(tmp_path: Path):
+    from src.bot.prediction_tracker import compute_prediction_calibration, format_prediction_calibration_oneliner
+    from src.bot.quant_tools import get_action_card_and_auction_context, get_daily_primary_battlefield
+
+    # 1) Single-track primary battlefield router
+    assert "轨三" in get_daily_primary_battlefield("S0_MELTDOWN")
+    assert "轨五" in get_daily_primary_battlefield("S1_ICE_SWITCH")
+    assert "轨一/轨二" in get_daily_primary_battlefield("S2_RELAY_BULL")
+
+    # 2) Action card dual-scope resonance: 603112 in 人形机器人[19家|5-2-1] must NOT be mislabeled as 孤立单点!
+    card_txt = get_action_card_and_auction_context()
+    assert "今日唯一主战场" in card_txt
+    if "603112" in card_txt:
+        assert "概念主线强共振" in card_txt
+
+    # 3) Prediction calibration auto-alerts when 10 recent verdicts have 0 BULL (overly conservative)
+    db = OpsDB(db_path=tmp_path / "ops_cal.db")
+    for i in range(9):
+        db.execute(
+            """
+            INSERT INTO bot_predictions (chat_id, pred_date, code, name, verdict, confidence, base_price, rationale, model, created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("c1", "2026-12-08", f"60000{i}", f"测试{i}", "AVOID", 0.85, 10.0, "test", "m", "2026-12-08 10:00:00"),
+        )
+    cal = compute_prediction_calibration(ops=db)
+    assert cal["recent_bull"] == 0 and "进攻端过严预警" in cal["alert"]
+    one = format_prediction_calibration_oneliner(ops=db)
+    assert "AI实盘校准" in one and "进攻端过严预警" in one
+
 
 

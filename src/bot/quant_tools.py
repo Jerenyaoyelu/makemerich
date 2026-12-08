@@ -157,6 +157,18 @@ def get_latest_trade_date() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
+def get_daily_primary_battlefield(regime_state: str) -> str:
+    """Single-track daily focus router for 25k small capital so 5 tracks never fight each other."""
+    st = str(regime_state or "").upper()
+    if st == "S0_MELTDOWN":
+        return "【🎯 今日唯一主战场】轨三（冰点超跌反转抄底）或 空仓休息（轨一/轨二锁死，严禁连板接力）"
+    if st in ("S2_RELAY_BULL", "S3_CAPACITY_TREND"):
+        return "【🎯 今日唯一主战场】轨一/轨二（概念主线第一身位前排核心，买不到就放弃不买后排；其余低弹性轨休眠）"
+    if st in ("S1_ICE_SWITCH", "S1_NORMAL"):
+        return "【🎯 今日唯一主战场】轨五（7年样本外PF=1.75 低波强趋势回踩MA20）为主 + 轨四（前期妖股右侧突破触发才动），其余杂毛一律忽略"
+    return "【🎯 今日唯一主战场】轻仓观察，等待情绪状态机明确方向后再聚焦单一主攻轨"
+
+
 def get_market_clock_banner(latest_trade_date: str | None = None) -> str:
     now = datetime.now()
     wd = now.weekday()
@@ -584,6 +596,7 @@ def get_realtime_market_context() -> str:
     if not reg.empty:
         r = reg.iloc[0]
         reg_td = str(r["trade_date"])
+        parts.append(get_daily_primary_battlefield(str(r["state"])))
         if is_live and reg_td < today_ymd:
             parts.append(
                 f"【⚠️ 轨A · 上一已收盘交易日情绪状态机 ({reg_td} · 仅收盘有效 / intraday_available=false，仅作T-1参照基准，严禁当作今日实时结论！）】"
@@ -897,6 +910,7 @@ def get_action_card_and_auction_context() -> str:
                 pass
 
         rem_warn = "（⚠️不足2,000元佣金门槛，若不平掉现有短线则暂不可新开！）" if 0 < rem_short_yuan < 2000 else ""
+        parts.append(get_daily_primary_battlefield(str(cash_info["regime_state"])))
         parts.append(
             f"【账户短线预算头】情绪 `{cash_info['regime_state']}` 短线总上限 `{cash_info['regime_t1_cap']*100:.0f}%`（`{cap_short_yuan:.0f}`元）｜"
             f"实盘短线已占 `{cash_info['short_yuan']:.0f}`元｜可用现金 `{avail_cash_yuan:.0f}`元｜"
@@ -908,17 +922,24 @@ def get_action_card_and_auction_context() -> str:
             role_s = "独立/待核实" if pd.isna(r["role"]) or str(r["role"]).lower() == "nan" else str(r["role"])
             tier_s = "独立/无主线" if pd.isna(r["theme_tier"]) or str(r["theme_tier"]).lower() == "nan" else str(r["theme_tier"])
             neg_flag = int(r["neg_flag"])
-            # Same-industry Main-Board resonance badge
+            # Dual-scope resonance badge: THS concept mainline (>=5 stocks & multi-tier) OR Shenwan industry (>=3 stocks)!
+            # Prevents mislabeling cross-industry concept leaders (e.g. 人形机器人 19家) as isolated single-points!
             ind_nm = code_ind_map.get(c, "")
             ind_lu_cnt = ind_lu_map.get(ind_nm, 0) if ind_nm else 0
-            if ind_nm:
+            m_th = re.search(r"\[(\d+)家\|([^\]]+)\]", tier_s)
+            concept_cnt = int(m_th.group(1)) if m_th else 0
+            concept_has_ladder = bool(m_th and "-" in m_th.group(2))
+            is_concept_mainline = concept_cnt >= 5 and concept_has_ladder
+            if is_concept_mainline:
+                ind_tag = f"🔥概念主线强共振({tier_s}｜申万[{ind_nm or '未知'}]{ind_lu_cnt}家，属跨行业真主线，严禁按细分行业家数误判为孤立单点)"
+            elif ind_nm:
                 ind_tag = (
                     f"🔥申万[{ind_nm}]同行业涨停{ind_lu_cnt}家(主线共振)"
                     if ind_lu_cnt >= 3
                     else (
                         f"🟡申万[{ind_nm}]同行业涨停{ind_lu_cnt}家"
                         if ind_lu_cnt == 2
-                        else f"⚠️申万[{ind_nm}]同行业仅{ind_lu_cnt}家涨停(孤立单点/无板块梯队)"
+                        else f"⚠️申万[{ind_nm}]同行业仅{ind_lu_cnt}家涨停且无强概念主线(孤立单点/无板块梯队)"
                     )
                 )
             else:

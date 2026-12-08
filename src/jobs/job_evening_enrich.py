@@ -150,6 +150,17 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
             rps_trend_lines=rps_lines,
             avail_cash_yuan=avail_cash,
         )
+        try:
+            from src.bot.quant_tools import get_daily_primary_battlefield
+            from src.bot.prediction_tracker import format_prediction_calibration_oneliner
+
+            bf_line = get_daily_primary_battlefield(str(reg_df["state"].iloc[0]))
+            cal_line = format_prediction_calibration_oneliner(ops=ops)
+            md = f"{bf_line}\n\n{md}"
+            if cal_line:
+                md = f"{md}\n\n---\n{cal_line}"
+        except Exception:
+            pass
         send_feishu_card(title, md, header_color=color)
 
     return {"trade_date": trade_date, "lhb": lhb_cnt, "vetoed": vetoed}
