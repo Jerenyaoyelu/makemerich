@@ -28,11 +28,24 @@ def count_trading_days_held(entry_dt_str: str, now: datetime | None = None) -> i
                 [entry_ymd, today_ymd],
             )
             dates = set(df["trade_date"].astype(str).tolist()) if not df.empty else set()
-            # During an active weekday trading session before post-close index update, include today once >= 09:25
-            if now.weekday() < 5 and now.strftime("%H:%M") >= "09:25" and today_ymd > entry_ymd:
-                dates.add(today_ymd)
-            if dates:
-                return len(dates)
+            # During an actual active A-share trading day (>= 09:25, holiday-safe!), include today if not yet in index_bars
+            if now.weekday() < 5 and now.strftime("%H:%M") >= "09:25" and today_ymd > entry_ymd and today_ymd not in dates:
+                is_open_today = True
+                try:
+                    mx_df = wh.query("SELECT MAX(trade_date) AS d FROM index_bars WHERE index_key = 'sh_main'")
+                    max_idx_d = str(mx_df["d"].iloc[0]) if not mx_df.empty and pd.notna(mx_df["d"].iloc[0]) else ""
+                    if max_idx_d and today_ymd <= max_idx_d:
+                        # Historical calendar already covers today_ymd -> absent from index_bars means public holiday!
+                        is_open_today = False
+                    elif today_ymd == datetime.now().strftime("%Y-%m-%d"):
+                        from src.bot.live_guardian import is_today_a_share_trading_day
+
+                        is_open_today = bool(is_today_a_share_trading_day(now))
+                except Exception:
+                    pass
+                if is_open_today:
+                    dates.add(today_ymd)
+            return len(dates)
     except Exception:
         pass
     try:
@@ -96,7 +109,7 @@ def evaluate_live_position_exit(
         )
 
     if track == "LONG_CORE":
-        if pnl <= -18.0:
+        if round(pnl, 4) <= -18.0:
             return ExitAdvice(
                 code=code,
                 action="REVIEW_FUNDAMENTALS",
@@ -113,7 +126,7 @@ def evaluate_live_position_exit(
     if track == "TRACK3_REVERSAL":
         # 8-year 25k portfolio backtest proved tight MA5 / -7%/-8% stops whipsaw out at trough!
         # Only -15% catastrophe stop + 5-trading-day time-stop exit.
-        if pnl <= -15.0:
+        if round(pnl, 4) <= -15.0:
             return ExitAdvice(
                 code=code,
                 action="SELL_OPEN",
@@ -141,7 +154,7 @@ def evaluate_live_position_exit(
 
     if track == "SHORT_SWING":
         # Non-limit-up short swing / trial trade: follow user's custom stop/take-profit alerts & trading-day window
-        if pnl <= -5.0:
+        if round(pnl, 4) <= -5.0:
             return ExitAdvice(
                 code=code,
                 action="SELL_STOP_LOSS",
@@ -178,7 +191,7 @@ def evaluate_live_position_exit(
         )
 
     if track == "TRACK4_SECOND_WAVE":
-        if pnl <= -7.0:
+        if round(pnl, 4) <= -7.0:
             return ExitAdvice(
                 code=code,
                 action="SELL_STOP_LOSS",
@@ -193,7 +206,7 @@ def evaluate_live_position_exit(
         )
 
     if track == "TRACK5_QUIET_TREND":
-        if pnl <= -8.0:
+        if round(pnl, 4) <= -8.0:
             return ExitAdvice(
                 code=code,
                 action="SELL_STOP_LOSS",
@@ -236,7 +249,7 @@ def evaluate_live_position_exit(
             urgency="HIGH",
             reason=f"轨二收盘跌破MA5({close_px:.2f}<{ma5:.2f}, 浮盈{pnl:+.1f}%)→次日开盘/反抽无条件清仓",
         )
-    if pnl <= -7.0:
+    if round(pnl, 4) <= -7.0:
         return ExitAdvice(
             code=code,
             action="SELL_OPEN",

@@ -43,6 +43,16 @@ def test_scheduler_job_dedup_checks_trade_date_not_started_at(tmp_path: Path):
     assert _job_already_ran_today(db, "post_close", "2026-12-07") is True
     assert _job_already_ran_today(db, "post_close", "2026-12-08") is False
 
+    # Degraded or '0 limit-ups' poison run for today must NOT block retry!
+    db.execute(
+        """
+        INSERT INTO job_runs (run_id, job_name, trade_date, started_at, finished_at, status, degraded, rows_written, message)
+        VALUES (?,?,?,?,?,?,?,?,?)
+        """,
+        ("post_close_deg", "post_close", "2026-12-08", "2026-12-08 15:35:01", "2026-12-08 15:35:10", "OK", 1, 0, "degraded"),
+    )
+    assert _job_already_ran_today(db, "post_close", "2026-12-08") is False
+
 
 def test_cyq_no_fake_support_peak_when_deeply_trapped():
     """When 95% of chips are overhead (monotonic left slope), support_peak_px must be None rather than
@@ -83,6 +93,20 @@ def test_cyq_no_fake_support_peak_when_deeply_trapped():
     assert c3["support_peak_px"] is not None
     assert 4.8 <= c3["support_peak_px"] <= 5.5
 
+    # Flat-price stock must yield 100% profit at ref_px == price (no bins=80 rounding 0% bug)
+    flat_bars = pd.DataFrame(
+        {
+            "trade_date": [f"2026-09-{i+1:02d}" for i in range(20)],
+            "high_raw": np.full(20, 10.0),
+            "low_raw": np.full(20, 10.0),
+            "close_raw": np.full(20, 10.0),
+            "adj_factor": np.ones(20),
+            "turnover": np.full(20, 2.0),
+        }
+    )
+    c_flat = compute_chip_distribution(flat_bars, current_price=10.0)
+    assert c_flat["profit_ratio_pct"] == 100.0
+
 
 def test_prediction_tracker_code_name_validation():
     code_to_name = {"002543": "万和电气", "003040": "楚天龙", "601138": "工业富联"}
@@ -99,6 +123,11 @@ def test_prediction_tracker_code_name_validation():
     # Matching code + name -> accepted cleanly
     ok = _validate_and_fix_code_name("601138", "工业富联", code_to_name, name_to_code)
     assert ok == ("601138", "工业富联")
+
+    # NFKC full-width vs half-width A suffix (京东方Ａ vs 京东方A) must auto-correct cleanly!
+    code_to_name_fw = {"000725": "京东方Ａ", "002543": "万和电气"}
+    name_to_code_fw = {"京东方Ａ": "000725", "京东方A": "000725", "万和电气": "002543"}
+    assert _validate_and_fix_code_name("002543", "京东方A", code_to_name_fw, name_to_code_fw) == ("000725", "京东方Ａ")
 
 
 def test_working_memory_includes_cross_day_timestamps(tmp_path: Path):
@@ -122,12 +151,21 @@ def test_colloquial_postclose_and_yesterday_catchup_routing():
     assert _is_postclose_command("跑一下盘后数据") is True
     assert _is_postclose_command("盘后数据跑一下") is True
     assert _is_postclose_command("帮我跑下盘后") is True
+    assert _is_postclose_command("把今天盘后数据跑一下") is True
     assert _is_postclose_command("今天盘后能跑吗？") is False
+    # Red-team fuzz: questions & past-tense MUST NOT trigger write jobs!
+    assert _is_postclose_command("跑盘后需要多久") is False
+    assert _is_postclose_command("跑盘后要几分钟") is False
+    assert _is_postclose_command("跑盘后大概几点") is False
 
     assert _is_catchup_command("昨天的盘后数据跑一下") is True
     assert _is_catchup_command("补跑昨天盘后") is True
+    assert _is_catchup_command("帮我补跑昨天盘后") is True
+    assert _is_catchup_command("把昨天日线补一下") is True
     assert _is_catchup_command("补齐数据") is True
     assert _is_catchup_command("昨天的盘后数据为什么没跑？") is False
+    assert _is_catchup_command("昨天盘后补完了没") is False
+    assert _is_catchup_command("昨天盘后更新完了") is False
 
 
 def test_exit_engine_short_swing_trading_days_and_profit_aware():
@@ -167,6 +205,19 @@ def test_exit_engine_short_swing_trading_days_and_profit_aware():
     )
     assert adv_fri.action == "HOLD_SHORT_SWING"
 
+    # IEEE-754 exact -5.0% stop-loss boundary (3.00 -> 2.85, 6.00 -> 5.70, 7.00 -> 6.65) MUST trigger SELL_STOP_LOSS!
+    for ep, cp in ((3.00, 2.85), (6.00, 5.70), (7.00, 6.65)):
+        adv_sl = evaluate_live_position_exit(
+            {"code": "600595", "track": "SHORT_SWING", "entry_date": "2026-12-08", "entry_price": ep},
+            {"close_raw": cp, "is_limit_up": 0, "is_limit_down": 0},
+            now=tue_now,
+        )
+        assert adv_sl.action == "SELL_STOP_LOSS"
+
+    # Pre-09:25 next morning and National Day weekday holiday MUST NOT overcount trading days!
+    assert count_trading_days_held("2026-12-08", now=datetime(2026, 12, 9, 9, 0, 0)) == 0
+    assert count_trading_days_held("2026-09-30", now=datetime(2026, 10, 1, 10, 0, 0)) == 0
+
 
 def test_clock_banner_and_sina_capital_flow_warning():
     banner = get_market_clock_banner(latest_trade_date="2026-12-08")
@@ -193,6 +244,29 @@ def test_clock_banner_and_sina_capital_flow_warning():
 def test_em_kline_circuit_breaker():
     em_kline._record_em_kline_success()
     assert em_kline._is_em_kline_in_cooldown() is False
+
+
+def test_catchup_sync_fail_closed_on_empty_kline_batch():
+    """Total upstream outage returning empty DataFrame MUST still populate incomplete_bars (never bypass Fail-Closed!)."""
+    from src.jobs import catchup_sync as cs
+
+    fake_gap = {
+        "latest_index_date": "2026-12-08",
+        "latest_bars_date": "2026-12-04",
+        "missing_bars": ["2026-12-07"],
+        "missing_pool": [],
+        "missing_lhb": [],
+    }
+    fake_meta = pd.DataFrame(
+        {"code": ["600595"], "name": ["中孚实业"], "board": ["sh_main"], "is_st": [0], "industry": ["工业金属"], "close_raw": [4.5], "mktcap_float_yi": [180.0]}
+    )
+    with patch.object(cs, "detect_missing_trade_dates", return_value=fake_gap), patch.object(
+        cs, "fetch_kline_batch", return_value=pd.DataFrame()
+    ), patch("pandas.read_parquet", return_value=fake_meta):
+        res = cs.run_catchup_sync(lookback_days=5, refresh_index=False)
+    assert res["healed_bars_rows"] == 0
+    assert any("2026-12-07" in x for x in res["incomplete_bars"])
+
     em_kline._record_em_kline_failure()
     em_kline._record_em_kline_failure()
     assert em_kline._is_em_kline_in_cooldown() is False
@@ -201,3 +275,26 @@ def test_em_kline_circuit_breaker():
     assert em_kline._is_em_kline_in_cooldown() is True
     em_kline._record_em_kline_success()
     assert em_kline._is_em_kline_in_cooldown() is False
+
+
+def test_catchup_sync_fail_closed_on_empty_kline_batch():
+    """Total upstream outage returning empty DataFrame MUST still populate incomplete_bars (never bypass Fail-Closed!)."""
+    from src.jobs import catchup_sync as cs
+
+    fake_gap = {
+        "latest_index_date": "2026-12-08",
+        "latest_bars_date": "2026-12-04",
+        "missing_bars": ["2026-12-07"],
+        "missing_pool": [],
+        "missing_lhb": [],
+    }
+    fake_meta = pd.DataFrame(
+        {"code": ["600595"], "name": ["中孚实业"], "board": ["sh_main"], "is_st": [0], "industry": ["工业金属"], "close_raw": [4.5], "mktcap_float_yi": [180.0]}
+    )
+    with patch.object(cs, "detect_missing_trade_dates", return_value=fake_gap), patch.object(
+        cs, "fetch_kline_batch", return_value=pd.DataFrame()
+    ), patch("pandas.read_parquet", return_value=fake_meta):
+        res = cs.run_catchup_sync(lookback_days=5, refresh_index=False)
+    assert res["healed_bars_rows"] == 0
+    assert any("2026-12-07" in x for x in res["incomplete_bars"])
+

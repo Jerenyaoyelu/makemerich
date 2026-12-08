@@ -83,7 +83,10 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
                         from src.jobs.catchup_sync import run_catchup_sync
 
                         log.info("Detected %d missed trading day(s) before %s; auto-healing local warehouse...", gap_cnt, td)
-                        run_catchup_sync(lookback_days=gap_cnt + 2, refresh_index=False)
+                        sync_r = run_catchup_sync(lookback_days=gap_cnt + 2, refresh_index=False)
+                        if sync_r.get("incomplete_bars"):
+                            degraded = True
+                            log.error("Intermediate gap auto-heal incomplete (%s); marking run degraded!", sync_r.get("incomplete_bars"))
                         prev_td_df = wh.query("SELECT MAX(trade_date) AS d FROM daily_bars WHERE trade_date < ?", [td])
                         prev_td = str(prev_td_df["d"].iloc[0]) if not prev_td_df.empty and prev_td_df["d"].iloc[0] else prev_td
                     except Exception as exc:
@@ -188,6 +191,12 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
         idx_df = wh.query("SELECT * FROM index_bars")
         sh_dates = sorted(idx_df[idx_df["index_key"] == "sh_main"]["trade_date"].unique().tolist())
         td = trade_date or sh_dates[-1]
+        # Recover exact two-market total turnover (sh_main + sz_main) from index_bars on skip_fetch=True repairs!
+        idx_td = idx_df[(idx_df["trade_date"] == td) & (idx_df["index_key"].isin(["sh_main", "sz_main"]))]
+        if len(idx_td) >= 2 and "amount" in idx_td.columns:
+            amt_sum = float(idx_td["amount"].fillna(0.0).sum()) / 1e12
+            if amt_sum > 0.2:
+                full_mkt_amt_tril = amt_sum
         pool_df = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [td]) if wh.has_table("limit_up_pool") else pd.DataFrame()
 
     # Load recent 90 trading days of daily_bars for features & regime

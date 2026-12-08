@@ -282,7 +282,33 @@ def _get_live_market_snapshot_bundle(
                 if (not snap.empty and "trade_date" in snap.columns and pd.notna(snap["trade_date"].iloc[0]))
                 else td
             )
-            return snap, snap_td, "CLOSED", False
+            if not snap.empty and (not td or snap_td >= td):
+                return snap, snap_td, "CLOSED", False
+        # Snapshot missing or stale relative to latest_td (e.g. after skip_fetch=True catchup repair):
+        # 1) If td == today_ymd (post-close today), fetch fresh full snapshot & persist it atomically
+        if td == today_ymd:
+            try:
+                from src.infra.storage import write_parquet_atomic
+
+                fresh_snap = fetch_full_market_snapshot(td, workers=6)
+                if not fresh_snap.empty:
+                    write_parquet_atomic(fresh_snap, snap_path)
+                    return fresh_snap, td, "CLOSED", False
+            except Exception:
+                pass
+        # 2) Fallback: build clean Main-Board closed snapshot directly from local daily_bars for td
+        try:
+            wh_fb = DuckDBWarehouse()
+            if wh_fb.has_table("daily_bars") and td:
+                db_snap = wh_fb.query("SELECT * FROM daily_bars WHERE trade_date = ?", [td])
+                if not db_snap.empty:
+                    return db_snap, td, "CLOSED", False
+        except Exception:
+            pass
+        if snap_path.exists():
+            snap = pd.read_parquet(snap_path)
+            snap_td = str(snap["trade_date"].iloc[0]) if (not snap.empty and "trade_date" in snap.columns) else td
+            return snap, snap_td, "CLOSED", True
         snap = fetch_full_market_snapshot(td, workers=6)
         return snap, td, "CLOSED", False
 

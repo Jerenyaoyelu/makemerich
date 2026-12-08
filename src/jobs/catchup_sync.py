@@ -243,8 +243,17 @@ def run_catchup_sync(
                     healed_bars_rows = len(sub)
                     healed_bars_days = sorted(sub["trade_date"].unique().tolist())
                     log.info("Healed %d Main-Board daily_bars rows for %s", healed_bars_rows, healed_bars_days)
-                elif missing_bars and not incomplete_bars_days:
-                    incomplete_bars_days.extend([f"{d}(0/{len(meta_df)})" for d in missing_bars])
+
+        # Fail-Closed outer guard: ANY missing date not healed (including empty kdf or empty meta_df!) MUST be flagged!
+        healed_set = set(healed_bars_days)
+        for td_chk in missing_bars:
+            if td_chk not in healed_set and not any(x.startswith(f"{td_chk}(") for x in incomplete_bars_days):
+                incomplete_bars_days.append(f"{td_chk}(0/{len(meta_df)})")
+                log.error(
+                    "FAIL-CLOSED: No valid daily_bars healed for %s (meta=%d); blocking downstream post_close!",
+                    td_chk,
+                    len(meta_df),
+                )
 
     # 2. Heal missing limit_up_pool dates
     for d in missing_pool:
@@ -324,31 +333,39 @@ def maybe_auto_catchup_on_startup() -> None:
                 return
             # If latest closed index date is newer than our local regime_history or daily_bars, heal & run post-close!
             if gap["missing_bars"] or latest_reg < latest_idx:
-                log.info("Startup auto-catchup triggered: latest_idx=%s, latest_reg=%s, missing_bars=%s", latest_idx, latest_reg, gap["missing_bars"])
-                sync_res = run_catchup_sync(lookback_days=8, refresh_index=False)
-                if any(latest_idx in item for item in (sync_res.get("incomplete_bars") or [])):
-                    log.error(
-                        "Startup auto-catchup aborted post_close for %s because daily_bars heal was incomplete: %s",
-                        latest_idx,
-                        sync_res.get("incomplete_bars"),
-                    )
-                    try:
-                        from src.infra.notifier import send_feishu_card
+                from src.bot.live_guardian import JOB_EXEC_LOCK
 
-                        send_feishu_card(
-                            f"🚨 缺日补齐未通过完整度门禁（{latest_idx}）",
-                            f"开机自动补齐 `{latest_idx}` 主板日线失败（残缺：`{', '.join(sync_res.get('incomplete_bars') or [])}`），已触发 **Fail-Closed 拒绝入库**，避免污染情绪状态机。\n请稍后发送 `补齐数据` 重试。",
-                            header_color="red",
-                        )
-                    except Exception:
-                        pass
+                if not JOB_EXEC_LOCK.acquire(blocking=False):
+                    log.info("Startup auto-catchup skipped because another job holds JOB_EXEC_LOCK")
                     return
-                from src.jobs.job_evening_enrich import run_evening_enrich
-                from src.jobs.job_post_close import run_post_close
+                try:
+                    log.info("Startup auto-catchup triggered: latest_idx=%s, latest_reg=%s, missing_bars=%s", latest_idx, latest_reg, gap["missing_bars"])
+                    sync_res = run_catchup_sync(lookback_days=8, refresh_index=False)
+                    if any(latest_idx in item for item in (sync_res.get("incomplete_bars") or [])):
+                        log.error(
+                            "Startup auto-catchup aborted post_close for %s because daily_bars heal was incomplete: %s",
+                            latest_idx,
+                            sync_res.get("incomplete_bars"),
+                        )
+                        try:
+                            from src.infra.notifier import send_feishu_card
 
-                r1 = run_post_close(trade_date=latest_idx, skip_fetch=True)
-                run_evening_enrich(r1["trade_date"])
-                log.info("Startup auto-catchup completed for %s", latest_idx)
+                            send_feishu_card(
+                                f"🚨 缺日补齐未通过完整度门禁（{latest_idx}）",
+                                f"开机自动补齐 `{latest_idx}` 主板日线失败（残缺：`{', '.join(sync_res.get('incomplete_bars') or [])}`），已触发 **Fail-Closed 拒绝入库**，避免污染情绪状态机。\n请稍后发送 `补齐数据` 重试。",
+                                header_color="red",
+                            )
+                        except Exception:
+                            pass
+                        return
+                    from src.jobs.job_evening_enrich import run_evening_enrich
+                    from src.jobs.job_post_close import run_post_close
+
+                    r1 = run_post_close(trade_date=latest_idx, skip_fetch=True)
+                    run_evening_enrich(r1["trade_date"])
+                    log.info("Startup auto-catchup completed for %s", latest_idx)
+                finally:
+                    JOB_EXEC_LOCK.release()
         except Exception as exc:
             log.warning("Startup auto-catchup skipped due to error: %s", exc)
         finally:

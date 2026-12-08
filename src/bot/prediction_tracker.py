@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import re
 from typing import Any
+import unicodedata
 
 import pandas as pd
 
@@ -17,7 +18,9 @@ VALID_VERDICTS = ("BULL", "NEUTRAL", "AVOID")
 
 
 def _norm_stock_name(s: str) -> str:
-    return re.sub(r"[\s\*＊Ａ-Ｚ]", "", str(s or "")).upper().replace("ST", "")
+    # NFKC unifies full-width letters (京东方Ａ -> 京东方A) so half/full-width suffix stocks match cleanly
+    norm = unicodedata.normalize("NFKC", str(s or ""))
+    return re.sub(r"[\s\*]", "", norm).upper().replace("ST", "")
 
 
 def _validate_and_fix_code_name(

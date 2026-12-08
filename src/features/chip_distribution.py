@@ -72,41 +72,64 @@ def compute_chip_distribution(
     dist = chips / total
 
     ref_px = float(current_price) if (current_price and current_price > 0) else float(closes[-1])
-    profit_ratio = float(dist[grid <= ref_px].sum()) * 100.0
+    # Half-bin tolerance avoids flat-price rounding pushing spike just above ref_px (0% profit bug)
+    profit_ratio = float(dist[grid <= ref_px + step * 0.5].sum()) * 100.0
     avg_cost = float(np.sum(grid * dist))
     cdf = np.cumsum(dist)
     c90_low = float(grid[int(np.searchsorted(cdf, 0.05))])
     c90_high = float(grid[min(bins - 1, int(np.searchsorted(cdf, 0.95)))])
     conc90 = ((c90_high - c90_low) / (c90_high + c90_low) * 100.0) if (c90_high + c90_low) > 0 else 0.0
 
-    # Find dominant overhead trapped supply peak (above ref_px * 1.01)
+    # Light 3-bin kernel smoothing eliminates 1-day triangular micro-peaks while preserving genuine cost peaks
+    n_bins = len(dist)
+    smooth = np.copy(dist)
+    if n_bins >= 3:
+        smooth[1:-1] = 0.25 * dist[:-2] + 0.50 * dist[1:-1] + 0.25 * dist[2:]
+        smooth[0] = 0.75 * dist[0] + 0.25 * dist[1]
+        smooth[-1] = 0.25 * dist[-2] + 0.75 * dist[-1]
+    global_max = float(np.max(smooth)) if n_bins > 0 else 0.0
+
+    def _find_true_peak(mask_indices: list[int], min_rel_height: float = 0.28) -> float | None:
+        if not mask_indices or global_max <= 1e-9:
+            return None
+        peaks: list[tuple[float, float]] = []
+        for i in mask_indices:
+            left_ok = (i == 0) or (smooth[i] >= smooth[i - 1])
+            right_ok = (i == n_bins - 1) or (smooth[i] >= smooth[i + 1])
+            strict_side = ((i > 0) and (smooth[i] > smooth[i - 1])) or ((i < n_bins - 1) and (smooth[i] > smooth[i + 1]))
+            if not (left_ok and right_ok and strict_side):
+                continue
+            val = float(smooth[i])
+            if val < global_max * min_rel_height:
+                continue
+            # Local prominence check within +-4 bins prevents shallow shoulder/1-day triangle ripples from firing
+            lo_idx = max(0, i - 4)
+            hi_idx = min(n_bins, i + 5)
+            local_min = float(np.min(smooth[lo_idx:hi_idx]))
+            prom = val - local_min
+            if prom < max(0.0025, val * 0.12):
+                continue
+            peaks.append((val, float(grid[i])))
+        if not peaks:
+            return None
+        peaks.sort(key=lambda x: x[0], reverse=True)
+        return round(peaks[0][1], 2)
+
+    # Dominant overhead trapped supply peak (true local maximum strictly above ref_px * 1.01)
     overhead_mask = grid > ref_px * 1.01
     overhead_pct = float(dist[overhead_mask].sum()) * 100.0
     overhead_peak_px = None
     if overhead_mask.any() and overhead_pct >= 12.0:
-        ov_grid = grid[overhead_mask]
-        ov_dist = dist[overhead_mask]
-        overhead_peak_px = round(float(ov_grid[int(np.argmax(ov_dist))]), 2)
+        ov_indices = [i for i in range(n_bins) if grid[i] > ref_px * 1.01]
+        overhead_peak_px = _find_true_peak(ov_indices, min_rel_height=0.25)
 
-    # True support peak strictly below ref_px: must be a real local maximum (not the monotonic right-edge truncation
-    # boundary at ref_px!) and have meaningful below-price chip mass (>= 8%)!
-    support_mask = grid <= ref_px
+    # True support peak strictly below ref_px * 0.99 (eliminates truncation boundary & 1-day triangle micro-peaks!)
+    support_mask = grid <= ref_px + step * 0.5
     support_pct = float(dist[support_mask].sum()) * 100.0
     support_peak_px = None
     if support_mask.any() and support_pct >= 8.0:
-        # Restrict candidates to bins strictly below ref_px * 0.995 with local-maximum check on the full dist curve
-        local_peaks: list[tuple[float, float]] = []
-        n_bins = len(dist)
-        for i in range(n_bins):
-            if grid[i] >= ref_px * 0.995:
-                break
-            left_ok = (i == 0) or (dist[i] >= dist[i - 1])
-            right_ok = (i + 1 < n_bins) and (dist[i] >= dist[i + 1])
-            if left_ok and right_ok and dist[i] > 1e-6:
-                local_peaks.append((float(dist[i]), float(grid[i])))
-        if local_peaks:
-            local_peaks.sort(key=lambda x: x[0], reverse=True)
-            support_peak_px = round(local_peaks[0][1], 2)
+        sp_indices = [i for i in range(n_bins) if grid[i] < ref_px * 0.99]
+        support_peak_px = _find_true_peak(sp_indices, min_rel_height=0.30)
 
     return {
         "ref_px": round(ref_px, 2),

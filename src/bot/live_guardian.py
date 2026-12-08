@@ -26,6 +26,7 @@ _GUARDIAN_LOCK = threading.Lock()
 _SENT_ALERTS: set[tuple[str, str, str]] = set()
 _RAN_SLOTS: set[tuple[str, str]] = set()
 _SLOT_FAIL_COUNTS: dict[tuple[str, str], int] = {}
+_SLOT_LAST_FAIL_TS: dict[tuple[str, str], float] = {}
 _TRADING_DAY_CACHE: tuple[str, float, bool] = ("", 0.0, False)
 
 # Empirical A-share U-shaped intraday cumulative turnover profile (elapsed trading minutes -> cumulative fraction)
@@ -771,11 +772,17 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
 
 
 def _job_already_ran_today(ops: OpsDB, job_name: str, today: str) -> bool:
-    """Check whether `job_name` already succeeded for `trade_date == today` (NOT `started_at == today`!).
-    Prevents a morning startup catch-up for yesterday (`trade_date=T-1`) from blocking today's 15:35 post_close!
+    """Check whether `job_name` already succeeded cleanly (non-degraded, non-empty) for `trade_date == today`.
+    Prevents morning catch-up (`trade_date=T-1`) or degraded/0-limit-up poison runs from blocking today's slot!
     """
     df = ops.query_df(
-        "SELECT 1 FROM job_runs WHERE job_name = ? AND trade_date = ? AND status = 'OK' LIMIT 1",
+        """
+        SELECT 1 FROM job_runs
+        WHERE job_name = ? AND trade_date = ? AND status = 'OK'
+          AND COALESCE(degraded, 0) = 0
+          AND COALESCE(message, '') != '0 limit-ups'
+        LIMIT 1
+        """,
         (job_name, today),
     )
     return not df.empty
@@ -797,12 +804,16 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
     if _RAN_SLOTS and any(d != today for d, _ in _RAN_SLOTS):
         _RAN_SLOTS.clear()
         _SLOT_FAIL_COUNTS.clear()
+        _SLOT_LAST_FAIL_TS.clear()
 
     def _once(slot_key: str, fn: Any, use_job_lock: bool = False) -> None:
         if _slot_already_done(ops, today, slot_key):
             return
         fail_key = (today, slot_key)
         if _SLOT_FAIL_COUNTS.get(fail_key, 0) >= 3:
+            return
+        last_fail = _SLOT_LAST_FAIL_TS.get(fail_key, 0.0)
+        if last_fail and (time.time() - last_fail) < 120.0:
             return
         if use_job_lock:
             if not JOB_EXEC_LOCK.acquire(blocking=False):
@@ -816,8 +827,9 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
             log.info("Built-in scheduler executed slot [%s] at %s", slot_key, hhmmss)
         except Exception as exc:
             _SLOT_FAIL_COUNTS[fail_key] = _SLOT_FAIL_COUNTS.get(fail_key, 0) + 1
+            _SLOT_LAST_FAIL_TS[fail_key] = time.time()
             log.warning(
-                "Built-in scheduler slot [%s] failed (attempt %d/3): %s",
+                "Built-in scheduler slot [%s] failed (attempt %d/3, 120s backoff): %s",
                 slot_key,
                 _SLOT_FAIL_COUNTS[fail_key],
                 exc,
@@ -857,12 +869,12 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
     if "15:35:00" <= hhmmss <= "16:15:00" and not _job_already_ran_today(ops, "post_close", today):
         from src.jobs.job_post_close import run_post_close
 
-        _once("post_close", run_post_close, use_job_lock=True)
+        _once("post_close", lambda: run_post_close(trade_date=today), use_job_lock=True)
 
     if "18:15:00" <= hhmmss <= "19:00:00" and not _job_already_ran_today(ops, "evening_enrich", today):
         from src.jobs.job_evening_enrich import run_evening_enrich
 
-        _once("evening_enrich", run_evening_enrich, use_job_lock=True)
+        _once("evening_enrich", lambda: run_evening_enrich(trade_date=today), use_job_lock=True)
 
     return executed
 
