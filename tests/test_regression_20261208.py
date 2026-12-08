@@ -267,6 +267,30 @@ def test_catchup_sync_fail_closed_on_empty_kline_batch():
     assert res["healed_bars_rows"] == 0
     assert any("2026-12-07" in x for x in res["incomplete_bars"])
 
+
+def test_intraday_drop_volume_ratio_classification_and_distilled_knowledge():
+    from src.bot.knowledge_base import query_stock_knowledge
+    from src.bot.live_guardian import _format_intraday_drop_vol_note
+
+    # At 10:30 (60 elapsed mins, U-curve frac=0.42), prev_amt=2.0亿:
+    # cur_amt=1.20亿 -> proj=2.86亿 -> vr=1.43x >= 1.30x -> 放量杀跌高危!
+    t_mid = datetime(2026, 12, 8, 10, 30, 0)
+    note_hi, tag_hi = _format_intraday_drop_vol_note("600595", 1.20, "2026-12-08", t_mid, prev_amt_yi_override=2.0)
+    assert tag_hi == "【放量高危】"
+    assert "放量杀跌高危" in note_hi and "PF=0.68" in note_hi
+
+    # cur_amt=0.40亿 -> proj=0.95亿 -> vr=0.48x <= 0.60x -> 极度缩量急跌 (never relaxes hard stop!)
+    note_lo, tag_lo = _format_intraday_drop_vol_note("600595", 0.40, "2026-12-08", t_mid, prev_amt_yi_override=2.0)
+    assert tag_lo == ""
+    assert "极度缩量急跌" in note_lo and "硬止损" in note_lo
+
+    # Verify distilled Douyin 7-year empirical lessons are retrievable from knowledge base
+    kb_emp = query_stock_knowledge("二板断板 阴线踩中枢 急跌放量 支小摊")
+    assert "证伪黑名单" in kb_emp or "PF=0.68" in kb_emp
+    kb_play = query_stock_knowledge("急跌放量 一进二 买不到第一顺位 晚间复盘三件套")
+    assert "急跌放量立马撤" in kb_play and "晚间复盘三件套" in kb_play
+
+
     em_kline._record_em_kline_failure()
     em_kline._record_em_kline_failure()
     assert em_kline._is_em_kline_in_cooldown() is False
@@ -297,4 +321,28 @@ def test_catchup_sync_fail_closed_on_empty_kline_batch():
         res = cs.run_catchup_sync(lookback_days=5, refresh_index=False)
     assert res["healed_bars_rows"] == 0
     assert any("2026-12-07" in x for x in res["incomplete_bars"])
+
+
+def test_intraday_drop_volume_ratio_classification_and_distilled_knowledge():
+    from src.bot.knowledge_base import query_stock_knowledge
+    from src.bot.live_guardian import _format_intraday_drop_vol_note
+
+    # At 10:30 (60 elapsed mins, U-curve frac=0.42), prev_amt=2.0亿:
+    # cur_amt=1.20亿 -> proj=2.86亿 -> vr=1.43x >= 1.30x -> 放量杀跌高危!
+    t_mid = datetime(2026, 12, 8, 10, 30, 0)
+    note_hi, tag_hi = _format_intraday_drop_vol_note("600595", 1.20, "2026-12-08", t_mid, prev_amt_yi_override=2.0)
+    assert tag_hi == "【放量高危】"
+    assert "放量杀跌高危" in note_hi and "PF=0.68" in note_hi
+
+    # cur_amt=0.40亿 -> proj=0.95亿 -> vr=0.48x <= 0.60x -> 极度缩量急跌 (never relaxes hard stop!)
+    note_lo, tag_lo = _format_intraday_drop_vol_note("600595", 0.40, "2026-12-08", t_mid, prev_amt_yi_override=2.0)
+    assert tag_lo == ""
+    assert "极度缩量急跌" in note_lo and "硬止损" in note_lo
+
+    # Verify distilled Douyin 7-year empirical lessons are retrievable from knowledge base
+    kb_emp = query_stock_knowledge("二板断板 阴线踩中枢 急跌放量 支小摊")
+    assert "证伪黑名单" in kb_emp or "PF=0.68" in kb_emp
+    kb_play = query_stock_knowledge("急跌放量 一进二 买不到第一顺位 晚间复盘三件套")
+    assert "急跌放量立马撤" in kb_play and "晚间复盘三件套" in kb_play
+
 

@@ -531,6 +531,53 @@ def send_intraday_breakout_radar_card(ops: OpsDB | None = None, now: datetime | 
     return send_feishu_card(title, md, header_color=color)
 
 
+def _format_intraday_drop_vol_note(
+    code: str,
+    cur_amt_yi: float,
+    today: str,
+    now: datetime,
+    prev_amt_yi_override: float | None = None,
+) -> tuple[str, str]:
+    """Classify intraday sharp drop (-4%) by projected full-day volume ratio vs prior trading day.
+    Returns (extra_markdown_line, title_prefix). Never relaxes any hard stop-loss threshold!
+    """
+    if cur_amt_yi <= 0:
+        return "", ""
+    proj_yi, mins = estimate_intraday_volume_projection(cur_amt_yi, now)
+    if proj_yi is None or mins <= 0:
+        return "", ""
+    prev_amt_yi = float(prev_amt_yi_override or 0.0)
+    if prev_amt_yi <= 0:
+        try:
+            wh = DuckDBWarehouse()
+            if wh.has_table("daily_bars"):
+                b = wh.query(
+                    "SELECT amount FROM daily_bars WHERE code = ? AND trade_date < ? ORDER BY trade_date DESC LIMIT 1",
+                    [code, today],
+                )
+                if not b.empty and pd.notna(b["amount"].iloc[0]):
+                    prev_amt_yi = float(b["amount"].iloc[0]) / 1e8
+        except Exception:
+            prev_amt_yi = 0.0
+    if prev_amt_yi <= 0:
+        return "", ""
+    vr = proj_yi / prev_amt_yi
+    if vr >= 1.30:
+        return (
+            f"\n- 🚨 **放量杀跌高危（折算量比 `{vr:.2f}x ≥ 1.3x`｜7年实证PF=0.68）**：属主力集中派发，请果断离场，**严禁幻想洗盘或下跌抄底**！",
+            "【放量高危】",
+        )
+    if vr <= 0.60:
+        return (
+            f"\n- 📉 **极度缩量急跌（折算量比 `{vr:.2f}x ≤ 0.6x`）**：抛压较轻，若尚未触及硬止损线可先紧盯 5–10 分钟分时承接（一旦破硬止损仍无条件离场）。",
+            "",
+        )
+    return (
+        f"\n- 📊 **实时量能参考**：已成交 `{cur_amt_yi:.2f}亿`（折算全天≈`{proj_yi:.1f}亿` vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{vr:.2f}x`）。",
+        "",
+    )
+
+
 def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> list[dict[str, str]]:
     """Single lightweight scan of OPEN positions + custom price_alerts + watchlist target dip-buy prices."""
     ops = ops or OpsDB()
@@ -682,11 +729,13 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 color="red",
             )
         elif chg_pct <= -4.0:
+            cur_amt_yi = float(q.get("auc_amt_yi") or 0.0)
+            vol_note, vol_tag = _format_intraday_drop_vol_note(c, cur_amt_yi, today, now)
             _emit(
                 c,
                 "INTRADAY_DROP_4",
-                f"🚨 持仓盘中急跌风控预警 · {c} {nm}",
-                f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜相对成本 `{entry_px:.2f}` 浮盈 `{pnl_pct:+.1f}%`）。\n"
+                f"🚨 持仓盘中急跌风控预警{vol_tag} · {c} {nm}",
+                f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜相对成本 `{entry_px:.2f}` 浮盈 `{pnl_pct:+.1f}%`）。{vol_note}\n"
                 f"**短线纪律提醒**：开盘/盘中急跌 `<= -4%` 若 5 分钟内无法快速翻红承接，请果断按纪律减仓或止损，严禁硬扛大面！",
                 color="red",
             )
