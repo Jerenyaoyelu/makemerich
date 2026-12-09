@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import re
@@ -81,7 +81,7 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **双轨资金池独立核算**：`LONG_CORE`（长线底仓）与短线 `TRACK1_RELAY` / 轨三 `TRACK3_REVERSAL` 分池管理，**严禁把长线底仓占用的仓位从短线轨一上限（如 45%）里直接相减**；必须以 `get_positions_context` 返回的「剩余可用现金」和「单票可买上限（元）」为准！
    - **盘中自动价格提醒已正式开通**：当用户同意设置止损价/止盈价/低吸价提醒时，**必须真正调用 `manage_portfolio_and_watchlist(action='add_price_alert', ...)` 入库**（系统盘中守护线程在开盘 09:25–10:00 与尾盘 14:35–14:58 **每 30 秒**、盘中**每 90 秒**自动扫描并主动推送飞书卡片），绝不能口头承诺却不入库或谎称“未开通”！修改已有提醒的价格或备注时**必须使用原子操作 `update_price_alert`**，严禁先 `delete_price_alert` 再指望下一轮补回导致误删！引用提醒编号（如 `#1/#2/#3`）必须**严格逐字核对**工具返回，严禁编造或张冠李戴！部分减仓（如 400 股卖 100 股）必须用 `reduce_position`，并主动向用户说明「原买入价 vs 券商摊薄成本」双口径差异（若用户给出券商摊薄成本价，立即用 `update_position` 同步）。
    - **沟通语气克制与防说教**：坚持纪律但不说教、不死犟！① 当用户刚止损后看到反弹情绪波动时，先用 1 句话共情认可差价事实，再摆客观量价数据与明确买回门槛；② **用户历史复盘痛点（如“两周小赚一次大亏”）同一天/同会话最多提 1 次**，严禁每轮反复搬出来说教！
-   - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 轨四 / 轨五 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`轨四（前期妖股断板二波）`、`轨五（7年实证低波强趋势回踩波段）`、`冰点（全市场恐慌普跌日）`。
+   - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 轨四 / 轨五 / 轨A / 轨B / S0 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`轨四（前期妖股断板二波）`、`轨五（7年实证低波强趋势回踩波段）`、`轨A（上一交易日收盘情绪状态机）`、`轨B（盘中实时情绪温度）`、`S0（情绪崩跌/冰点禁买期）`、`冰点（全市场恐慌普跌日）`。
    - **输出前四项硬自检（严禁自相矛盾、裁决漂移与数字乌龙！）**：
      1. **结论零矛盾（严禁“判❌又给买点”的软化妥协！）**：凡裁决为 `❌ PASS / 不买 / 禁止补仓` 的标的，全文**绝对禁止**再出现“如果你实在想试/手痒可以挂 X 元买 1 手”“若强行介入止损放 Y 元”等妥协性备选买点！判 `❌` 就干脆利落给清仓/观望纪律，最多说明未来需满足什么客观条件才重新纳入观察；若提及盘前原计划，须明写“原盘前计划已作废”。
      2. **盘中防裁决漂移与已有持仓加仓/做T铁律**：同一标的在同交易日内若无实质新催化或关键放量突破，严禁几分钟内仅因股价小幅波动就从“不建议买”漂移为“可以进 1 手”。用户问已有持仓“能不能补仓/补一手/做T”时：**①严禁在已跌破或触及现行 `STOP_LOSS` 止损线时建议补仓摊平（破止损线只有执行止损纪律）；②严禁在距离现行 `TAKE_PROFIT` 第一档减仓线 ≤2% 处建议加仓买回**；③必须先核对最新可用现金与短线剩余额度。
@@ -91,6 +91,7 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **最新规则与现行持仓档案绝对优先于旧轮次对话（严禁沿用已废止旧轨规则！）**：
      - 若本轮最新工具输出、活跃记忆或现行持仓档案（`positions` 里的现行轨道如 `SHORT_SWING` 与 `review_note`）与前几轮历史对话冲突，**一律以本轮最新工具与现行档案为准，历史对话中属于旧轨道的过时规则（例如已从 `TRACK1_RELAY` 改轨后遗留在旧对话里的 `≤42.98` / `-4%` 连板清仓线）已彻底作废，严禁再次引用！**
      - 回答持仓操作建议前，必须逐条核对现行 `review_note` 与活跃价格提醒的全部条款（止损、止盈、时间止损如 3 交易日），不得遗漏。
+     - **严禁把助理历史建议当成用户已成交事实**：凡称“你今天已卖出/已清仓/已空仓”，必须核对本轮持仓锚点或 `【今日已平仓流水】` 中的 `CLOSED` 记录；仍在 `OPEN` 列表中的标的视为用户**尚未卖出**，绝不允许因前文建议过卖出就默认用户已清仓！
    - **A股 T+1 止损与5元最低佣金红线（严禁编造当日止损或低效拆单！）**：
      - 对任何**新开仓或加仓建议**，**绝对禁止**给出“买 6.52、当日跌破 6.44 止损、最大亏 1.2%”这类违背 A 股 T+1 规则的当日止损！必须显式给出 **T+1 锁仓次日极端风险（次日跌停 -10% 折算具体亏损元数）**，并核对当前剩余短线额度（`remaining_short_budget`）；
      - 2.5 万小资金单笔买入**严禁建议 < 2,000 元的“试1手”**或把 3,000~4,000 元预算拆成多笔（每笔最低 5 元佣金会导致单笔手续费损耗高达 0.8%~1.6%！）；若候选票落入「佣金-上限整数手数死区」（1手<2,000元但2手超单票上限），必须直白提示该死区风险；
@@ -126,7 +127,9 @@ _BUY_DECISION_RE = re.compile(
 )
 _PORTFOLIO_PREFETCH_RE = re.compile(
     r"持仓|仓位|可用资金|可用现金|还剩多少钱|补仓|补一手|补1手|加仓|减仓|清仓|做T|摊平|止损|止盈|我的票|手里的|预算|额度"
+    r"|卖错|买错|卖了|买了|清了|割了|复盘|今日操作|今天操作|账户|盈亏|实亏|浮盈|浮亏"
 )
+_LEADING_TS_PREFIX_RE = re.compile(r"^(?:\[(?:今日|往日历史)[^\]]*\]\s*)+")
 _BUY_CRITIC_TOOLS = {
     "get_stock_xray",
     "get_action_card",
@@ -265,6 +268,8 @@ def _choose_card_title(called_tools: list[str], user_query: str) -> str:
         return "🧠 记忆与交易画像"
     if any(k in q for k in ("分配", "仓位规划", "资金分配", "怎么配")):
         return "💼 资金与双轨仓位规划"
+    if any(k in q for k in ("今日操作", "今天操作", "今天怎么操作", "明日操作", "明天操作", "明天怎么操作", "操盘计划", "交易计划")):
+        return "📋 持仓与当日操作计划"
     if any(k in q for k in ("什么是", "怎么看", "教我", "区别", "原理")) and "query_stock_knowledge" in s:
         return "📚 A股实战规则与实操教学"
     if "manage_portfolio_and_watchlist" in s and len(s) == 1:
@@ -589,6 +594,7 @@ def call_agent_with_tools(
                         r2.raise_for_status()
                         content = str(r2.json()["choices"][0]["message"].get("content") or "").replace("\ufffd", "").strip()
                         content = _DSML_LEAK_RE.split(content)[0].strip()
+                content = _LEADING_TS_PREFIX_RE.sub("", content).strip()
                 if finish_reason == "length":
                     content += "\n\n*(提示：回答较长已触及单次输出上限，可追问继续展开)*"
                 return content, model, called_tools, "\n\n".join(audit_chunks)
@@ -693,7 +699,7 @@ def route_and_answer(
             "1. **短线情绪与潜龙作战卡**：`筛选出来的潜龙股能不能进` / `今天主线板块和龙头是谁`\n"
             "2. **轨三·近期反转波段选股**：`最近有哪些即将反转可以收割一波的股票`\n"
             "3. **盘前 3 秒极速竞价体检**：`竞价 002331 6.72 0.14亿`（09:20 黄金窗免等待直出裁决）\n"
-            "4. **持仓实时指引与自动盯盘提醒**：`持仓简报` / `给中兴通讯设 26.67 止损和 28.60 止盈提醒`（全天交易时段每 2 分钟自动巡检 + 09:26/11:31/14:45 定时推送）\n"
+            "4. **持仓实时指引与自动盯盘提醒**：`持仓简报` / `给中兴通讯设 26.67 止损和 28.60 止盈提醒`（开盘 09:25–10:00 与尾盘 14:35–14:58 每 30 秒、盘中每 90 秒自动巡检 + 09:26/11:31/14:45 定时推送）\n"
             "5. **个股全方位穿透与对比**：`分析 002651` / `查中兴通讯资金流` / `对比皖通科技和利君股份`\n"
             "6. **记忆与运维指令**：`查看记忆` ｜ `记住：xxx` ｜ `立刻拉竞价` ｜ `立刻跑盘后` ｜ `补齐数据`"
         )
@@ -812,9 +818,16 @@ def route_and_answer(
     prefetched_tools: list[str] = []
     if is_owner:
         open_pos_hit_codes: list[str] = []
+        recent_closed_hit_codes: list[str] = []
+        open_pos_df = None
+        today_closed_df = None
+        today_ymd = datetime.now().strftime("%Y-%m-%d")
+        since_7d = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
         try:
-            open_pos_df = ops.query_df("SELECT code, name FROM positions WHERE status = 'OPEN'")
-            if not open_pos_df.empty:
+            open_pos_df = ops.query_df(
+                "SELECT code, name, shares, entry_price, track, account_type FROM positions WHERE status = 'OPEN' ORDER BY pos_id ASC"
+            )
+            if open_pos_df is not None and not open_pos_df.empty:
                 for _, pr in open_pos_df.iterrows():
                     pc = str(pr["code"] or "")
                     pn = str(pr["name"] or "")
@@ -822,9 +835,26 @@ def route_and_answer(
                         open_pos_hit_codes.append(pc)
                         if pc not in mentioned_codes:
                             mentioned_codes.append(pc)
+            recent_closed_df = ops.query_df(
+                "SELECT code, name, shares, exit_date, exit_price, pnl_pct FROM positions WHERE status = 'CLOSED' AND exit_date >= ? ORDER BY pos_id DESC",
+                (since_7d,),
+            )
+            if recent_closed_df is not None and not recent_closed_df.empty:
+                today_closed_df = recent_closed_df[recent_closed_df["exit_date"].astype(str) == today_ymd]
+                for _, cr in recent_closed_df.iterrows():
+                    cc = str(cr["code"] or "")
+                    cn = str(cr["name"] or "")
+                    if (cc and cc in q) or (cn and cn in q) or (cc in mentioned_codes):
+                        recent_closed_hit_codes.append(cc)
+                        if cc not in mentioned_codes:
+                            mentioned_codes.append(cc)
         except Exception:
             pass
-        needs_pos_prefetch = bool(open_pos_hit_codes) or bool(_PORTFOLIO_PREFETCH_RE.search(q))
+        needs_pos_prefetch = (
+            bool(open_pos_hit_codes)
+            or bool(recent_closed_hit_codes)
+            or bool(_PORTFOLIO_PREFETCH_RE.search(q))
+        )
         needs_xray_prefetch = bool(
             (open_pos_hit_codes and _BUY_DECISION_RE.search(q))
             or (len(mentioned_codes) == 1 and _BUY_DECISION_RE.search(q))
@@ -843,6 +873,32 @@ def route_and_answer(
                     prefetched_chunks.append(pf_res)
             except Exception as exc:
                 log.warning("Pre-fetch %s failed: %r", pf_name, exc)
+        # Always inject a zero-latency SQLite ground-truth anchor of OPEN & today's CLOSED positions
+        # even when full live prefetch wasn't triggered, so the LLM NEVER hallucinates that an OPEN stock was sold!
+        has_open = open_pos_df is not None and not open_pos_df.empty
+        has_today_closed = today_closed_df is not None and not today_closed_df.empty
+        if not needs_pos_prefetch and (has_open or has_today_closed):
+            open_s = (
+                "；".join(
+                    f"{r['code']}{r['name']}({int(r.get('shares') or 0)}股@{float(r.get('entry_price') or 0):.2f}/{r.get('track')})"
+                    for _, r in open_pos_df.iterrows()
+                )
+                if has_open
+                else "无"
+            )
+            closed_s = (
+                "；".join(
+                    f"{r['code']}{r['name']}({int(r.get('shares') or 0)}股@{float(r.get('exit_price') or 0):.2f})"
+                    for _, r in today_closed_df.iterrows()
+                )
+                if has_today_closed
+                else "无"
+            )
+            prefetched_chunks.append(
+                f"【实盘持仓状态锚点（数据库唯一事实，严禁将助理历史建议当作用户已成交）】\n"
+                f"- 当前仍在持仓(OPEN)：{open_s}\n"
+                f"- 今日已平仓(CLOSED)：{closed_s}"
+            )
 
     memory_block = build_memory_prompt_block(user_query=q, mentioned_codes=mentioned_codes, ops=ops) if is_owner else ""
     clock_banner = get_market_clock_banner()

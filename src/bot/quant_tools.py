@@ -1116,15 +1116,30 @@ def get_reversal_candidates_context(limit: int = 7) -> str:
     return "\n".join(lines)
 
 
-def get_positions_context() -> str:
-    ops = OpsDB()
+def get_positions_context(ops: OpsDB | None = None, now: datetime | None = None) -> str:
+    ops = ops or OpsDB()
     wh = DuckDBWarehouse()
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    hhmm = now.strftime("%H:%M")
+    in_intraday = (now.weekday() < 5) and ("09:25" <= hhmm <= "15:05")
+
     cfg_risk = load_settings().get("risk") or {}
     total_yuan = float(cfg_risk.get("account_total_yuan", 25000))
     pos = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY entry_date DESC")
+    closed_today = ops.query_df(
+        "SELECT pos_id, code, name, shares, entry_price, exit_price, pnl_pct FROM positions WHERE status = 'CLOSED' AND exit_date = ? ORDER BY pos_id DESC",
+        (today,),
+    )
     alerts = ops.list_price_alerts(active_only=True)
     if pos.empty:
         base = f"【当前持仓】空仓（0 只 OPEN 持仓｜参考总资产 {total_yuan:.0f} 元，可用现金 100%）。"
+        if not closed_today.empty:
+            c_items = "；".join(
+                f"{r['code']}{r['name']}({int(r.get('shares') or 0)}股@{float(r.get('exit_price') or 0):.2f}, {float(r.get('pnl_pct') or 0):+.2f}%)"
+                for _, r in closed_today.iterrows()
+            )
+            base += f"\n【今日已平仓流水（仅此处属今日已卖出）】{c_items}"
         if not alerts.empty:
             al_str = "；".join(
                 f"#{int(a['alert_id'])} {a['code']}{a['name']} {'≥' if a['direction']=='GTE' else '≤'}{a['trigger_px']}({a['action_text']})"
@@ -1133,20 +1148,82 @@ def get_positions_context() -> str:
             base += f"\n【已激活的自动价格提醒】{al_str}"
         return base
 
+    # During A-share intraday hours, pull real-time quotes once for all OPEN positions so
+    # PREFETCHED_GROUND_TRUTH NEVER evaluates stale T-1 close prices or contradicts holdings_brief!
+    qmap: dict[str, dict[str, Any]] = {}
+    if in_intraday:
+        try:
+            open_codes = list(dict.fromkeys(pos["code"].astype(str).tolist()))
+            quotes = fetch_auction_batch(open_codes)
+            if not quotes.empty and "code" in quotes.columns:
+                qmap = quotes.set_index("code").to_dict("index")
+        except Exception as exc:
+            log.warning("get_positions_context live quote fetch failed (falling back to daily_bars): %s", exc)
+
     long_pct = 0.0
     short_pct = 0.0
-    lines = [f"【当前持仓】共 {len(pos)} 只："]
+    lines = [f"【当前持仓（严格以 OPEN 状态为准，共 {len(pos)} 只；未列入下方已平仓流水的均未卖出）】"]
     for _, p in pos.iterrows():
+        c = str(p["code"])
         latest_bar = {"close_raw": float(p["entry_price"]), "is_limit_up": 0, "is_limit_down": 0}
         ma5 = None
+        vwap_px = None
+        vol_ratio = None
+        prev_amt_yi = 0.0
+        latest_td = ""
         if wh.has_table("daily_bars"):
-            b = wh.query("SELECT close_raw, adj_factor, is_limit_up, is_limit_down FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 5", [p["code"]])
+            b = wh.query(
+                "SELECT trade_date, close_raw, adj_factor, amount, is_limit_up, is_limit_down FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 5",
+                [c],
+            )
             if not b.empty:
+                latest_td = str(b["trade_date"].iloc[0] or "")
                 latest_bar = b.iloc[0].to_dict()
                 if len(b) >= 5:
                     cur_af = float(b["adj_factor"].iloc[0]) or 1.0
                     ma5 = float((b["close_raw"] * b["adj_factor"]).mean() / cur_af)
-        adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5)
+            b_prev = wh.query(
+                "SELECT amount FROM daily_bars WHERE code = ? AND trade_date < ? ORDER BY trade_date DESC LIMIT 1",
+                [c, today],
+            )
+            if not b_prev.empty and pd.notna(b_prev["amount"].iloc[0]):
+                prev_amt_yi = float(b_prev["amount"].iloc[0]) / 1e8
+
+        ref_c = float(latest_bar.get("close_raw") or 0.0)
+        if latest_td == today:
+            px_tag = f"今日收盘({latest_td}) {ref_c:.2f}"
+        elif latest_td:
+            px_tag = f"昨收({latest_td}) {ref_c:.2f}"
+        else:
+            px_tag = "参考价"
+        q = qmap.get(c, {})
+        if in_intraday and q and latest_td < today:
+            live_px = float(q.get("last_px") or q.get("open_px") or 0.0)
+            pre_c = float(q.get("pre_close") or latest_bar.get("close_raw") or 0.0)
+            if live_px > 0:
+                chg_pct = ((live_px / pre_c) - 1.0) * 100.0 if pre_c > 0 else 0.0
+                latest_bar = {
+                    "close_raw": live_px,
+                    "is_limit_up": int(chg_pct >= 9.7),
+                    "is_limit_down": int(chg_pct <= -9.7),
+                }
+                v_raw = float(q.get("vwap") or 0.0)
+                vwap_px = v_raw if v_raw > 0 else None
+                cur_amt_yi = float(q.get("auc_amt_yi") or 0.0)
+                proj_yi, mins = estimate_intraday_volume_projection(cur_amt_yi, now)
+                if proj_yi is not None and mins > 0 and prev_amt_yi > 0:
+                    vol_ratio = proj_yi / prev_amt_yi
+                vr_s = f"/量比{vol_ratio:.2f}x" if vol_ratio is not None else ""
+                px_tag = f"实时{hhmm}现价{live_px:.2f}({chg_pct:+.2f}%{vr_s})"
+
+        adv = evaluate_live_position_exit(
+            p.to_dict(),
+            latest_bar,
+            ma5=ma5,
+            vwap=vwap_px,
+            vol_ratio=vol_ratio,
+            now=now,
+        )
         acc = str(p.get("account_type") or p["track"])
         sh = int(p.get("shares") or 0)
         pp = float(p.get("pos_pct") or 0.0)
@@ -1158,9 +1235,16 @@ def get_positions_context() -> str:
         rnote = str(p.get("review_note") or "").strip()
         rn_s = f"｜备注：{rnote[:350]}" if rnote else ""
         lines.append(
-            f"- #{int(p['pos_id'])} {p['code']} {p['name']} (账户:{acc} / 轨道:{p['track']}) "
-            f"成本{float(p['entry_price']):.2f}{sh_s} 仓位{pp*100:.0f}%{rn_s} → 指令 `{adv.action}`：{adv.reason}"
+            f"- #{int(p['pos_id'])} {c} {p['name']} (账户:{acc} / 轨道:{p['track']}) "
+            f"成本{float(p['entry_price']):.2f}｜{px_tag}{sh_s} 仓位{pp*100:.0f}%{rn_s} → 指令 `{adv.action}`：{adv.reason}"
         )
+
+    if not closed_today.empty:
+        c_items = "；".join(
+            f"{r['code']}{r['name']}({int(r.get('shares') or 0)}股@{float(r.get('exit_price') or 0):.2f}, {float(r.get('pnl_pct') or 0):+.2f}%)"
+            for _, r in closed_today.iterrows()
+        )
+        lines.append(f"【今日已平仓流水（仅此处属今日已卖出，上方 OPEN 持仓均仍在持有）】{c_items}")
 
     # Explicit separated dual-track capital accounting via unified single-source-of-truth helper!
     cash_info = _compute_account_cash_summary(ops)
@@ -2066,6 +2150,9 @@ def manage_portfolio_and_watchlist_context(
         pid = int(row["pos_id"])
         old_tr = str(row["track"])
         old_acc = str(row.get("account_type") or "SIM_SHORT")
+        old_px = float(row["entry_price"])
+        old_sh = int(row.get("shares") or 0)
+        entry_dt = str(row.get("entry_date") or "")[:10]
         tr_in = (track or "").strip()
         acc_in = (account_type or "").strip()
         new_tr = tr_in if tr_in else old_tr
@@ -2145,16 +2232,26 @@ def manage_portfolio_and_watchlist_context(
                     sync_hints.append(f"已写入新轨道记忆#{new_mid}")
             except Exception as exc:
                 log.warning("Memory sync on update_position failed for %s: %s", c, exc)
-            # Also surface active alerts on this code so LLM immediately checks/replaces stale alerts
+
+        # Surface T+1 split whenever adding shares to an existing pre-today position so reply NEVER omits sellable old shares!
+        if new_sh > old_sh and old_sh > 0 and entry_dt and entry_dt < today:
+            added_sh = new_sh - old_sh
+            sync_hints.append(
+                f"⚠️ T+1仓位拆分：老仓 {old_sh} 股（{entry_dt}买入，今日可卖）｜今日新增 {added_sh} 股（T+1锁定，最早下交易日可卖），"
+                f"回复用户时必须明确分别交代老仓与新仓处置"
+            )
+
+        # Always surface active alerts whenever track, account, shares, OR price changed so stale alerts (e.g. old share count/cost) get updated!
+        if new_tr != old_tr or new_acc != old_acc or new_sh != old_sh or abs(new_px - old_px) >= 1e-4:
             try:
                 al_df = ops.list_price_alerts(active_only=True)
                 c_al = al_df[al_df["code"] == c] if not al_df.empty else pd.DataFrame()
                 if not c_al.empty:
                     al_s = "；".join(
-                        f"#{int(r['alert_id'])} {('≥' if str(r['direction']).upper()=='GTE' else '≤')}{float(r['trigger_px']):.2f}({r['alert_type']})"
+                        f"#{int(r['alert_id'])} {('≥' if str(r['direction']).upper()=='GTE' else '≤')}{float(r['trigger_px']):.2f}({r['alert_type']}: {str(r.get('action_text') or '')[:26]})"
                         for _, r in c_al.iterrows()
                     )
-                    sync_hints.append(f"⚠️ 该股仍有 {len(c_al)} 条旧提醒未清理：{al_s}，请核对是否需同步替换")
+                    sync_hints.append(f"⚠️ 该股仍有 {len(c_al)} 条活跃提醒需核对同步：{al_s}（请用 update_price_alert / delete_price_alert 更新或清理过期提醒）")
             except Exception:
                 pass
         hint_str = ("｜" + "；".join(sync_hints)) if sync_hints else ""

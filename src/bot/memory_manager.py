@@ -199,10 +199,12 @@ def get_working_memory_context(
             msg_date = ts[:10]
             hhmm = ts[11:16] if len(ts) >= 16 else ""
             if msg_date != today_ymd:
-                prefix = f"[往日历史 {msg_date} {hhmm} · 非今日] "
-            else:
-                prefix = f"[今日 {hhmm}] "
-            content = prefix + content
+                prefix = f"[往日历史 {msg_date} {hhmm} · 非今日]\n"
+                content = prefix + content
+            elif r["role"] == "user":
+                # Only tag same-day USER turns with [今日 HH:MM]; never prefix assistant turns
+                # so the LLM does not mimic `[今日 14:05] ## 标题` and break Markdown headings!
+                content = f"[今日 {hhmm}] " + content
         recent.append({"role": r["role"], "content": content})
     return summary, recent
 

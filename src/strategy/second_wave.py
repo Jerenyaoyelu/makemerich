@@ -248,6 +248,7 @@ def evaluate_second_wave_pool(
         q = live_qmap.get(c, {})
         use_live = bool(include_live_quotes and q and latest_td < today_ymd and float(q.get("last_px") or 0.0) > 0)
         pre_open_auction = False
+        early_open_vol_unsettled = False
         if use_live:
             cur_px = float(q["last_px"])
             pre_c = float(q.get("pre_close") or eod_close)
@@ -258,6 +259,9 @@ def evaluate_second_wave_pool(
             proj_yi, mins = estimate_intraday_volume_projection(raw_live_amt, now)
             if proj_yi is not None and mins > 0:
                 cur_amt_yi = float(proj_yi)
+                # First 15 mins (09:30-09:44): intraday projected volume is too noisy to declare "shrink" standalone!
+                if mins < 15:
+                    early_open_vol_unsettled = True
             else:
                 # 09:25-09:29 pre-open call auction: NEVER divide raw auction amount by full-day peak!
                 pre_open_auction = True
@@ -357,15 +361,32 @@ def evaluate_second_wave_pool(
                         f"同业[{ind}]{ind_lu_cnt}家共振！可按轨四轻仓评估，止损设启动K线低点"
                     )
                     priority = 0
-            elif shrink_pct <= 35.0 and above_ma5 and not is_today_ld:
+            elif (
+                shrink_pct <= 35.0
+                and above_ma5
+                and not is_today_ld
+                and (not early_open_vol_unsettled or min_recent_shrink <= 35.0)
+            ):
                 stage_code = "READY_WATCH"
                 stage_label = f"🟠一级预警(T+{t_plus_n}缩量站上MA5)"
                 next_action = f"已健康缩量({shrink_pct:.0f}%)并站上动态MA5({ma5_cur:.2f})，距买点仅差放量突破前高({prev_high:.2f})"
                 priority = 1
-            elif shrink_pct <= 35.0 and not is_today_ld:
+            elif (
+                shrink_pct <= 35.0
+                and not is_today_ld
+                and (not early_open_vol_unsettled or min_recent_shrink <= 35.0)
+            ):
                 stage_code = "SHRUNK_BELOW_MA5"
                 stage_label = f"🟡缩量待站MA5(T+{t_plus_n})"
                 next_action = f"量能已缩至峰量{shrink_pct:.0f}%，等股价重新站上动态MA5({ma5_cur:.2f})"
+                priority = 2
+            elif early_open_vol_unsettled and shrink_pct <= 35.0 and not is_today_ld:
+                stage_code = "WINDOW_WAIT"
+                stage_label = f"🟡早盘量能未稳(T+{t_plus_n}·待09:45后确认缩量)"
+                next_action = (
+                    f"开盘前15分钟折算量能波动大（前日最小缩量比{min_recent_shrink:.0f}%仍>35%），"
+                    f"09:45后再核验是否真缩量≤{target_shrink_yi:.1f}亿，动态MA5={ma5_cur:.2f}"
+                )
                 priority = 2
             else:
                 stage_code = "WINDOW_WAIT"

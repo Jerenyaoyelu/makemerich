@@ -28,6 +28,9 @@ def count_trading_days_held(entry_dt_str: str, now: datetime | None = None) -> i
                 [entry_ymd, today_ymd],
             )
             dates = set(df["trade_date"].astype(str).tolist()) if not df.empty else set()
+            # Pre-09:25 on today_ymd: today's trading session hasn't opened yet, so never count today_ymd
+            if now.strftime("%H:%M") < "09:25":
+                dates.discard(today_ymd)
             # During an actual active A-share trading day (>= 09:25, holiday-safe!), include today if not yet in index_bars
             if now.weekday() < 5 and now.strftime("%H:%M") >= "09:25" and today_ymd > entry_ymd and today_ymd not in dates:
                 is_open_today = True
@@ -75,6 +78,7 @@ def evaluate_live_position_exit(
     latest_bar: dict[str, Any],
     ma5: float | None = None,
     vwap: float | None = None,
+    vol_ratio: float | None = None,
     now: datetime | None = None,
 ) -> ExitAdvice:
     """Monster-stock dedicated exit discipline (strictly separated from +8%/+12% trend caps!).
@@ -167,7 +171,12 @@ def evaluate_live_position_exit(
             if td_held >= 3:
                 above_vwap = bool(vwap and vwap > 0 and close_px >= vwap)
                 above_ma5 = bool(ma5 and ma5 > 0 and close_px >= ma5)
-                if pnl >= 0.0 or (above_vwap and above_ma5):
+                is_shrinking_weak = vol_ratio is not None and vol_ratio < 0.80 and pnl < 0.0
+                # Profitable positions (>=0%) keep objective grace window; underwater positions only get
+                # a day-3 grace when genuinely holding above VWAP+MA5 without shrinking volume.
+                # Once held >=4 trading days and STILL underwater, enforce SELL_TIME_STOP consistently!
+                allow_grace = (pnl >= 0.0) or (td_held == 3 and above_vwap and above_ma5 and not is_shrinking_weak)
+                if allow_grace:
                     return ExitAdvice(
                         code=code,
                         action="REVIEW_TIME_WINDOW",
@@ -177,11 +186,12 @@ def evaluate_live_position_exit(
                             f"不机械按天数强砍，可结合放量与MA20/分时均线设客观宽限条件(至多延1–2日，破硬止损立即离场)"
                         ),
                     )
+                vr_s = f"、量比{vol_ratio:.2f}x缩量" if is_shrinking_weak else ""
                 return ExitAdvice(
                     code=code,
                     action="SELL_TIME_STOP",
                     urgency="MEDIUM",
-                    reason=f"短线波段已满{td_held}个交易日且仍浮亏偏弱(浮盈{pnl:+.1f}%)→未见资金转强则择机离场，腾出短线弹药",
+                    reason=f"短线波段已满{td_held}个交易日且仍浮亏偏弱(浮盈{pnl:+.1f}%{vr_s})→未见资金转强则择机离场，腾出短线弹药",
                 )
         return ExitAdvice(
             code=code,

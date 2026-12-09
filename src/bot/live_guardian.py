@@ -30,18 +30,19 @@ _SLOT_LAST_FAIL_TS: dict[tuple[str, str], float] = {}
 _TRADING_DAY_CACHE: tuple[str, float, bool] = ("", 0.0, False)
 
 # Empirical A-share U-shaped intraday cumulative turnover profile (elapsed trading minutes -> cumulative fraction)
-_ASHARE_VOL_CURVE: list[tuple[int, float]] = [
-    (0, 0.03),
-    (5, 0.09),
-    (15, 0.17),
-    (30, 0.27),
-    (60, 0.42),
-    (90, 0.51),
-    (120, 0.57),
-    (150, 0.67),
-    (180, 0.77),
-    (210, 0.87),
-    (240, 1.00),
+# 0 min = call auction (~1.5% of daily turnover); 5 min = ~9%; 15 min = ~17%; ...
+_ASHARE_VOL_CURVE: list[tuple[float, float]] = [
+    (0.0, 0.015),
+    (5.0, 0.09),
+    (15.0, 0.17),
+    (30.0, 0.27),
+    (60.0, 0.42),
+    (90.0, 0.51),
+    (120.0, 0.57),
+    (150.0, 0.67),
+    (180.0, 0.77),
+    (210.0, 0.87),
+    (240.0, 1.00),
 ]
 
 
@@ -111,35 +112,42 @@ def _in_guardian_window(now: datetime | None = None) -> tuple[bool, int]:
     return False, 45
 
 
-def _u_curve_fraction(elapsed_min: int) -> float:
-    m = max(0, min(240, int(elapsed_min)))
+def _u_curve_fraction(elapsed_min: float) -> float:
+    m = max(0.0, min(240.0, float(elapsed_min)))
     for i in range(1, len(_ASHARE_VOL_CURVE)):
         m0, f0 = _ASHARE_VOL_CURVE[i - 1]
         m1, f1 = _ASHARE_VOL_CURVE[i]
         if m <= m1:
-            t = (m - m0) / max(1, (m1 - m0))
+            t = (m - m0) / max(1e-6, (m1 - m0))
             return f0 + t * (f1 - f0)
     return 1.0
 
 
 def estimate_intraday_volume_projection(cur_amt_yi: float, now: datetime | None = None) -> tuple[float | None, int]:
-    """Estimate projected full-day turnover (亿元) using empirical A-share U-shaped volume curve (not naive linear!)."""
+    """Estimate projected full-day turnover (亿元) using empirical A-share U-shaped volume curve.
+    Uses sub-minute interpolation during 09:30-09:35 so 09:30:14 never divides by an 8% floor
+    and falsely underestimates volume by 5-10x!
+    """
     now = now or datetime.now()
     if now.weekday() >= 5 or cur_amt_yi <= 0:
         return None, 0
     hhmm = now.hour * 60 + now.minute
     if hhmm < 9 * 60 + 30:
         return None, 0
-    if hhmm <= 11 * 60 + 30:
-        elapsed = max(1, hhmm - (9 * 60 + 30))
+    sec_frac = now.second / 60.0
+    if hhmm < 11 * 60 + 30:
+        elapsed_f = max(0.0, (hhmm - (9 * 60 + 30)) + sec_frac)
+    elif hhmm <= 11 * 60 + 30:
+        elapsed_f = 120.0
     elif hhmm < 13 * 60:
-        elapsed = 120
-    elif hhmm <= 15 * 60:
-        elapsed = 120 + (hhmm - 13 * 60)
+        elapsed_f = 120.0
+    elif hhmm < 15 * 60:
+        elapsed_f = 120.0 + (hhmm - 13 * 60) + sec_frac
     else:
-        elapsed = 240
-    frac = max(0.08, _u_curve_fraction(elapsed))
-    return round(cur_amt_yi / frac, 2), elapsed
+        elapsed_f = 240.0
+    frac = max(0.015, _u_curve_fraction(elapsed_f))
+    elapsed_int = max(1, int(round(elapsed_f))) if elapsed_f < 240.0 else 240
+    return round(cur_amt_yi / frac, 2), elapsed_int
 
 
 def compute_account_cash_summary(ops: OpsDB | None = None) -> dict[str, Any]:
@@ -274,26 +282,34 @@ def build_holdings_brief_markdown(
         pnl_pct = ((last_px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
         pullback_from_hi = ((last_px / high_px) - 1.0) * 100.0 if high_px > 0 and last_px < high_px else 0.0
 
+        # Volume analysis (U-shaped intraday curve vs strict prior-day FULL turnover)
+        proj_yi, mins = estimate_intraday_volume_projection(cur_amt_yi, now)
+        live_vr: float | None = None
+        if stage == "OPEN_AUCTION" or mins == 0:
+            auc_ratio_pct = (cur_amt_yi / prev_amt_yi * 100.0) if prev_amt_yi > 0 else 0.0
+            vol_str = f"竞价额 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`，占比 `{auc_ratio_pct:.1f}%`）"
+        elif mins >= 240 and prev_amt_yi > 0:
+            live_vr = cur_amt_yi / prev_amt_yi
+            vol_str = f"全天成交 `{cur_amt_yi:.2f}亿`（vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{live_vr:.2f}x`）"
+        elif proj_yi is not None and prev_amt_yi > 0:
+            live_vr = proj_yi / prev_amt_yi
+            vol_str = f"已成交 `{cur_amt_yi:.2f}亿`（U型曲线折算全天≈`{proj_yi:.1f}亿` vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{live_vr:.2f}x`）"
+        else:
+            vol_str = f"成交 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`）"
+
         latest_bar = {
             "close_raw": last_px,
             "is_limit_up": int(chg_pct >= 9.7),
             "is_limit_down": int(chg_pct <= -9.7),
         }
-        adv = evaluate_live_position_exit(p.to_dict(), latest_bar, ma5=ma5, vwap=vwap_px if vwap_px > 0 else None, now=now)
-
-        # Volume analysis (U-shaped intraday curve vs strict prior-day FULL turnover)
-        proj_yi, mins = estimate_intraday_volume_projection(cur_amt_yi, now)
-        if stage == "OPEN_AUCTION" or mins == 0:
-            auc_ratio_pct = (cur_amt_yi / prev_amt_yi * 100.0) if prev_amt_yi > 0 else 0.0
-            vol_str = f"竞价额 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`，占比 `{auc_ratio_pct:.1f}%`）"
-        elif mins >= 240 and prev_amt_yi > 0:
-            vr = cur_amt_yi / prev_amt_yi
-            vol_str = f"全天成交 `{cur_amt_yi:.2f}亿`（vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{vr:.2f}x`）"
-        elif proj_yi is not None and prev_amt_yi > 0:
-            vr = proj_yi / prev_amt_yi
-            vol_str = f"已成交 `{cur_amt_yi:.2f}亿`（U型曲线折算全天≈`{proj_yi:.1f}亿` vs 昨全天 `{prev_amt_yi:.2f}亿`，量比 `{vr:.2f}x`）"
-        else:
-            vol_str = f"成交 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`）"
+        adv = evaluate_live_position_exit(
+            p.to_dict(),
+            latest_bar,
+            ma5=ma5,
+            vwap=vwap_px if vwap_px > 0 else None,
+            vol_ratio=live_vr,
+            now=now,
+        )
 
         # Evaluate active price alerts with strict severity priority (never let mild alert overwrite severe stop!)
         c_alerts = alerts_df[alerts_df["code"] == c] if not alerts_df.empty else pd.DataFrame()
@@ -752,14 +768,42 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
         elif chg_pct <= -4.0:
             cur_amt_yi = float(q.get("auc_amt_yi") or 0.0)
             vol_note, vol_tag = _format_intraday_drop_vol_note(c, cur_amt_yi, today, now)
-            _emit(
-                c,
-                "INTRADAY_DROP_4",
-                f"🚨 持仓盘中急跌风控预警{vol_tag} · {c} {nm}",
-                f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜相对成本 `{entry_px:.2f}` 浮盈 `{pnl_pct:+.1f}%`）。{vol_note}\n"
-                f"**短线纪律提醒**：开盘/盘中急跌 `<= -4%` 若 5 分钟内无法快速翻红承接，请果断按纪律减仓或止损，严禁硬扛大面！",
-                color="red",
-            )
+            if track == "SHORT_SWING":
+                # SHORT_SWING follows user's custom stop-loss + volume-price logic (NOT mechanical limit-up -4% rule!)
+                c_sl = (
+                    alerts_df[(alerts_df["code"] == c) & (alerts_df["direction"] == "LTE")]
+                    if not alerts_df.empty
+                    else pd.DataFrame()
+                )
+                sl_px_s = f"`{float(c_sl['trigger_px'].max()):.2f}元`" if not c_sl.empty else "已设硬止损线"
+                if vol_tag == "【放量高危】":
+                    _emit(
+                        c,
+                        "INTRADAY_DROP_4",
+                        f"🚨 短线波段放量急跌预警{vol_tag} · {c} {nm}",
+                        f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜相对成本 `{entry_px:.2f}` 浮盈 `{pnl_pct:+.1f}%`）。{vol_note}\n"
+                        f"**短线波段风控提醒**：虽不机械套用连板 -4% 规则，但当前已出现**放量杀跌**（原设价格止损 {sl_px_s}），"
+                        f"若反弹逻辑已证伪建议主动逻辑止损离场，严禁下跌补仓摊平！",
+                        color="red",
+                    )
+                else:
+                    _emit(
+                        c,
+                        "INTRADAY_DROP_4",
+                        f"⚠️ 短线波段盘中回撤提醒 · {c} {nm}",
+                        f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜相对成本 `{entry_px:.2f}` 浮盈 `{pnl_pct:+.1f}%`）。{vol_note}\n"
+                        f"**短线波段说明**：不机械套用连板 5 分钟 -4% 强砍规则，请紧盯分时均线与预设硬止损位（{sl_px_s}），破线无条件离场、严禁补仓。",
+                        color="orange",
+                    )
+            else:
+                _emit(
+                    c,
+                    "INTRADAY_DROP_4",
+                    f"🚨 持仓盘中急跌风控预警{vol_tag} · {c} {nm}",
+                    f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜相对成本 `{entry_px:.2f}` 浮盈 `{pnl_pct:+.1f}%`）。{vol_note}\n"
+                    f"**短线纪律提醒**：开盘/盘中急跌 `<= -4%` 若 5 分钟内无法快速翻红承接，请果断按纪律减仓或止损，严禁硬扛大面！",
+                    color="red",
+                )
         elif pnl_pct <= -7.0:
             _emit(
                 c,
