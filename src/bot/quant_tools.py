@@ -14,6 +14,7 @@ from src.bot.live_guardian import (
     build_holdings_brief_markdown,
     compute_account_cash_summary,
     estimate_intraday_volume_projection,
+    get_account_total_yuan,
 )
 from src.collectors.auction_quote import fetch_auction_batch
 from src.collectors.em_announcements import fetch_stock_announcements
@@ -742,17 +743,26 @@ def get_stock_xray_context(code: str) -> str:
             c_60_row = rp.iloc[-min(len(rp), 61)]
             c_60 = c_60_row["close_raw"] * c_60_row["adj_factor"]
             gain60 = (c_prev / c_60 - 1.0) * 100.0 if c_60 > 0 else 0.0
-            prev_amt_yi = float(last.get("amount") or 0.0) / 1e8
-            prev_turn = float(last.get("turnover") or 0.0)
+            today_ymd = now_dt.strftime("%Y-%m-%d")
+            # Prevent 15:01-15:05 self-comparison (1.00x) when today's bar is already written into daily_bars!
+            prev_row_for_vol = rp.iloc[-2] if (last_td >= today_ymd and len(rp) >= 2) else last
+            prev_vol_td = str(prev_row_for_vol.get("trade_date") or last_td)
+            prev_amt_yi = float(prev_row_for_vol.get("amount") or 0.0) / 1e8
+            prev_turn = float(prev_row_for_vol.get("turnover") or 0.0)
             amt5_avg_yi = float(rp["amount"].tail(5).mean() / 1e8) if "amount" in rp.columns else prev_amt_yi
             ma5 = float((rp["close_raw"].tail(5) * rp["adj_factor"].tail(5)).mean() / cur_af) if len(rp) >= 5 else float(last["close_raw"])
             ma20 = float((rp["close_raw"].tail(20) * rp["adj_factor"].tail(20)).mean() / cur_af) if len(rp) >= 20 else ma5
             vol_proj_str = ""
-            if is_live and live_amt_yi > 0 and prev_amt_yi > 0:
-                proj_yi, mins = estimate_intraday_volume_projection(live_amt_yi)
-                if proj_yi is not None and mins > 0:
+            if is_live and live_amt_yi > 0 and prev_amt_yi > 0.05:
+                proj_yi, mins = estimate_intraday_volume_projection(live_amt_yi, now_dt)
+                if proj_yi is not None and mins >= 240:
+                    vr = live_amt_yi / prev_amt_yi
+                    vr5_s = f"/vs5日均额量比={live_amt_yi / amt5_avg_yi:.2f}x" if amt5_avg_yi > 0.05 else ""
+                    vol_proj_str = f"｜今日已收盘全天量={live_amt_yi:.2f}亿（对比昨全天量比={vr:.2f}x{vr5_s}）"
+                elif proj_yi is not None and mins > 0:
                     vr = proj_yi / prev_amt_yi
-                    vol_proj_str = f"｜今日盘中折算全天量≈{proj_yi:.2f}亿（对比上一交易日全天量比={vr:.2f}x，严禁拿盘中累计额直接当全天量）"
+                    vr5_s = f"/vs5日均额量比={proj_yi / amt5_avg_yi:.2f}x" if amt5_avg_yi > 0.05 else ""
+                    vol_proj_str = f"｜今日盘中折算全天量≈{proj_yi:.2f}亿（对比昨全天量比={vr:.2f}x{vr5_s}，严禁拿盘中累计额直接当全天量）"
 
             # During INTRADAY, compute TODAY's real-time same-industry Main-Board limit-up count so LLM NEVER mistakes T-1 for today!
             if is_live and ind_name != "UNKNOWN":
@@ -803,7 +813,11 @@ def get_stock_xray_context(code: str) -> str:
                 if is_t1_stale
                 else f"【已收盘历史量价与监管异动 ({last_td} · CLOSED)】"
             )
-            amt_day_label = "当日全天成交额" if last_td == today_ymd else f"上一交易日({last_td})全天成交额"
+            amt_day_label = (
+                f"上一交易日({prev_vol_td})全天成交额"
+                if (is_live and last_td >= today_ymd and prev_vol_td < last_td)
+                else ("当日全天成交额" if last_td == today_ymd else f"上一交易日({last_td})全天成交额")
+            )
             streak_label = f"截至{last_td}收盘连板" if is_t1_stale else f"{last_td}收盘连板"
             parts.append(
                 f"{hist_header}申万行业={ind_name}{ind_res_str}｜{streak_label}={int(last['streak_days'])}板｜"
@@ -996,6 +1010,96 @@ def get_action_card_and_auction_context() -> str:
                 f"  下交易日09:25有效竞价区间：{r['open_min_px']}~{r['open_max_px']}元（竞价额 {r['auc_amt_min_yi']}~{r['auc_amt_max_yi']}亿）｜单票上限：{float(r['pos_cap'])*100:.0f}%（{afford_str}）\n"
                 f"  系统纪律备注：{r['action_note']}"
             )
+        # Supplement: Mainline 1-2 board turnover leaders (strictly enforces negative-announcement & RED reg-pressure vetoes!)
+        try:
+            if wh.has_table("limit_up_pool") and wh.has_table("daily_bars"):
+                p_td = wh.query("SELECT * FROM limit_up_pool WHERE trade_date = ?", [td])
+                b_td = wh.query(
+                    "SELECT code, name, board, industry, close_raw, amount, turnover, is_yizi_up, streak_days, mktcap_float_yi FROM daily_bars WHERE trade_date = ? AND board IN ('sh_main', 'sz_main') AND is_st = 0 AND is_limit_up = 1",
+                    [td],
+                )
+                if not p_td.empty and not b_td.empty:
+                    cl_td, _ = cluster_daily_themes(p_td)
+                    m_sup = b_td.merge(
+                        cl_td[["code", "main_theme", "theme_cnt", "role", "first_time"]],
+                        on="code",
+                        how="inner",
+                    )
+                    card_codes = set(sigs["code"].astype(str).tolist())
+                    # Hard veto #1: exclude recent 15-day negative announcements (is_neg_veto=1)
+                    sup_neg_codes: set[str] = set()
+                    if wh.has_table("announcements"):
+                        try:
+                            since_15d = (datetime.strptime(td, "%Y-%m-%d") - timedelta(days=15)).strftime("%Y-%m-%d")
+                            na_sup = wh.query(
+                                "SELECT DISTINCT code FROM announcements WHERE substr(publish_ts, 1, 10) >= ? AND is_neg_veto = 1",
+                                [since_15d],
+                            )
+                            if not na_sup.empty:
+                                sup_neg_codes = {normalize_code(str(x)) for x in na_sup["code"].tolist()}
+                        except Exception:
+                            pass
+                    m_sup["ind_lu"] = m_sup["industry"].map(lambda x: int(ind_lu_map.get(str(x), 0)))
+                    m_sup["_ft_sort"] = m_sup["first_time"].fillna("").astype(str).replace("", "99:99:99")
+                    sup_cand = m_sup[
+                        (~m_sup["code"].isin(card_codes))
+                        & (~m_sup["code"].isin(sup_neg_codes))
+                        & (m_sup["streak_days"].between(1, 2))
+                        & (m_sup["is_yizi_up"] == 0)
+                        & ((m_sup["theme_cnt"] >= 4) | (m_sup["ind_lu"] >= 3))
+                        & (m_sup["role"] != "TAIL_FOLLOWER")
+                    ].sort_values(
+                        ["streak_days", "theme_cnt", "ind_lu", "_ft_sort"],
+                        ascending=[False, False, False, True],
+                    )
+                    if not sup_cand.empty:
+                        # Hard veto #2: exclude RED severe regulatory anomaly candidates before taking top 4
+                        idx_maps_sup: dict[str, pd.Series] = {}
+                        if wh.has_table("index_bars"):
+                            try:
+                                idf_s = wh.query("SELECT trade_date, index_key, close FROM index_bars WHERE trade_date >= '2026-01-01' ORDER BY trade_date")
+                                if not idf_s.empty:
+                                    idx_maps_sup = {k: g.set_index("trade_date")["close"] for k, g in idf_s.groupby("index_key")}
+                            except Exception:
+                                pass
+                        sup_items: list[str] = []
+                        for _, sr in sup_cand.head(12).iterrows():
+                            sc_code = str(sr["code"])
+                            if idx_maps_sup:
+                                try:
+                                    s_bars = wh.query(
+                                        "SELECT * FROM daily_bars WHERE code = ? AND trade_date <= ? ORDER BY trade_date DESC LIMIT 45",
+                                        [sc_code, td],
+                                    )
+                                    if not s_bars.empty:
+                                        s_bars = s_bars.sort_values("trade_date").reset_index(drop=True)
+                                        rp_s = compute_reg_pressure_series(s_bars, idx_maps_sup)
+                                        if not rp_s.empty and str(rp_s["reg_status"].iloc[-1]) == "RED":
+                                            continue
+                                except Exception:
+                                    pass
+                            s_px = float(sr["close_raw"] or 0.0)
+                            s_lot = int(round(s_px * 100.0))
+                            if s_lot > avail_cash_yuan:
+                                s_tag = f"🏷️1手{s_lot}元(⚠️超可用现金{avail_cash_yuan:.0f}元)"
+                            elif s_lot > total_yuan * 0.12:
+                                s_tag = f"🏷️1手{s_lot}元(略超单票上限)"
+                            elif s_lot < 2000:
+                                s_tag = f"🏷️1手{s_lot}元(起买≥{math.ceil(2000 / max(1, s_lot))}手)"
+                            else:
+                                s_tag = f"1手{s_lot}元"
+                            sup_items.append(
+                                f"{sc_code}{sr['name']}({int(sr['streak_days'])}板换手｜{sr['main_theme']}[{int(sr['theme_cnt'])}家]｜收{s_px:.2f}｜{s_tag})"
+                            )
+                            if len(sup_items) >= 4:
+                                break
+                        if sup_items:
+                            parts.append(
+                                f"【🔥 概念主线 1–2 板换手前排补充观察 ({td} · 已排负面公告/RED异动，不因高价潜龙分低而埋没)】"
+                                + "；".join(sup_items)
+                            )
+        except Exception as sup_exc:
+            log.warning("Action card 1-2 board mainline supplement skipped: %s", sup_exc)
     dec = ops.query_df(
         "SELECT * FROM auction_decisions WHERE trade_date = (SELECT MAX(trade_date) FROM auction_decisions WHERE trade_date <= ?)",
         (today,),
@@ -1095,7 +1199,7 @@ def get_reversal_candidates_context(limit: int = 7) -> str:
             "2019–2026年洗净数仓复验 2.5万→5.55万（+121.8%，单笔净均值+1.72%）。非冰点日绝不强行开仓！"
         )
     lines = [f"【轨三（大盘大跌时抄底反弹波段）候选 ({latest_td})】共 {len(revs)} 只（主池≤25元，优质高价票单独标注呈现）："]
-    total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+    total_yuan = get_account_total_yuan(ops)
     for _, r in revs.iterrows():
         n3 = float(r.get("main_net_3d_yi") or 0.0)
         px = float(r["close_raw"] or 0.0)
@@ -1122,10 +1226,18 @@ def get_positions_context(ops: OpsDB | None = None, now: datetime | None = None)
     now = now or datetime.now()
     today = now.strftime("%Y-%m-%d")
     hhmm = now.strftime("%H:%M")
-    in_intraday = (now.weekday() < 5) and ("09:25" <= hhmm <= "15:05")
+    is_trading_day = now.weekday() < 5
+    if is_trading_day and hhmm >= "09:16":
+        try:
+            from src.bot.live_guardian import is_today_a_share_trading_day
+
+            is_trading_day = is_today_a_share_trading_day(now)
+        except Exception:
+            pass
+    in_intraday = is_trading_day and ("09:25" <= hhmm <= "15:35")
 
     cfg_risk = load_settings().get("risk") or {}
-    total_yuan = float(cfg_risk.get("account_total_yuan", 25000))
+    total_yuan = get_account_total_yuan(ops)
     pos = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY entry_date DESC")
     closed_today = ops.query_df(
         "SELECT pos_id, code, name, shares, entry_price, exit_price, pnl_pct FROM positions WHERE status = 'CLOSED' AND exit_date = ? ORDER BY pos_id DESC",
@@ -1214,7 +1326,10 @@ def get_positions_context(ops: OpsDB | None = None, now: datetime | None = None)
                 if proj_yi is not None and mins > 0 and prev_amt_yi > 0:
                     vol_ratio = proj_yi / prev_amt_yi
                 vr_s = f"/量比{vol_ratio:.2f}x" if vol_ratio is not None else ""
-                px_tag = f"实时{hhmm}现价{live_px:.2f}({chg_pct:+.2f}%{vr_s})"
+                if hhmm > "15:00":
+                    px_tag = f"今日收盘快照({hhmm})现价{live_px:.2f}({chg_pct:+.2f}%{vr_s})"
+                else:
+                    px_tag = f"实时{hhmm}现价{live_px:.2f}({chg_pct:+.2f}%{vr_s})"
 
         adv = evaluate_live_position_exit(
             p.to_dict(),
@@ -1892,12 +2007,83 @@ def manage_portfolio_and_watchlist_context(
     alert_type: str = "CUSTOM",
     alert_id: int = 0,
     note: str = "",
+    total_capital_yuan: float = 0.0,
+    available_cash_yuan: float | None = None,
 ) -> str:
-    """Tool: read/write live or simulated positions, real-time intraday price alerts, 60-trade stats, and watchlists."""
+    """Tool: read/write live or simulated positions, real-time intraday price alerts, account capital, 60-trade stats, and watchlists."""
     ops = OpsDB()
     act = (action or "list_positions").strip().lower()
     now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     today = datetime.now().strftime("%Y-%m-%d")
+
+    if act == "set_account_capital":
+        tot = float(total_capital_yuan or 0.0)
+        has_cash_in = available_cash_yuan is not None and float(available_cash_yuan) >= 0.0
+        cash_in = float(available_cash_yuan) if has_cash_in else -1.0
+        if tot <= 0 and price and float(price) >= 1000.0:
+            tot = float(price)
+        old_tot = get_account_total_yuan(ops)
+        open_df = ops.query_df(
+            "SELECT pos_id, code, account_type, track, shares, entry_price, pos_pct FROM positions WHERE status = 'OPEN'"
+        )
+        if tot <= 0 and has_cash_in:
+            # Reconstruct total equity on the EXACT same cost basis as compute_account_cash_summary
+            # so avail_cash_yuan == cash_in with zero unrealized-PnL drift (also supports cash_in == 0 for 满仓!).
+            hold_cost = 0.0
+            if not open_df.empty:
+                for _, r in open_df.iterrows():
+                    if str(r.get("account_type") or r.get("track") or "") == "SIM_SHORT":
+                        continue
+                    sh_i = int(r.get("shares") or 0)
+                    ep_i = float(r.get("entry_price") or 0.0)
+                    if sh_i > 0 and ep_i > 0:
+                        hold_cost += sh_i * ep_i
+                    else:
+                        hold_cost += old_tot * float(r.get("pos_pct") or 0.0)
+            tot = round(cash_in + hold_cost, 2)
+        if tot < 1000.0:
+            return "账户总资产更新失败：请提供有效的 total_capital_yuan（≥1000元）或 available_cash_yuan（≥0元）。"
+        ops.set_setting("account_total_yuan", f"{tot:.2f}")
+        updated_pos = 0
+        if not open_df.empty:
+            for _, r in open_df.iterrows():
+                if str(r.get("account_type") or r.get("track") or "") == "SIM_SHORT":
+                    continue
+                sh_i = int(r.get("shares") or 0)
+                ep_i = float(r.get("entry_price") or 0.0)
+                if sh_i > 0 and ep_i > 0:
+                    new_p = round((sh_i * ep_i) / tot, 4)
+                    ops.execute(
+                        "UPDATE positions SET pos_pct = ?, updated_at = ? WHERE pos_id = ?",
+                        (new_p, now_s, int(r["pos_id"])),
+                    )
+                    updated_pos += 1
+        ci_new = compute_account_cash_summary(ops)
+        # Keep L2 USER_PREF memory consistent: archive stale non-seed asset memories whenever total capital changed materially
+        try:
+            if abs(tot - old_tot) >= 50.0:
+                stale_m = ops.query_df(
+                    "SELECT id, content FROM bot_memory_items WHERE category = 'USER_PREF' AND status = 'active' "
+                    "AND COALESCE(source, '') != 'seed'"
+                )
+                asset_kw_re = re.compile(r"总资产|可用现金|可用资金|账户本金|账户资金")
+                if not stale_m.empty:
+                    for _, mr in stale_m.iterrows():
+                        cnt_txt = str(mr.get("content") or "")
+                        if asset_kw_re.search(cnt_txt) and re.search(r"\d", cnt_txt):
+                            ops.execute(
+                                "UPDATE bot_memory_items SET status = 'archived', updated_at = ? WHERE id = ?",
+                                (now_s, int(mr["id"])),
+                            )
+        except Exception:
+            pass
+        return (
+            f"✅ 已将账户参考总资产由 `{old_tot:.0f}` 元持久化更新为 **`{tot:.0f}` 元**（已同步重算 `{updated_pos}` 只实盘持仓仓位占比）。\n"
+            f"- 最新统一口径：长线底仓已用 `{ci_new['long_yuan']:.0f}` 元（`{ci_new['long_pct']*100:.1f}%`）｜"
+            f"实盘短线已用 `{ci_new['short_yuan']:.0f}` 元（`{ci_new['short_pct']*100:.1f}%`）｜"
+            f"估算可用现金 `{ci_new['avail_cash_yuan']:.0f}` 元（`{ci_new['cash_pct']*100:.1f}%`）｜"
+            f"当前情绪 `{ci_new['regime_state']}` 短线总上限 `{ci_new['regime_short_cap_yuan']:.0f}` 元（剩余可新开 `{ci_new['remaining_short_budget_yuan']:.0f}` 元）。"
+        )
 
     if act == "sim_stats":
         return get_sim_trading_stats_context()
@@ -2074,7 +2260,7 @@ def manage_portfolio_and_watchlist_context(
             c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
             return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）{c_str}。"
         rem_sh = cur_sh - sell_sh
-        total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+        total_yuan = get_account_total_yuan(ops)
         old_pct = float(row.get("pos_pct") or 0.10)
         new_pct = round((rem_sh * entry_px) / total_yuan, 4) if (total_yuan > 0 and entry_px > 0) else round(old_pct * (rem_sh / cur_sh), 4)
         diluted_cost = round((entry_px * cur_sh - float(price) * sell_sh) / rem_sh, 3) if rem_sh > 0 else entry_px
@@ -2091,13 +2277,50 @@ def manage_portfolio_and_watchlist_context(
                 note or "分批减仓兑现", note or "", round(pnl_pct, 2), now_s,
             ),
         )
+        old_rnote = str(row.get("review_note") or "").strip()
+        old_rnote = re.sub(r"^(?:【[^】]*已减仓[^】]*当前剩余\d+股】\s*)+", "", old_rnote).strip()
+        reduce_stamp = f"【{today} 已减仓{sell_sh}股@{price:.2f}，当前剩余{rem_sh}股】"
+        updated_rnote = f"{reduce_stamp} {old_rnote}".strip()[:600]
         ops.execute(
-            "UPDATE positions SET shares = ?, pos_pct = ?, updated_at = ? WHERE pos_id = ?",
-            (rem_sh, new_pct, now_s, pid),
+            "UPDATE positions SET shares = ?, pos_pct = ?, review_note = ?, updated_at = ? WHERE pos_id = ?",
+            (rem_sh, new_pct, updated_rnote, now_s, pid),
+        )
+        # Auto-sync share count text on remaining ACTIVE price_alerts for this stock so old alerts never quote stale share counts!
+        synced_alerts: list[str] = []
+        active_alerts_list: list[str] = []
+        try:
+            al_df = ops.query_df(
+                "SELECT alert_id, trigger_px, direction, alert_type, action_text FROM price_alerts WHERE code = ? AND status = 'ACTIVE' ORDER BY alert_id ASC",
+                (c,),
+            )
+            if not al_df.empty:
+                # Match standalone '500股'/'1500股'/'1,500股' without corrupting larger numbers like '1500股' when cur_sh=500
+                old_sh_re = re.compile(rf"(?:全部|剩余|合计)?\s*(?<![\d,])(?:{cur_sh}|{cur_sh:,})\s*股")
+                for _, alr in al_df.iterrows():
+                    aid_i = int(alr["alert_id"])
+                    atxt = str(alr.get("action_text") or "")
+                    sym = "≥" if str(alr.get("direction") or "").upper() == "GTE" else "≤"
+                    if old_sh_re.search(atxt):
+                        new_atxt = old_sh_re.sub(f"剩余{rem_sh}股", atxt)
+                        ops.execute(
+                            "UPDATE price_alerts SET action_text = ? WHERE alert_id = ?",
+                            (new_atxt, aid_i),
+                        )
+                        synced_alerts.append(f"#{aid_i}({sym}{float(alr['trigger_px']):.2f})")
+                        atxt = new_atxt
+                    active_alerts_list.append(f"#{aid_i} {sym}{float(alr['trigger_px']):.2f}({alr['alert_type']}): {atxt[:40]}")
+        except Exception as exc:
+            log.warning("Auto-sync alerts on reduce_position failed for %s: %s", c, exc)
+        al_sync_note = f"\n- 🔄 已自动同步旧提醒股数为剩余 `{rem_sh}` 股：{', '.join(synced_alerts)}" if synced_alerts else ""
+        al_list_note = (
+            f"\n- 🔔 该股当前仍在生效的提醒（请核对是否需调整价位）：{' ｜ '.join(active_alerts_list)}"
+            if active_alerts_list
+            else ""
         )
         return (
             f"✅ 已记录部分减仓：`{c} {nm}` 卖出 **`{sell_sh}` 股** @ `{price:.2f}`（原成本 `{entry_px:.2f}`｜该笔盈亏 **`{pnl_pct:+.2f}%`**）。\n"
             f"- 剩余持仓：`{rem_sh}` 股（估算仓位 `{new_pct*100:.1f}%`）｜**双口径成本参考**：原买入价 `{entry_px:.2f}` 元 / 理论摊薄成本(含已实现盈亏) **`{diluted_cost:.3f}` 元**（若券商显示摊薄成本有差异，可用 `update_position` 同步券商口径，修改旧提醒请用 `update_price_alert` 原子更新）。"
+            f"{al_sync_note}{al_list_note}"
         )
 
     if act == "add_watchlist":
@@ -2118,7 +2341,7 @@ def manage_portfolio_and_watchlist_context(
         acc = (account_type or "").strip() or (
             "LONG_CORE" if tr == "LONG_CORE" else ("LIVE_SHORT" if tr in ("TRACK1_RELAY", "SHORT_SWING", "TRACK4_SECOND_WAVE", "TRACK2_CAPACITY") else "SIM_SHORT")
         )
-        total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+        total_yuan = get_account_total_yuan(ops)
         if pos_pct and float(pos_pct) > 0:
             raw_pct = float(pos_pct)
             norm_pct = raw_pct / 100.0 if raw_pct > 1.0 else raw_pct
@@ -2170,7 +2393,7 @@ def manage_portfolio_and_watchlist_context(
         new_px = float(price) if price and float(price) > 0 else float(row["entry_price"])
         new_sh = int(shares) if shares and int(shares) > 0 else int(row.get("shares") or 0)
         raw_pct = float(pos_pct) if pos_pct and float(pos_pct) > 0 else 0.0
-        total_yuan = float((load_settings().get("risk") or {}).get("account_total_yuan", 25000))
+        total_yuan = get_account_total_yuan(ops)
         if raw_pct > 0:
             new_pct = raw_pct / 100.0 if raw_pct > 1.0 else raw_pct
         elif new_sh > 0 and new_px > 0 and total_yuan > 0 and (
@@ -2421,7 +2644,7 @@ def screen_full_market_stocks_context(
     max_pct: float | None = None,
     min_float_yi: float = 15.0,
     max_float_yi: float = 500.0,
-    max_one_lot_yuan: float = 5000.0,
+    max_one_lot_yuan: float = 0.0,
     min_ind_lu: int = 0,
     max_gain60_pct: float | None = None,
     max_gain20_pct: float | None = None,
@@ -2467,39 +2690,60 @@ def screen_full_market_stocks_context(
     if res.get("error"):
         return f"全市场选股暂时失败：{res['error']}"
     mode_cn = {
-        "intraday_breakout": "主线强共振低中位可买启动(默认剔除已封死涨停)",
+        "intraday_breakout": "主线强共振启动（不因资金/额度拦截，已封涨停单独分区展示）",
         "oversold_rebound": "盈利股低位超跌真缩量企稳反抽",
         "custom": "自定义多维全市场筛选",
     }.get(res.get("mode", ""), res.get("mode", ""))
     lu_ex = int(res.get("sealed_lu_excluded") or 0)
-    lu_note = f"（已排除 {lu_ex} 只已封死涨停防不可买入，已按单行业≤3只均衡分散）" if lu_ex > 0 else ""
+    lu_note = f"（另有 {lu_ex} 只已封死涨停股，前排已在下方单独列出不隐藏；已按单行业≤3只均衡分散）" if lu_ex > 0 else ""
+    total_yuan = get_account_total_yuan()
+    single_cap_ref = total_yuan * 0.12
     lines = [
         f"【全市场沪深主板(60/00)动态选股｜模式：{mode_cn}】",
         f"【数据时效头】as_of={res.get('as_of')}｜session_status={session_status}｜phase={phase_cn}",
-        f"全主板扫描 `{res['total_scanned']}` 只（已剔除300/688/北交所/ST及近15日负面公告股）→ 命中 **`{res['matched']}`** 只{lu_note}，精选展示前 {len(res['items'])} 只：",
+        f"全主板扫描 `{res['total_scanned']}` 只（已剔除300/688/北交所/ST及近15日负面公告股；默认不因资金/额度过滤）→ 可买启动命中 **`{res['matched']}`** 只{lu_note}，展示前 {len(res['items'])} 只：",
     ]
     if not res["items"]:
-        lines.append("⚪ 当前条件下全主板命中 0 只，可放宽涨跌幅/行业涨停共振/流通市值条件重试。")
-        return "\n".join(lines)
+        lines.append("⚪ 当前条件下全主板未封板启动命中 0 只，可放宽涨跌幅/行业涨停共振/流通市值条件重试。")
     for idx, x in enumerate(res["items"], 1):
-        lu_tag = "🔥涨停" if x["is_lu"] == 1 else f"{x['pct']:+.2f}%"
-        vr_s = f"｜5日量比`{x['vol_ratio_5d']:.2f}`" if x.get("vol_ratio_5d") is not None else ""
+        lu_tag = "🔥涨停(⚠️已封板难买进)" if x["is_lu"] == 1 else f"{x['pct']:+.2f}%"
+        vr_parts: list[str] = []
+        if x.get("vol_ratio_1d") is not None:
+            vr_parts.append(f"vs昨`{x['vol_ratio_1d']:.2f}x`")
+        if x.get("vol_ratio_5d") is not None:
+            vr_parts.append(f"vs5日`{x['vol_ratio_5d']:.2f}x`")
+        vr_s = f"｜量比({'/'.join(vr_parts)})" if vr_parts else ""
+        if x.get("is_pre_open_auction"):
+            amt_s = f"竞价`{x.get('raw_amt_yi', x['amt_yi']):.2f}亿`(折算全天`{x['amt_yi']:.2f}亿`)｜折算换手 `{x['turn_pct']:.1f}%`"
+        elif x.get("is_intraday_proj"):
+            amt_s = f"累计`{x.get('raw_amt_yi', x['amt_yi']):.2f}亿`(折算全天`{x['amt_yi']:.2f}亿`)｜折算换手 `{x['turn_pct']:.1f}%`"
+        else:
+            amt_s = f"全天成交 `{x['amt_yi']:.2f}亿`｜换手 `{x['turn_pct']:.1f}%`"
         lu10_s = f"｜10日涨停`{x['lu_10d']}`次" if int(x.get("lu_10d") or 0) > 0 else ""
         cyq_s = f"｜获利盘`{x['profit_ratio_pct']:.0f}%`" if x.get("profit_ratio_pct") is not None else ""
         lot_y = int(x["one_lot_yuan"])
         fee_tag = ""
-        if 0 < lot_y < 2000:
+        if lot_y > single_cap_ref and single_cap_ref > 0:
+            fee_tag = f" 🏷️高价标的(1手>{single_cap_ref:.0f}元单票建议上限，仅标注不拦截)"
+        elif 0 < lot_y < 2000:
             min_l = math.ceil(2000 / lot_y)
-            max_l = int(3000 // lot_y)
+            max_l = int(single_cap_ref // lot_y)
             if min_l > max_l:
-                fee_tag = f" ⚠️佣金-上限死区(1手<{2000}元,{min_l}手超单票上限)"
+                fee_tag = f" ⚠️佣金-上限死区(1手<2000元,{min_l}手={min_l*lot_y}元超单票上限{single_cap_ref:.0f}元)"
             else:
                 fee_tag = f" (起买≥{min_l}手摊薄5元佣金)"
         lines.append(
             f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']} · 同行业主板涨停`{x['ind_lu_cnt']}`家｜流通`{x['float_yi']:.0f}亿`｜1手约`{lot_y}元`{fee_tag}）\n"
-            f"   盘口与位置：现价 `{x['price']:.2f}`（{lu_tag}）｜成交 `{x['amt_yi']:.2f}亿`｜换手 `{x['turn_pct']:.1f}%`{vr_s}｜MA20 `{x['ma20']:.2f}`｜60日 `{x['gain60_pct']:+.1f}%`｜RPS120 `{x['rps_120']:.0f}`{lu10_s}{cyq_s}"
+            f"   盘口与位置：现价 `{x['price']:.2f}`（{lu_tag}）｜{amt_s}{vr_s}｜MA20 `{x['ma20']:.2f}`｜60日 `{x['gain60_pct']:+.1f}%`｜RPS120 `{x['rps_120']:.0f}`{lu10_s}{cyq_s}"
         )
-    lines.append("💡 *提示：本工具突破固定小池子限制、直接全主板扫描；对看中的前 1~2 只请再调 `get_stock_xray` + `get_capital_flow_and_lhb` 做最终排雷与买点确认。*")
+    sealed_leaders = res.get("sealed_lu_leaders") or []
+    if sealed_leaders:
+        sl_str = "；".join(
+            f"`{s['code']}`{s['name']}({s['industry']}{s['ind_lu_cnt']}家｜{s['price']:.2f} {s['pct']:+.1f}%｜1手{s['one_lot_yuan']}元｜⚠️已封涨停难买进)"
+            for s in sealed_leaders
+        )
+        lines.append(f"\n【🔥 主线已封涨停前排（仅展示提醒，不隐藏）】{sl_str}")
+    lines.append("💡 *提示：本工具突破固定小池子限制、直接全主板扫描且不因资金/一字板隐藏候选；对看中的前 1~2 只请再调 `get_stock_xray` + `get_capital_flow_and_lhb` 做最终排雷与买点确认。*")
     return "\n".join(lines)
 
 
@@ -2628,7 +2872,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_portfolio_and_watchlist",
-            "description": "查询或记录用户的实盘/模拟盘持仓（含开仓/修改轨道仓位股数/删除错记/平仓、实时持仓操作简报 holdings_brief、双轨资金池独立核算）、管理真实的盘中自动飞书价格提醒（add_price_alert / list_price_alerts / delete_price_alert，开盘 09:25–10:00 与尾盘 14:35–14:58 每 30 秒、盘中每 90 秒自动扫描触价即推飞书卡片）、查询60笔模拟盘统计及自选池。修改已有持仓请用 update_position；纯增删改完成后直接简洁确认即可。",
+            "description": "查询或记录用户的实盘/模拟盘持仓（含开仓 open_position / 修改 update_position / 部分减仓 reduce_position / 删除 delete_position / 平仓 close_position / 更新总资产与可用现金 set_account_capital / 实时持仓简报 holdings_brief）、管理真实的盘中自动飞书价格提醒（add_price_alert / update_price_alert / list_price_alerts / delete_price_alert，开盘 09:25–10:00 与尾盘 14:35–14:58 每 30 秒、盘中每 90 秒自动扫描触价即推飞书卡片）、查询60笔模拟盘统计及自选池。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2650,6 +2894,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "update_price_alert",
                             "list_price_alerts",
                             "delete_price_alert",
+                            "set_account_capital",
                         ],
                     },
                     "stock": {"type": "string", "description": "股票代码或简称（写操作必填）"},
@@ -2657,13 +2902,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "track": {"type": "string", "description": "持仓轨道：TRACK1_SIM / TRACK1_RELAY(连板接力) / SHORT_SWING(非连板短线波段/试错) / TRACK4_SECOND_WAVE(轨四妖股二波) / TRACK5_QUIET_TREND(轨五低波强趋势波段) / TRACK3_REVERSAL / LONG_CORE；update_position 不修改可留空"},
                     "account_type": {"type": "string", "description": "账户类型：SIM_SHORT / LIVE_SHORT / LONG_CORE；update_position 不修改可留空"},
                     "price": {"type": "number", "description": "买入或卖出成交价"},
-                    "shares": {"type": "integer", "description": "买入股数"},
+                    "shares": {"type": "integer", "description": "股数（open_position/update_position 为持有股数，reduce_position 为本次卖出股数）"},
                     "pos_pct": {"type": "number", "description": "仓位占比(0-1)，如 0.44 表示 44%；update_position 不修改可留空"},
+                    "total_capital_yuan": {"type": "number", "description": "set_account_capital 时使用：用户最新的账户总资产(元)，如转出资金后为 21535"},
+                    "available_cash_yuan": {"type": "number", "description": "set_account_capital 时使用：若用户只告知最新可用现金(元，如 5747)，系统自动加上实盘持仓市值反算最新总资产"},
                     "target_buy_px": {"type": "number", "description": "可选，加自选时设置的目标低吸提醒价（元）"},
                     "trigger_px": {"type": "number", "description": "设置盘中自动提醒时的触发价（元）"},
                     "direction": {"type": "string", "enum": ["LTE", "GTE"], "description": "触发方向：LTE(跌破/<=，用于止损或低吸) 或 GTE(突破/>=，用于止盈或突破)"},
                     "alert_type": {"type": "string", "enum": ["STOP_LOSS", "TAKE_PROFIT", "REDUCE", "BUY_DIP", "BREAKOUT", "CUSTOM"], "description": "提醒类型"},
-                    "alert_id": {"type": "integer", "description": "删除价格提醒时的 alert_id 编号"},
+                    "alert_id": {"type": "integer", "description": "修改(update_price_alert)或删除(delete_price_alert)价格提醒时的 alert_id 编号"},
                     "note": {"type": "string", "description": "备注、买卖/复盘理由，或触价时推送的提醒操作指令"},
                 },
                 "required": ["action"],
@@ -2734,7 +2981,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "max_pct": {"type": "number", "description": "最高当日涨跌幅(%)"},
                     "min_float_yi": {"type": "number", "description": "最小流通市值(亿元)，默认 15"},
                     "max_float_yi": {"type": "number", "description": "最大流通市值(亿元)，默认 500"},
-                    "max_one_lot_yuan": {"type": "number", "description": "1手最高金额(元)，默认 5000"},
+                    "max_one_lot_yuan": {"type": "number", "description": "可选1手最高金额(元)，默认 0 表示不因资金拦截、一律展示并仅作风险标注"},
                     "min_ind_lu": {"type": "integer", "description": "最低同行业当日主板涨停家数（强共振可设 3）"},
                     "max_gain60_pct": {"type": "number", "description": "最高近60日涨幅(%)，防高位透支"},
                     "max_gain20_pct": {"type": "number", "description": "最高近20日涨幅(%)，防短期暴涨高位股"},
@@ -2811,6 +3058,8 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
                 alert_type=str(args.get("alert_type") or ""),
                 alert_id=int(args.get("alert_id") or 0),
                 note=str(args.get("note") or ""),
+                total_capital_yuan=float(args.get("total_capital_yuan") or 0.0),
+                available_cash_yuan=float(args["available_cash_yuan"]) if args.get("available_cash_yuan") is not None else None,
             )
         elif name == "get_second_wave_pool":
             res = get_second_wave_pool_context(bool(args.get("auto_discover", True)))
@@ -2841,7 +3090,7 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
                 max_pct=float(args["max_pct"]) if args.get("max_pct") is not None else None,
                 min_float_yi=float(args["min_float_yi"]) if args.get("min_float_yi") is not None else 15.0,
                 max_float_yi=float(args["max_float_yi"]) if args.get("max_float_yi") is not None else 500.0,
-                max_one_lot_yuan=float(args["max_one_lot_yuan"]) if args.get("max_one_lot_yuan") is not None else 5000.0,
+                max_one_lot_yuan=float(args["max_one_lot_yuan"]) if args.get("max_one_lot_yuan") is not None else 0.0,
                 min_ind_lu=int(args["min_ind_lu"]) if args.get("min_ind_lu") is not None else 0,
                 max_gain60_pct=float(args["max_gain60_pct"]) if args.get("max_gain60_pct") is not None else None,
                 max_gain20_pct=float(args["max_gain20_pct"]) if args.get("max_gain20_pct") is not None else None,

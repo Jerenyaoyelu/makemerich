@@ -25,31 +25,38 @@ def run_pre_market(next_trade_date: str | None = None) -> dict:
     run_id = f"pre_mkt_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    last_sig_row = ops.query_df("SELECT MAX(trade_date) AS d FROM daily_signals")
-    prev_td = str(last_sig_row["d"].iloc[0]) if not last_sig_row.empty and last_sig_row["d"].iloc[0] else None
     target_td = next_trade_date or datetime.now().strftime("%Y-%m-%d")
+    # Derive prev_td from regime_history (< target_td) first so S0_MELTDOWN (0 daily_signals on T-1) NEVER resurrects T-2 signals!
+    last_reg_row = ops.query_df("SELECT MAX(trade_date) AS d FROM regime_history WHERE trade_date < ?", (target_td,))
+    prev_td = str(last_reg_row["d"].iloc[0]) if not last_reg_row.empty and last_reg_row["d"].iloc[0] else None
+    if not prev_td:
+        last_sig_row = ops.query_df("SELECT MAX(trade_date) AS d FROM daily_signals WHERE trade_date < ?", (target_td,))
+        prev_td = str(last_sig_row["d"].iloc[0]) if not last_sig_row.empty and last_sig_row["d"].iloc[0] else None
 
     if not prev_td:
-        log.warning("No daily_signals found to freeze watchlist.")
+        log.warning("No prior regime_history/daily_signals found to freeze watchlist.")
         return {"trade_date": target_td, "watchlist": 0}
 
     sigs = ops.query_df("SELECT * FROM daily_signals WHERE trade_date = ? AND neg_flag = 0", (prev_td,))
     pos = ops.query_df("SELECT code, name, track FROM positions WHERE status = 'OPEN'")
 
-    # Re-check overnight negative announcements for candidates + user's watchlist
+    # Re-check overnight negative announcements for candidates + user's watchlist (gracefully degrade on transient API blip)
     wl_user = ops.list_watchlist()
     scan_codes = list(set((sigs["code"].tolist() if not sigs.empty else []) + (wl_user["code"].astype(str).tolist() if not wl_user.empty else [])))
     if scan_codes:
-        ann = fetch_announcements_for_codes(scan_codes, workers=4, page_size=10)
-        if not ann.empty:
-            fresh_neg = ann[(ann["publish_ts"].str[:10] >= prev_td) & (ann["is_neg_veto"] == 1)]["code"].unique()
-            for c in fresh_neg:
-                ops.execute(
-                    "UPDATE daily_signals SET neg_flag = 1, action_note = '🚨 早盘前补漏负面公告否决 | ' || action_note WHERE trade_date = ? AND code = ? AND neg_flag = 0",
-                    (prev_td, c),
-                )
-            if not sigs.empty:
-                sigs = sigs[~sigs["code"].isin(fresh_neg)].copy()
+        try:
+            ann = fetch_announcements_for_codes(scan_codes, workers=4, page_size=10)
+            if not ann.empty:
+                fresh_neg = ann[(ann["publish_ts"].str[:10] >= prev_td) & (ann["is_neg_veto"] == 1)]["code"].unique()
+                for c in fresh_neg:
+                    ops.execute(
+                        "UPDATE daily_signals SET neg_flag = 1, action_note = '🚨 早盘前补漏负面公告否决 | ' || action_note WHERE trade_date = ? AND code = ? AND neg_flag = 0",
+                        (prev_td, c),
+                    )
+                if not sigs.empty:
+                    sigs = sigs[~sigs["code"].isin(fresh_neg)].copy()
+        except Exception as ann_exc:
+            log.warning("Pre-market overnight announcement sweep degraded (%s); continuing watchlist freeze", ann_exc)
 
     # Load prev_amount & is_yizi from daily_bars
     bars = wh.query("SELECT code, close_raw, amount, is_yizi_up FROM daily_bars WHERE trade_date = ?", [prev_td]) if wh.has_table("daily_bars") else pd.DataFrame()
@@ -164,13 +171,17 @@ def run_pre_market(next_trade_date: str | None = None) -> dict:
     ops.execute("DELETE FROM watchlist_0925 WHERE trade_date = ?", (target_td,))
     if not wl_df.empty:
         ops.upsert_df("watchlist_0925", wl_df)
+    try:
+        ops.set_setting(f"pre_market_sig_date:{target_td}", prev_td)
+    except Exception:
+        pass
 
     ops.execute(
         "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",
-        (run_id, "pre_market", target_td, started, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "OK", 0, len(wl_df), f"frozen {len(wl_df)} watchlist codes"),
+        (run_id, "pre_market", target_td, started, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "OK", 0, len(wl_df), f"frozen {len(wl_df)} watchlist codes (sig_date={prev_td})"),
     )
-    log.info("Pre-market %s froze %d stocks into watchlist_0925", target_td, len(wl_df))
-    return {"trade_date": target_td, "watchlist": len(wl_df)}
+    log.info("Pre-market %s froze %d stocks into watchlist_0925 (from daily_signals %s)", target_td, len(wl_df), prev_td)
+    return {"trade_date": target_td, "watchlist": len(wl_df), "sig_date": prev_td}
 
 
 def main() -> None:

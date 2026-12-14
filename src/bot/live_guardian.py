@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import math
 import threading
 import time
 from typing import Any
@@ -27,6 +28,7 @@ _SENT_ALERTS: set[tuple[str, str, str]] = set()
 _RAN_SLOTS: set[tuple[str, str]] = set()
 _SLOT_FAIL_COUNTS: dict[tuple[str, str], int] = {}
 _SLOT_LAST_FAIL_TS: dict[tuple[str, str], float] = {}
+_SLOT_LOCK_LOG_TS: dict[tuple[str, str], float] = {}
 _TRADING_DAY_CACHE: tuple[str, float, bool] = ("", 0.0, False)
 
 # Empirical A-share U-shaped intraday cumulative turnover profile (elapsed trading minutes -> cumulative fraction)
@@ -54,6 +56,10 @@ def is_today_a_share_trading_day(now: datetime | None = None) -> bool:
     now = now or datetime.now()
     if now.weekday() >= 5:
         return False
+    # Live sh000001 only reports TODAY's date; for historical/replay dates (e.g. unit tests),
+    # fall back to weekday check instead of falsely flagging past trading days as holidays.
+    if now.date() != datetime.now().date():
+        return True
     today_ymd = now.strftime("%Y%m%d")
     hhmm = now.strftime("%H:%M")
     if hhmm < "09:16":
@@ -150,11 +156,27 @@ def estimate_intraday_volume_projection(cur_amt_yi: float, now: datetime | None 
     return round(cur_amt_yi / frac, 2), elapsed_int
 
 
+def get_account_total_yuan(ops: OpsDB | None = None) -> float:
+    """Single source of truth for real-account total equity (supports live deposit/withdrawal overrides in ops.db!)."""
+    cfg_risk = load_settings().get("risk") or {}
+    default_yuan = float(cfg_risk.get("account_total_yuan", 25000))
+    try:
+        db = ops or OpsDB()
+        raw = str(db.get_setting("account_total_yuan", "") or "").strip()
+        if raw:
+            val = float(raw)
+            if val >= 1000.0:
+                return val
+    except Exception:
+        pass
+    return default_yuan
+
+
 def compute_account_cash_summary(ops: OpsDB | None = None) -> dict[str, Any]:
     """Single source of truth for real-account cash & in-flight short-budget accounting (strictly excludes SIM_SHORT!)."""
     ops = ops or OpsDB()
     cfg_risk = load_settings().get("risk") or {}
-    total_yuan = float(cfg_risk.get("account_total_yuan", 25000))
+    total_yuan = get_account_total_yuan(ops)
     open_df = ops.query_df("SELECT track, account_type, shares, entry_price, pos_pct FROM positions WHERE status = 'OPEN'")
     long_yuan = 0.0
     short_yuan = 0.0
@@ -283,9 +305,28 @@ def build_holdings_brief_markdown(
         pullback_from_hi = ((last_px / high_px) - 1.0) * 100.0 if high_px > 0 and last_px < high_px else 0.0
 
         # Volume analysis (U-shaped intraday curve vs strict prior-day FULL turnover)
-        proj_yi, mins = estimate_intraday_volume_projection(cur_amt_yi, now)
+        hhmm_brief = now.strftime("%H:%M")
+        is_trading_day = (now.weekday() < 5) and (
+            hhmm_brief < "09:16" or is_today_a_share_trading_day(now)
+        )
+        is_pre_auction = (not is_trading_day) or (hhmm_brief < "09:15")
+        is_auction_matching = is_trading_day and ("09:15" <= hhmm_brief < "09:25")
+        is_auction_settled = is_trading_day and ("09:25" <= hhmm_brief < "09:30")
+        proj_yi, mins = (
+            estimate_intraday_volume_projection(cur_amt_yi, now)
+            if is_trading_day
+            else (None, 0)
+        )
         live_vr: float | None = None
-        if stage == "OPEN_AUCTION" or mins == 0:
+        if not is_trading_day:
+            vol_str = f"上一收盘成交 `{cur_amt_yi:.2f}亿`（休市日，显示上一交易日收盘数据）"
+        elif is_pre_auction and stage != "OPEN_AUCTION":
+            # Before 09:15 call auction starts, live quote returns prior trading day's FULL turnover — NEVER call it today's auction!
+            vol_str = f"上一收盘成交 `{cur_amt_yi:.2f}亿`（今日集合竞价尚未开始，非今日竞价额）"
+        elif is_auction_matching:
+            # 09:15-09:24 pre-match call auction has no settled turnover yet
+            vol_str = f"集合竞价撮合中（09:25 定盘前尚无成交额｜昨全天 `{prev_amt_yi:.2f}亿`）"
+        elif is_auction_settled or (stage == "OPEN_AUCTION" and hhmm_brief < "09:30") or (mins == 0 and hhmm_brief >= "09:25"):
             auc_ratio_pct = (cur_amt_yi / prev_amt_yi * 100.0) if prev_amt_yi > 0 else 0.0
             vol_str = f"竞价额 `{cur_amt_yi:.2f}亿`（昨全天 `{prev_amt_yi:.2f}亿`，占比 `{auc_ratio_pct:.1f}%`）"
         elif mins >= 240 and prev_amt_yi > 0:
@@ -365,9 +406,14 @@ def build_holdings_brief_markdown(
         ma_str = f"MA5 `{ma5:.2f}`" + (f" / MA20 `{ma20:.2f}`" if ma20 else "") if ma5 else "-"
         sh_str = f"{shares}股 / " if shares > 0 else ""
 
+        px_day_lbl = (
+            "上一收盘"
+            if ((not is_trading_day) or (is_pre_auction and stage != "OPEN_AUCTION") or is_auction_matching)
+            else "今日"
+        )
         lines.append(
             f"\n### `{c}` {nm}（{acc} · {sh_str}{pos_pct*100:.0f}%）\n"
-            f"- **盘口**：现价 **`{last_px:.2f}`**（今日 `{chg_pct:+.2f}%`｜开 `{open_px:.2f}`｜昨收 `{pre_c:.2f}`｜成本 `{entry_px:.2f}` 浮盈 **`{pnl_pct:+.2f}%`**）{pb_str}\n"
+            f"- **盘口**：现价 **`{last_px:.2f}`**（{px_day_lbl} `{chg_pct:+.2f}%`｜开 `{open_px:.2f}`｜昨收 `{pre_c:.2f}`｜成本 `{entry_px:.2f}` 浮盈 **`{pnl_pct:+.2f}%`**）{pb_str}\n"
             f"- **量价与均线**：{vol_str} ｜ {ma_str}{vwap_str}\n"
             f"- **今日操作建议**：{cue}"
         )
@@ -433,9 +479,10 @@ def build_intraday_breakout_radar_markdown(
     ops: OpsDB | None = None,
     now: datetime | None = None,
     limit: int = 5,
+    stage: str = "CONFIRM_1005",
 ) -> tuple[str, str, str] | None:
-    """10:05 Proactive Intraday Mainline Breakout Radar (breaks yesterday-only Action Card blind spot!).
-    Scans 3,100+ Main-Board stocks live after opening chaos settles, checks 09:25 GO承接, and anchors to remaining short budget.
+    """Proactive Intraday Mainline Breakout Radar (09:40 early sector ignition + 10:05 confirmation).
+    Scans 3,100+ Main-Board stocks live without hiding high-price or sealed limit-up leaders (tags risks transparently!).
     """
     from src.bot.quant_tools import (
         _compute_snapshot_breadth_and_industries,
@@ -509,29 +556,33 @@ def build_intraday_breakout_radar_markdown(
         if go_lines:
             lines.append("- **09:25 GO 盘中承接复核**：" + " ｜ ".join(go_lines))
 
-    # 2. Full-market live actionable Main-Board breakout scan (excludes sealed limit-ups, requires ind_lu >= 3)
+    # 2. Full-market live Main-Board breakout scan (no capital hard-filtering; sealed limit-up leaders shown in separate block!)
+    eff_min_ind_lu = 2 if stage == "EARLY_0940" else 3
     res = screen_full_market_mainboard(
         mode="intraday_breakout",
-        min_ind_lu=3,
-        max_one_lot_yuan=5000.0,
+        min_ind_lu=eff_min_ind_lu,
+        max_one_lot_yuan=0.0,
         exclude_limit_up=True,
         live_snap=snap,
         snap_as_of=snap_as_of,
         limit=int(limit),
+        now=now,
     )
     items = res.get("items") or []
+    sealed_leaders = res.get("sealed_lu_leaders") or []
     is_meltdown = "退潮" in str(stats.get("intraday_sentiment") or "")
     lines.append("\n---")
     if is_meltdown:
         lines.append("🛑 **当前轨B处于盘中退潮/分歧偏弱期，按纪律仅观察不追高！**")
     elif not items:
-        lines.append("⚪ **全主板主线强共振（同行业主板涨停≥3家）未封板启动股当前命中 `0` 只**，继续空等不硬买杂毛。")
+        lines.append(f"⚪ **全主板主线共振（同行业主板涨停≥{eff_min_ind_lu}家）未封板启动股当前命中 `0` 只**，继续空等不硬买杂毛。")
     else:
         # Enrich top candidates with live VWAP via Tencent so we flag any stock already below intraday VWAP!
         cand_codes = [x["code"] for x in items]
         cq = fetch_auction_batch(cand_codes)
         cmap = cq.set_index("code").to_dict("index") if (not cq.empty and "code" in cq.columns) else {}
-        lines.append(f"**🌐 全主板主线可买启动雷达（同行业主板涨停≥3家｜已剔除封死板/双创/负面公告，命中 `{res['matched']}` 只，精选前 `{len(items)}` 只）**：")
+        single_cap = ci["total_yuan"] * 0.12
+        lines.append(f"**🌐 全主板主线可买启动雷达（同行业主板涨停≥{eff_min_ind_lu}家｜不因资金拦截、仅标风险，命中 `{res['matched']}` 只，精选前 `{len(items)}` 只）**：")
         for idx, x in enumerate(items, 1):
             c_q = cmap.get(x["code"], {})
             vw = float(c_q.get("vwap") or 0.0)
@@ -539,29 +590,53 @@ def build_intraday_breakout_radar_markdown(
             if vw > 0:
                 vw_tag = "｜✅站上均线" if x["price"] >= vw else f"｜⚠️破均线({vw:.2f})"
             cyq_s = f"｜获利盘`{x['profit_ratio_pct']:.0f}%`" if x.get("profit_ratio_pct") is not None else ""
+            vr1_s = f"｜vs昨量比`{x['vol_ratio_1d']:.2f}x`" if x.get("vol_ratio_1d") is not None else ""
+            lot_y = int(x["one_lot_yuan"])
+            lot_warn = ""
+            if lot_y > single_cap and single_cap > 0:
+                lot_warn = "🏷️高价标的单手超上限"
+            elif 0 < lot_y < 2000:
+                min_l = math.ceil(2000 / lot_y)
+                max_l = int(single_cap // lot_y)
+                lot_warn = "⚠️佣金-上限死区" if min_l > max_l else f"(起买≥{min_l}手)"
             lines.append(
-                f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']}·主板涨停`{x['ind_lu_cnt']}`家｜1手`{x['one_lot_yuan']}元`）\n"
-                f"   现价 `{x['price']:.2f}`(`{x['pct']:+.2f}%`){vw_tag}｜换手`{x['turn_pct']:.1f}%`｜60日`{x['gain60_pct']:+.1f}%`{cyq_s}"
+                f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']}·主板涨停`{x['ind_lu_cnt']}`家｜1手`{lot_y}元`{(' ' + lot_warn) if lot_warn else ''}）\n"
+                f"   现价 `{x['price']:.2f}`(`{x['pct']:+.2f}%`){vw_tag}｜折算换手`{x['turn_pct']:.1f}%`{vr1_s}｜60日`{x['gain60_pct']:+.1f}%`{cyq_s}"
             )
         lines.append("*💡 看中某只请在群里直接回复 `分析 代码` 做最终筹码/资金/空头质询排雷，严禁未核验盲目下单。*")
+    if sealed_leaders:
+        sl_txt = "；".join(
+            f"`{s['code']}`{s['name']}({s['industry']}{s['ind_lu_cnt']}家·{s['price']:.2f}·1手{s['one_lot_yuan']}元·⚠️已封涨停)"
+            for s in sealed_leaders[:4]
+        )
+        lines.append(f"\n🔥 **主线已封涨停前排（仅展示提醒，不隐藏）**：{sl_txt}")
 
-    # 3. Unified remaining short budget anchor
+    # 3. Unified remaining short budget anchor (warning only, never hides candidates above!)
     lines.append("\n---")
     if rem_short < 2000:
         lines.append(
-            f"💰 **短线预算硬约束**：当前可用现金 `{avail_cash:.0f}` 元，但剩余可新开短线额度仅 **`{rem_short:.0f}` 元**（<2,000元佣金门槛/已达上限），**本雷达仅供盯盘观察，平仓释放额度前严禁新开短线！**"
+            f"💰 **短线预算提醒（仅提醒、不隐藏候选）**：总资产 `{ci['total_yuan']:.0f}` 元｜可用现金 `{avail_cash:.0f}` 元｜剩余可新开短线额度 **`{rem_short:.0f}` 元**（<2,000元佣金门槛/已达上限），平仓释放额度前须谨慎评估。"
         )
     else:
         lines.append(
-            f"💰 **短线预算**：可用现金 `{avail_cash:.0f}` 元｜当前可新开短线额度 **`{rem_short:.0f}` 元**（单笔≥2,000元摊薄佣金，10:30 后未确认买点关闸）。"
+            f"💰 **短线预算**：总资产 `{ci['total_yuan']:.0f}` 元｜可用现金 `{avail_cash:.0f}` 元｜当前可新开短线额度 **`{rem_short:.0f}` 元**（单笔≥2,000元摊薄佣金，10:30 后未确认买点关闸）。"
         )
 
     color = "red" if is_meltdown else ("green" if (items and rem_short >= 2000) else "blue")
-    return f"📡 10:05 盘中主线启动雷达（{today}）", color, "\n".join(lines)
+    title = (
+        f"📡 09:40 早盘主线首波爆发雷达（{today}）"
+        if stage == "EARLY_0940"
+        else f"📡 10:05 盘中主线启动雷达（{today}）"
+    )
+    return title, color, "\n".join(lines)
 
 
-def send_intraday_breakout_radar_card(ops: OpsDB | None = None, now: datetime | None = None) -> bool:
-    built = build_intraday_breakout_radar_markdown(ops=ops, now=now)
+def send_intraday_breakout_radar_card(
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+    stage: str = "CONFIRM_1005",
+) -> bool:
+    built = build_intraday_breakout_radar_markdown(ops=ops, now=now, stage=stage)
     if not built:
         return False
     title, color, md = built
@@ -919,6 +994,7 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
         _RAN_SLOTS.clear()
         _SLOT_FAIL_COUNTS.clear()
         _SLOT_LAST_FAIL_TS.clear()
+        _SLOT_LOCK_LOG_TS.clear()
 
     def _once(slot_key: str, fn: Any, use_job_lock: bool = False) -> None:
         if _slot_already_done(ops, today, slot_key):
@@ -931,7 +1007,10 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
             return
         if use_job_lock:
             if not JOB_EXEC_LOCK.acquire(blocking=False):
-                log.info("Built-in scheduler skipped [%s] because manual job holds JOB_EXEC_LOCK", slot_key)
+                now_ts_log = time.time()
+                if now_ts_log - _SLOT_LOCK_LOG_TS.get(fail_key, 0.0) >= 180.0:
+                    _SLOT_LOCK_LOG_TS[fail_key] = now_ts_log
+                    log.info("Built-in scheduler waiting for [%s] because another job holds JOB_EXEC_LOCK", slot_key)
                 return
         try:
             fn()
@@ -971,8 +1050,15 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
     if "09:26:30" <= hhmmss <= "09:34:00":
         _once("holdings_open", lambda: send_holdings_brief_card("OPEN_AUCTION", ops=ops, now=now))
 
+    def _send_radar_strict(st: str) -> None:
+        if not send_intraday_breakout_radar_card(ops=ops, now=now, stage=st):
+            raise RuntimeError(f"intraday radar ({st}) send returned False")
+
+    if "09:40:00" <= hhmmss <= "09:48:00":
+        _once("intraday_radar_0940", lambda: _send_radar_strict("EARLY_0940"))
+
     if "10:05:00" <= hhmmss <= "10:12:00":
-        _once("intraday_radar_1005", lambda: send_intraday_breakout_radar_card(ops=ops, now=now))
+        _once("intraday_radar_1005", lambda: _send_radar_strict("CONFIRM_1005"))
 
     if "11:31:00" <= hhmmss <= "11:38:00":
         _once("holdings_midday", lambda: send_holdings_brief_card("MIDDAY", ops=ops, now=now))
@@ -1022,7 +1108,7 @@ def start_intraday_guardian() -> None:
             _SCHEDULER_STARTED = True
 
             def _sched_loop() -> None:
-                log.info("Built-in weekday scheduler started (08:45 pre_market / 09:25 auction / 09:26&11:31&14:45 holdings brief / 10:05 intraday_radar / 15:35 post_close / 18:15 evening).")
+                log.info("Built-in weekday scheduler started (08:45 pre_market / 09:25 auction / 09:26&11:31&14:45 holdings brief / 09:40&10:05 intraday_radar / 15:35 post_close / 18:15 evening).")
                 while True:
                     try:
                         run_scheduler_tick()

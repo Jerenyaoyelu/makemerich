@@ -153,7 +153,13 @@ def run_catchup_sync(
             end_ymd = missing_bars[-1].replace("-", "")
             meta_map = meta_df.set_index("code").to_dict("index")
 
-            kdf = fetch_kline_batch(meta_df[["code", "name", "industry"]], beg=beg_ymd, end=end_ymd, workers=10)
+            kdf = fetch_kline_batch(
+                meta_df[["code", "name", "industry"]],
+                beg=beg_ymd,
+                end=end_ymd,
+                workers=10,
+                required_dates=missing_bars,
+            )
             if not kdf.empty:
                 target_set = set(missing_bars)
                 # Anchor each stock's adj_factor seamlessly onto its latest existing bar BEFORE missing_bars[0]!
@@ -297,17 +303,34 @@ def check_data_freshness(ops: OpsDB | None = None) -> tuple[bool, str]:
         return False, "🚨 [数仓预警] 本地尚无情绪周期与日线记录，请先执行盘后更新。"
 
     if now.weekday() < 5 and now.strftime("%H:%M") >= "15:45" and latest_td < today:
-        return (
-            False,
-            f"🚨 [数据过期警告] 当前已过 15:45 盘后更新窗口，但本地数仓仍停留在 {latest_td}（可能电脑关机或任务中断），"
-            f"请发 `立刻跑盘后` 或在网页第 5 页点击一键补齐。",
-        )
-    try:
-        gap_days = (now.date() - datetime.strptime(latest_td, "%Y-%m-%d").date()).days
-        if gap_days >= 5:
+        is_open_today = True
+        try:
+            from src.bot.live_guardian import is_today_a_share_trading_day
+
+            is_open_today = is_today_a_share_trading_day(now)
+        except Exception:
+            is_open_today = True
+        if is_open_today:
             return (
                 False,
-                f"⚠️ [数仓较久未更新] 本地最新已收盘数据为 {latest_td}（距今 {gap_days} 天），若非长假请执行一次缺日补齐。",
+                f"🚨 [数据过期警告] 当前已过 15:45 盘后更新窗口，但本地数仓仍停留在 {latest_td}（可能电脑关机或任务中断），"
+                f"请发 `立刻跑盘后` 或在网页第 5 页点击一键补齐。",
+            )
+    try:
+        latest_dt = datetime.strptime(latest_td, "%Y-%m-%d").date()
+        gap_days = (now.date() - latest_dt).days
+        # Count elapsed weekdays (Mon-Fri) strictly between latest_td and today so weekends are NEVER miscounted as missing trading days!
+        missing_weekdays = 0
+        cur_d = latest_dt + timedelta(days=1)
+        end_d = now.date() if (now.weekday() < 5 and now.strftime("%H:%M") >= "15:45") else (now.date() - timedelta(days=1))
+        while cur_d <= end_d:
+            if cur_d.weekday() < 5:
+                missing_weekdays += 1
+            cur_d += timedelta(days=1)
+        if missing_weekdays >= 1 and gap_days >= 2:
+            return (
+                False,
+                f"⚠️ [数仓较久未更新] 本地最新已收盘数据为 {latest_td}（不含周末约缺 {missing_weekdays} 个交易日，距今 {gap_days} 个自然日），若非节假日请执行一次缺日补齐。",
             )
     except Exception:
         pass
@@ -335,11 +358,17 @@ def maybe_auto_catchup_on_startup() -> None:
             if gap["missing_bars"] or latest_reg < latest_idx:
                 from src.bot.live_guardian import JOB_EXEC_LOCK
 
-                if not JOB_EXEC_LOCK.acquire(blocking=False):
-                    log.info("Startup auto-catchup skipped because another job holds JOB_EXEC_LOCK")
+                # Wait up to 180s if scheduler's 08:45 pre_market currently holds the lock so startup catchup NEVER silently aborts!
+                if not JOB_EXEC_LOCK.acquire(timeout=180):
+                    log.info("Startup auto-catchup timed out waiting for JOB_EXEC_LOCK")
                     return
                 try:
-                    log.info("Startup auto-catchup triggered: latest_idx=%s, latest_reg=%s, missing_bars=%s", latest_idx, latest_reg, gap["missing_bars"])
+                    # Re-check latest_reg after acquiring lock in case another job already healed it
+                    reg_chk = ops.query_df("SELECT MAX(trade_date) AS d FROM regime_history")
+                    latest_reg_now = str(reg_chk["d"].iloc[0]) if not reg_chk.empty and pd.notna(reg_chk["d"].iloc[0]) else ""
+                    if not gap["missing_bars"] and latest_reg_now >= latest_idx:
+                        return
+                    log.info("Startup auto-catchup triggered: latest_idx=%s, latest_reg=%s, missing_bars=%s", latest_idx, latest_reg_now, gap["missing_bars"])
                     sync_res = run_catchup_sync(lookback_days=8, refresh_index=False)
                     if any(latest_idx in item for item in (sync_res.get("incomplete_bars") or [])):
                         log.error(
@@ -363,6 +392,18 @@ def maybe_auto_catchup_on_startup() -> None:
 
                     r1 = run_post_close(trade_date=latest_idx, skip_fetch=True)
                     run_evening_enrich(r1["trade_date"])
+                    # Only refresh pre_market during 08:45-09:24 so early boots (<08:45) do NOT suppress the 08:45 overnight announcement sweep!
+                    now_after = datetime.now()
+                    if now_after.weekday() < 5 and "08:45" <= now_after.strftime("%H:%M") < "09:25":
+                        try:
+                            from src.jobs.job_pre_market import run_pre_market
+
+                            td_today = now_after.strftime("%Y-%m-%d")
+                            run_pre_market(td_today)
+                            ops.set_setting(f"sched_slot:{td_today}:pre_market", now_after.strftime("%H:%M:%S"))
+                            log.info("Startup auto-catchup refreshed pre_market watchlist for %s", td_today)
+                        except Exception as pm_exc:
+                            log.warning("Startup auto-catchup pre_market refresh skipped: %s", pm_exc)
                     log.info("Startup auto-catchup completed for %s", latest_idx)
                 finally:
                     JOB_EXEC_LOCK.release()

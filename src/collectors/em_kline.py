@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import threading
 import time
 from typing import Any
@@ -479,12 +480,53 @@ def fetch_kline_batch(
     beg: str = "20181001",
     end: str = "20261231",
     workers: int = 10,
+    required_dates: list[str] | None = None,
 ) -> pd.DataFrame:
     """Concurrently fetch clean multiplicative-adjusted klines for stocks in meta_df(code, name, industry).
-    Automatically uses fast Sohu multi-stock batch fallback when Eastmoney push2his is unavailable/in cooldown!
+    Automatically uses fast Sohu multi-stock batch fallback when short-window large batch or Eastmoney push2his is in cooldown!
     """
-    # Quick probe when batch is large (>50 stocks): if EM push2his is down/in cooldown, use Sohu batch (35x fewer HTTP calls!)
+    min_codes_req = max(1, int(len(meta_df) * 0.5))
+
+    def _sohu_has_sufficient_coverage(df: pd.DataFrame) -> bool:
+        if df is None or df.empty or "code" not in df.columns:
+            return False
+        if df["code"].nunique() < min_codes_req:
+            return False
+        if required_dates:
+            for req_d in required_dates:
+                if int(df.loc[df["trade_date"] == req_d, "code"].nunique()) < min_codes_req:
+                    return False
+        return True
+
+    # Fast-path Sohu multi-stock batch (35x fewer HTTP calls, ~30s for 3,193 stocks vs 22m on EM/Tencent fallback!):
+    # 1) Prefer Sohu directly for large (>50) short-window (<=90d) incremental catchup batches;
+    # 2) Or whenever EM push2his is already in cooldown / fails probe.
     if len(meta_df) > 50:
+        prefer_sohu = _is_em_kline_in_cooldown()
+        if not prefer_sohu:
+            try:
+                b_dt = datetime.strptime(beg.replace("-", "")[:8], "%Y%m%d")
+                e_dt = datetime.strptime(end.replace("-", "")[:8], "%Y%m%d")
+                if 0 <= (e_dt - b_dt).days <= 90:
+                    prefer_sohu = True
+                    log.info(
+                        "Large short-window batch (%d stocks, %s..%s): preferring Sohu multi-stock batch API",
+                        len(meta_df),
+                        beg,
+                        end,
+                    )
+            except Exception:
+                pass
+        if prefer_sohu:
+            sohu_df = fetch_sohu_kline_batch(meta_df, beg=beg, end=end, batch_size=35)
+            if _sohu_has_sufficient_coverage(sohu_df):
+                return sohu_df
+            log.warning(
+                "Sohu batch returned insufficient coverage (%d/%d stocks, required_dates=%s); falling back to EM/Tencent worker pool",
+                sohu_df["code"].nunique() if not sohu_df.empty else 0,
+                len(meta_df),
+                required_dates,
+            )
         if not _is_em_kline_in_cooldown():
             try:
                 probe_c = normalize_code(str(meta_df["code"].iloc[0]))
@@ -513,9 +555,9 @@ def fetch_kline_batch(
                 log.warning("EM push2his batch probe failed (%s); switching batch backfill to Sohu multi-stock API!", exc)
                 for _ in range(3):
                     _record_em_kline_failure()
-        if _is_em_kline_in_cooldown():
+        if _is_em_kline_in_cooldown() and not prefer_sohu:
             sohu_df = fetch_sohu_kline_batch(meta_df, beg=beg, end=end, batch_size=35)
-            if not sohu_df.empty:
+            if _sohu_has_sufficient_coverage(sohu_df):
                 return sohu_df
 
     results: list[pd.DataFrame] = []
@@ -525,16 +567,16 @@ def fetch_kline_batch(
     def _task(row_tuple):
         code, name, ind = row_tuple
         c = normalize_code(code)
-        s = build_session()
-        return fetch_stock_kline_dual(
-            c,
-            name=name,
-            industry=ind,
-            beg=beg,
-            end=end,
-            session=s,
-            actions=actions_idx.get(c, []),
-        )
+        with build_session() as s:
+            return fetch_stock_kline_dual(
+                c,
+                name=name,
+                industry=ind,
+                beg=beg,
+                end=end,
+                session=s,
+                actions=actions_idx.get(c, []),
+            )
 
     tasks = list(meta_df[["code", "name", "industry"]].itertuples(index=False, name=None))
     with ThreadPoolExecutor(max_workers=workers) as ex:

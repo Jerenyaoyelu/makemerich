@@ -29,8 +29,42 @@ def run_auction_0925(trade_date: str | None = None, push_feishu: bool = True) ->
         trade_date = str(r["d"].iloc[0]) if not r.empty and r["d"].iloc[0] else today_str
 
     wl = ops.query_df("SELECT * FROM watchlist_0925 WHERE trade_date = ?", (trade_date,))
-    if wl.empty:
-        log.warning("No watchlist_0925 for %s; trying auto-recovery via run_pre_market()", trade_date)
+    # Detect stale watchlist_0925 against BOTH regime_history (covers S0_MELTDOWN 0-signal days!) and daily_signals
+    stale_wl = False
+    if not wl.empty:
+        latest_reg_df = ops.query_df(
+            "SELECT MAX(trade_date) AS d FROM regime_history WHERE trade_date < ?",
+            (trade_date,),
+        )
+        latest_sig_df = ops.query_df(
+            "SELECT MAX(trade_date) AS d FROM daily_signals WHERE trade_date < ?",
+            (trade_date,),
+        )
+        reg_td = str(latest_reg_df["d"].iloc[0]) if not latest_reg_df.empty and latest_reg_df["d"].iloc[0] else ""
+        sig_td = str(latest_sig_df["d"].iloc[0]) if not latest_sig_df.empty and latest_sig_df["d"].iloc[0] else ""
+        latest_ref_td = max(reg_td, sig_td)
+        frozen_sig_td = ops.get_setting(f"pre_market_sig_date:{trade_date}", "")
+        if latest_ref_td:
+            if frozen_sig_td and frozen_sig_td < latest_ref_td:
+                stale_wl = True
+            elif not frozen_sig_td:
+                # Legacy watchlist without setting stamp: verify active candidates match latest_ref_td (including 0-signal S0 lockout!)
+                sig_codes_df = ops.query_df(
+                    "SELECT code FROM daily_signals WHERE trade_date = ? AND neg_flag = 0",
+                    (latest_ref_td,),
+                )
+                wl_trade_codes = set(
+                    wl[wl["track"].isin(["TRACK1_RELAY", "TRACK2_CAPACITY"])]["code"].astype(str).tolist()
+                )
+                expected_codes = set(sig_codes_df["code"].astype(str).tolist()) if not sig_codes_df.empty else set()
+                if wl_trade_codes != expected_codes:
+                    stale_wl = True
+    if wl.empty or stale_wl:
+        log.warning(
+            "watchlist_0925 for %s is %s; auto-refreshing via run_pre_market()",
+            trade_date,
+            "stale vs latest regime/signals" if stale_wl else "empty",
+        )
         try:
             from src.jobs.job_pre_market import run_pre_market
 
@@ -38,6 +72,10 @@ def run_auction_0925(trade_date: str | None = None, push_feishu: bool = True) ->
             wl = ops.query_df("SELECT * FROM watchlist_0925 WHERE trade_date = ?", (trade_date,))
         except Exception as exc:
             log.warning("Auto-recovery pre_market failed: %s", exc)
+            if stale_wl:
+                # Fail-closed: NEVER evaluate stale T-2 watchlist if refresh failed!
+                log.error("FAIL-CLOSED: Aborting auction_0925 for %s rather than evaluating stale watchlist!", trade_date)
+                wl = wl.iloc[0:0]
     if wl.empty:
         ops.execute(
             "INSERT OR REPLACE INTO job_runs VALUES (?,?,?,?,?,?,?,?,?)",

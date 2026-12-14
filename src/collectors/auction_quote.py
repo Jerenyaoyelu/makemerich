@@ -86,8 +86,13 @@ def _fetch_sina_batch(codes: list[str], timeout: float = 2.5) -> pd.DataFrame:
         open_px = float(f[1] or 0.0)
         pre_close = float(f[2] or 0.0)
         last_px = float(f[3] or 0.0)
-        vol_hand = float(f[8] or 0.0) / 100.0
-        amt_yi = float(f[9] or 0.0) / 1e8
+        high_px = float(f[4] or 0.0)
+        low_px = float(f[5] or 0.0)
+        vol_shares = float(f[8] or 0.0)
+        amt_yuan = float(f[9] or 0.0)
+        vol_hand = vol_shares / 100.0
+        amt_yi = amt_yuan / 1e8
+        vwap = round(amt_yuan / vol_shares, 3) if vol_shares > 0 and amt_yuan > 0 else 0.0
         eff_open = open_px if open_px > 0 else last_px
         open_pct = ((eff_open / pre_close - 1.0) * 100.0) if pre_close > 0 and eff_open > 0 else float("nan")
         rows.append(
@@ -97,6 +102,9 @@ def _fetch_sina_batch(codes: list[str], timeout: float = 2.5) -> pd.DataFrame:
                 "pre_close": pre_close,
                 "open_px": eff_open,
                 "last_px": last_px,
+                "high_px": high_px,
+                "low_px": low_px,
+                "vwap": vwap,
                 "open_pct": round(open_pct, 2),
                 "vol_hand": vol_hand,
                 "auc_amt_yi": round(amt_yi, 4),
@@ -117,7 +125,7 @@ def _fetch_em_ulist_batch(codes: list[str], timeout: float = 3.0) -> pd.DataFram
     params = {
         "fltt": 2,
         "invt": 2,
-        "fields": "f12,f14,f2,f5,f6,f17,f18",
+        "fields": "f12,f14,f2,f5,f6,f15,f16,f17,f18",
         "secids": secids,
     }
     resp = s.get(url, params=params, timeout=timeout)
@@ -129,6 +137,11 @@ def _fetch_em_ulist_batch(codes: list[str], timeout: float = 3.0) -> pd.DataFram
         pre_c = float(it.get("f18") or 0.0)
         open_px = float(it.get("f17") or 0.0)
         last_px = float(it.get("f2") or 0.0)
+        high_px = float(it.get("f15") or 0.0)
+        low_px = float(it.get("f16") or 0.0)
+        vol_hand = float(it.get("f5") or 0.0)
+        amt_yuan = float(it.get("f6") or 0.0)
+        vwap = round(amt_yuan / (vol_hand * 100.0), 3) if vol_hand > 0 and amt_yuan > 0 else 0.0
         eff_open = open_px if open_px > 0 else last_px
         open_pct = ((eff_open / pre_c - 1.0) * 100.0) if pre_c > 0 and eff_open > 0 else float("nan")
         rows.append(
@@ -138,9 +151,12 @@ def _fetch_em_ulist_batch(codes: list[str], timeout: float = 3.0) -> pd.DataFram
                 "pre_close": pre_c,
                 "open_px": eff_open,
                 "last_px": last_px,
+                "high_px": high_px,
+                "low_px": low_px,
+                "vwap": vwap,
                 "open_pct": round(open_pct, 2),
-                "vol_hand": float(it.get("f5") or 0.0),
-                "auc_amt_yi": round(float(it.get("f6") or 0.0) / 1e8, 4),
+                "vol_hand": vol_hand,
+                "auc_amt_yi": round(amt_yuan / 1e8, 4),
                 "bid1_px": 0.0,
                 "bid1_vol": 0.0,
                 "ask1_px": 0.0,

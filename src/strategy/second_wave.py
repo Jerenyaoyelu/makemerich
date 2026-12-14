@@ -112,26 +112,62 @@ def evaluate_second_wave_pool(
         except Exception as exc:
             log.warning("Second-wave live quote fetch failed: %s", exc)
 
-    # Preload index_bars (for exact RegPressure check), latest industry limit-up counts, and recent 15d negative announcements
+    # Preload index_bars (for exact RegPressure check), LIVE/EOD industry limit-up counts, and recent 15d negative announcements
     idx_maps: dict[str, pd.Series] = {}
     ind_lu_map: dict[str, int] = {}
+    ind_lu_is_live = False
     neg_ann_map: dict[str, str] = {}
+    hhmm_now = now.strftime("%H:%M")
+    is_trading_day_now = False
+    if include_live_quotes and now.weekday() < 5:
+        try:
+            from src.bot.live_guardian import is_today_a_share_trading_day
+
+            is_trading_day_now = is_today_a_share_trading_day(now)
+        except Exception:
+            is_trading_day_now = True
+    is_live_session = bool(include_live_quotes and is_trading_day_now and ("09:25" <= hhmm_now <= "16:30"))
     try:
         if wh.has_table("index_bars"):
             idx_df = wh.query("SELECT trade_date, index_key, close FROM index_bars WHERE trade_date >= '2026-01-01' ORDER BY trade_date")
             if not idx_df.empty:
                 idx_maps = {k: g.set_index("trade_date")["close"] for k, g in idx_df.groupby("index_key")}
-        lu_d = wh.query(
-            """
-            SELECT industry, COUNT(DISTINCT code) AS cnt
-            FROM daily_bars
-            WHERE trade_date = (SELECT MAX(trade_date) FROM daily_bars)
-              AND board IN ('sh_main', 'sz_main') AND is_st = 0 AND is_limit_up = 1
-            GROUP BY industry
-            """
-        )
-        if not lu_d.empty:
-            ind_lu_map = {str(r["industry"]): int(r["cnt"] or 0) for _, r in lu_d.iterrows()}
+        if is_live_session and hhmm_now >= "09:45":
+            # P0/P1 fail-closed fix: during live trading / post-close-live, NEVER fall back to T-1 EOD industry limit-ups!
+            ind_lu_is_live = True
+            try:
+                from src.bot.quant_tools import _compute_snapshot_breadth_and_industries, _get_live_market_snapshot_bundle
+
+                snap_live, _, snap_status, _ = _get_live_market_snapshot_bundle()
+                if (
+                    snap_live is not None
+                    and not snap_live.empty
+                    and snap_status in ("INTRADAY", "MIDDAY_BREAK", "POST_CLOSE_LIVE")
+                ):
+                    live_stats = _compute_snapshot_breadth_and_industries(snap_live)
+                    ind_df_live = live_stats.get("ind_lu_df")
+                    if ind_df_live is not None and not ind_df_live.empty:
+                        ind_lu_map = {
+                            str(r["industry"]): int(r["lu_main_cnt"] or 0)
+                            for _, r in ind_df_live.iterrows()
+                        }
+            except Exception as live_ind_exc:
+                log.warning("Second-wave live industry limit-up lookup failed (%s); fail-closed ind_lu_map={}", live_ind_exc)
+        elif is_live_session:
+            # 09:25-09:44: early-open guard blocks BUY_SIGNAL anyway; keep live-mode fail-closed without T-1 fallback
+            ind_lu_is_live = True
+        else:
+            lu_d = wh.query(
+                """
+                SELECT industry, COUNT(DISTINCT code) AS cnt
+                FROM daily_bars
+                WHERE trade_date = (SELECT MAX(trade_date) FROM daily_bars)
+                  AND board IN ('sh_main', 'sz_main') AND is_st = 0 AND is_limit_up = 1
+                GROUP BY industry
+                """
+            )
+            if not lu_d.empty:
+                ind_lu_map = {str(r["industry"]): int(r["cnt"] or 0) for _, r in lu_d.iterrows()}
         if wh.has_table("announcements") and ordered_codes:
             ph = ",".join("?" for _ in ordered_codes)
             from datetime import timedelta as _td
@@ -244,9 +280,14 @@ def evaluate_second_wave_pool(
                 healthy_ratios.append(a_k / peak_amt_yi * 100.0)
             return (min(healthy_ratios) if healthy_ratios else 100.0), had_ld_crash
 
-        # Incorporate live quote if today is NOT yet in daily_bars
+        # Incorporate live quote ONLY on real trading days >=09:25 when today is NOT yet in daily_bars
         q = live_qmap.get(c, {})
-        use_live = bool(include_live_quotes and q and latest_td < today_ymd and float(q.get("last_px") or 0.0) > 0)
+        missing_live_quote_intraday = bool(
+            is_live_session and latest_td < today_ymd and (not q or float(q.get("last_px") or 0.0) <= 0)
+        )
+        use_live = bool(
+            is_live_session and q and latest_td < today_ymd and float(q.get("last_px") or 0.0) > 0
+        )
         pre_open_auction = False
         early_open_vol_unsettled = False
         if use_live:
@@ -296,6 +337,8 @@ def evaluate_second_wave_pool(
         broke_prev_high = cur_px > prev_high and prev_high > 0
         vol_expand = (not pre_open_auction) and (prev_amt_yi > 0 and cur_amt_yi >= prev_amt_yi * 1.15)
         is_today_ld = (chg_pct <= -9.5)
+        vwap_px = float(q.get("vwap") or 0.0) if use_live else 0.0
+        vwap_ok = (not use_live) or (vwap_px <= 0) or (cur_px >= vwap_px * 0.997)
 
         # Hard risk gates: negative announcements, RegPressure RED/YELLOW, and isolated Shenwan industry (<=1 limit-up)
         neg_veto_title = neg_ann_map.get(c, "")
@@ -331,7 +374,12 @@ def evaluate_second_wave_pool(
             next_action = f"核按钮高发禁区，等进入T+3且缩量≤{target_shrink_yi:.1f}亿再评估"
             priority = 3
         elif 3 <= t_plus_n <= 10:
-            if pre_open_auction:
+            if missing_live_quote_intraday:
+                stage_code = "WINDOW_WAIT"
+                stage_label = f"🟡实时盘口缺失(T+{t_plus_n}·待恢复)"
+                next_action = f"停牌或盘中实时报价暂缺，禁止用T-1数据触发买点/预警（参考动态MA5={ma5_cur:.2f}）"
+                priority = 2
+            elif pre_open_auction:
                 stage_code = "WINDOW_WAIT"
                 stage_label = f"🟡竞价观察(T+{t_plus_n}·待09:30量能确认)"
                 next_action = f"当前为集合竞价阶段(按昨收量参考缩量比{shrink_pct:.0f}%)，开盘后盯紧动态MA5({ma5_cur:.2f})与前高({prev_high:.2f})承接"
@@ -342,35 +390,61 @@ def evaluate_second_wave_pool(
                 next_action = "今日跌停封死属核按钮缩量，绝非洗盘，严禁接飞刀"
                 priority = 4
             elif above_ma5 and broke_prev_high and vol_expand and min_recent_shrink <= 35.0 and not (had_ld_crash and t_plus_n <= 3):
-                # Enforce regulatory YELLOW + isolated-sector gates before emitting green BUY_SIGNAL
-                if reg_status == "YELLOW" and boards_left <= 2.5:
+                # P0 fix: block false BUY_SIGNAL during first 15 minutes (09:30-09:44 early-open head-fakes)
+                # or when price has already slipped back below intraday VWAP!
+                ind_scope_lbl = "今日实时同业" if ind_lu_is_live else "T-1同业"
+                if early_open_vol_unsettled:
+                    stage_code = "WINDOW_WAIT"
+                    stage_label = f"🟡早盘试探破高(T+{t_plus_n}·待09:45后确认承接)"
+                    next_action = (
+                        f"开盘前15分钟脉冲上穿前高({prev_high:.2f})但量能未稳，严禁早盘假突破追高，"
+                        f"须待09:45后仍站稳MA5({ma5_cur:.2f})/分时均线且{ind_scope_lbl}[{ind}]共振≥2家再触发买点"
+                    )
+                    priority = 2
+                elif not vwap_ok:
+                    stage_code = "WINDOW_WAIT"
+                    stage_label = f"🟡冲高破均线回落(T+{t_plus_n}·分时承接转弱)"
+                    next_action = (
+                        f"虽触及前高({prev_high:.2f})但现价({cur_px:.2f})已跌破分时均线({vwap_px:.2f})，属冲高回落假突破，严禁追买"
+                    )
+                    priority = 2
+                elif reg_status == "YELLOW" and boards_left <= 2.5:
                     stage_code = "RISK_WARN"
                     stage_label = f"⚠️异动高危(T+{t_plus_n}·YELLOW剩{boards_left:.1f}板禁追)"
                     next_action = f"虽破前高但监管异动已YELLOW(距红线仅{boards_left:.1f}板)，极易停牌核查，严禁追买"
                     priority = 3
                 elif ind_lu_cnt <= 1:
                     stage_code = "ISOLATED_WATCH"
-                    stage_label = f"🟡孤立反抽(T+{t_plus_n}·同业涨停仅{ind_lu_cnt}家)"
-                    next_action = f"前日健康缩量至{min_recent_shrink:.0f}%且破前高，但申万[{ind}]仅{ind_lu_cnt}家涨停属孤立单点，仅观察不给🟢买点"
+                    stage_label = f"🟡孤立反抽(T+{t_plus_n}·{ind_scope_lbl}涨停仅{ind_lu_cnt}家)"
+                    next_action = f"前日健康缩量至{min_recent_shrink:.0f}%且破前高，但{ind_scope_lbl}[{ind}]仅{ind_lu_cnt}家涨停属孤立单点，仅观察不给🟢买点"
                     priority = 2
                 else:
                     stage_code = "BUY_SIGNAL"
                     stage_label = f"🟢二波买点触发(T+{t_plus_n}放量破前高)"
                     next_action = (
                         f"断板后曾健康缩量至峰量{min_recent_shrink:.0f}%，今日放量({shrink_pct:.0f}%)站上MA5({ma5_cur:.2f})并破前高({prev_high:.2f})，"
-                        f"同业[{ind}]{ind_lu_cnt}家共振！可按轨四轻仓评估，止损设启动K线低点"
+                        f"{ind_scope_lbl}[{ind}]{ind_lu_cnt}家共振！可按轨四轻仓评估，止损设启动K线低点"
                     )
                     priority = 0
             elif (
                 shrink_pct <= 35.0
                 and above_ma5
                 and not is_today_ld
+                and chg_pct > -4.0
+                and vwap_ok
+                and not (had_ld_crash and t_plus_n <= 3)
                 and (not early_open_vol_unsettled or min_recent_shrink <= 35.0)
             ):
-                stage_code = "READY_WATCH"
-                stage_label = f"🟠一级预警(T+{t_plus_n}缩量站上MA5)"
-                next_action = f"已健康缩量({shrink_pct:.0f}%)并站上动态MA5({ma5_cur:.2f})，距买点仅差放量突破前高({prev_high:.2f})"
-                priority = 1
+                if reg_status == "YELLOW" and boards_left <= 2.5:
+                    stage_code = "RISK_WARN"
+                    stage_label = f"⚠️异动高危(T+{t_plus_n}·YELLOW剩{boards_left:.1f}板禁追)"
+                    next_action = f"虽缩量站上MA5但监管异动已YELLOW(距红线仅{boards_left:.1f}板)，极易停牌核查，严禁介入"
+                    priority = 3
+                else:
+                    stage_code = "READY_WATCH"
+                    stage_label = f"🟠一级预警(T+{t_plus_n}缩量站上MA5)"
+                    next_action = f"已健康缩量({shrink_pct:.0f}%)并站上动态MA5({ma5_cur:.2f})，距买点仅差放量突破前高({prev_high:.2f})"
+                    priority = 1
             elif (
                 shrink_pct <= 35.0
                 and not is_today_ld

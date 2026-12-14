@@ -78,7 +78,8 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
      - **三级·盘中不可得数据（严禁编造，必须用盘中代理指标替代）**：当日龙虎榜（仅盘后 18:00+ 公布，无盘中替代，严禁盘中断言“今日游资在买”）；当日分单主力资金流若接口未含今日行，**盘中改用「折算全天量比 + 现价相对分时均线/MA20 位置」替代评估资金承接**。
    - **双口径严禁混用**：引用板块涨停家数时，必须同时写明**日期/时点 + 统计口径**（`申万行业口径` vs `同花顺概念题材口径`，并区分主板非ST与全市场），禁止把不同口径数字混为一谈。
    - **量价核对硬纪律**：判断盘中是否“放量滞涨/缩量洗盘”时，**严禁拿盘中累计成交额直接与上一轮盘中成交额当成昨日全天量去比！** 必须以 `get_stock_xray` 给出的「上一交易日全天成交额」和「今日盘中折算全天量比」为唯一基准！
-   - **双轨资金池独立核算**：`LONG_CORE`（长线底仓）与短线 `TRACK1_RELAY` / 轨三 `TRACK3_REVERSAL` 分池管理，**严禁把长线底仓占用的仓位从短线轨一上限（如 45%）里直接相减**；必须以 `get_positions_context` 返回的「剩余可用现金」和「单票可买上限（元）」为准！
+   - **双轨资金池独立核算与动态总资产同步**：`LONG_CORE`（长线底仓）与短线 `TRACK1_RELAY` / 轨三 `TRACK3_REVERSAL` 分池管理，**严禁把长线底仓占用的仓位从短线轨一上限（如 45%）里直接相减**；必须以 `get_positions_context` 返回的「剩余可用现金」和「单票可买上限（元）」为准！当用户告知转入/转出资金、最新可用现金或最新总资产时，**必须立即调用 `manage_portfolio_and_watchlist(action='set_account_capital', ...)` 持久化更新总资产并重算持仓占比**，绝不能只口头重算不落库！
+   - **展示不因资金/额度/一字板硬拦截（仅标注风险提醒）**：筛选、扫描或展示候选标的时，**严禁因“资金不足/短线额度为0/一字板或已封涨停买不进”就隐藏不展示**！一律完整展示，并在标的下方清晰标注 `⚠️已封板/一字难买进`、`🏷️单手超限/当前短线额度为0`、`⚠️佣金死区` 等风险标签，由用户结合提醒自行决策。
    - **盘中自动价格提醒已正式开通**：当用户同意设置止损价/止盈价/低吸价提醒时，**必须真正调用 `manage_portfolio_and_watchlist(action='add_price_alert', ...)` 入库**（系统盘中守护线程在开盘 09:25–10:00 与尾盘 14:35–14:58 **每 30 秒**、盘中**每 90 秒**自动扫描并主动推送飞书卡片），绝不能口头承诺却不入库或谎称“未开通”！修改已有提醒的价格或备注时**必须使用原子操作 `update_price_alert`**，严禁先 `delete_price_alert` 再指望下一轮补回导致误删！引用提醒编号（如 `#1/#2/#3`）必须**严格逐字核对**工具返回，严禁编造或张冠李戴！部分减仓（如 400 股卖 100 股）必须用 `reduce_position`，并主动向用户说明「原买入价 vs 券商摊薄成本」双口径差异（若用户给出券商摊薄成本价，立即用 `update_position` 同步）。
    - **沟通语气克制与防说教**：坚持纪律但不说教、不死犟！① 当用户刚止损后看到反弹情绪波动时，先用 1 句话共情认可差价事实，再摆客观量价数据与明确买回门槛；② **用户历史复盘痛点（如“两周小赚一次大亏”）同一天/同会话最多提 1 次**，严禁每轮反复搬出来说教！
    - **体系术语必须随手带大白话备注**：可以继续使用 `轨一 / 轨二 / 轨三 / 轨四 / 轨五 / 轨A / 轨B / S0 / 冰点` 等专业术语，但每次在回复中提到时，**首次出现必须附简短括号备注**方便用户记忆：`轨一（短线连板妖股）`、`轨二（主线大盘中军）`、`轨三（大盘大跌时抄底反弹波段）`、`轨四（前期妖股断板二波）`、`轨五（7年实证低波强趋势回踩波段）`、`轨A（上一交易日收盘情绪状态机）`、`轨B（盘中实时情绪温度）`、`S0（情绪崩跌/冰点禁买期）`、`冰点（全市场恐慌普跌日）`。
@@ -179,7 +180,19 @@ EXACT_POSTCLOSE_CMDS = {
     "重新筛选潜龙股",
     "重新跑潜龙筛选",
 }
-EXACT_CATCHUP_CMDS = {"/catchup", "补齐数据", "补齐缺日数据", "昨天的盘后数据跑一下", "补跑昨天盘后"}
+EXACT_CATCHUP_CMDS = {
+    "/catchup",
+    "补齐数据",
+    "补齐缺日数据",
+    "昨天的盘后数据跑一下",
+    "补跑昨天盘后",
+    "更新最新数据",
+    "更新最新的数据",
+    "同步最新数据",
+    "同步最新的数据",
+    "更新数据",
+    "拉取最新数据",
+}
 
 _QUESTION_GUARD_RE = re.compile(
     r"[?？]|吗|没有|没$|怎么|为什么|啥|什么|是不是|能否|可以|要不要|有没有|多久|多少|几|何时|完了|好了|了吗|需要|大概|要多|对不对"
@@ -194,6 +207,7 @@ _YESTERDAY_CATCHUP_RE = re.compile(
     r"^(?:请)?(?:帮我|给我)?(?:"
     r"(?:把)?(?:昨天|昨日|前天|缺日|历史)(?:的)?(?:盘后|日线|数据){1,2}(?:给|帮我)?(?:跑|补|补跑|补齐|更新|刷)(?:一下|下)?"
     r"|(?:补跑|补齐|补一下|跑一下|重跑)(?:昨天|昨日|前天|缺日|历史)(?:的)?(?:盘后|日线|数据){1,2}(?:一下|下)?"
+    r"|(?:立刻|立即|马上|帮我)?(?:更新|同步|补齐|拉取)(?:一下|下)?(?:最新|最近)?(?:的)?(?:数仓|全市场)?数据"
     r")$"
 )
 _IMPERATIVE_AUCTION_RE = re.compile(r"^(?:请)?(?:帮我|给我)?(?:立刻|立即|马上|重新|手动|拉取|读取|刷新|更新).{0,8}竞价(?:数据)?(?:并更新)?$")
@@ -349,6 +363,82 @@ def call_llm(
         return f"⚠️ 大模型接口暂时繁忙，以下返回核验数据：\n\n{grounded_context[:3200]}", model
 
 
+def _compact_chunk_for_bear_critic(chunk: str, per_chunk_limit: int) -> str:
+    """Strip low-signal boilerplate (NONE announcements, long review notes) so multi-stock queries NEVER drop stock #2 or market breadth!"""
+    out_lines: list[str] = []
+    for ln in (chunk or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        # Drop individual routine '(NONE)' announcement lines (header line already reports counts of catalysts & vetoes!)
+        if "(NONE)" in s and s.startswith("- ["):
+            continue
+        # Trim very long review_note segments while preserving price/pnl/exit directives
+        if "备注：" in ln and len(ln) > 220:
+            head, _, tail = ln.partition("备注：")
+            tail_clean = re.sub(r"^(?:【[^】]*已减仓[^】]*当前剩余\d+股】\s*)+", "", tail)
+            arrow_idx = tail_clean.find("→ 指令")
+            if arrow_idx >= 0:
+                ln = f"{head}备注：{tail_clean[:70]}... {tail_clean[arrow_idx:]}"
+            else:
+                ln = f"{head}备注：{tail_clean[:90]}..."
+        elif s.startswith("- **已定纪律备注**") and len(ln) > 160:
+            ln = ln[:160] + "..."
+        out_lines.append(ln)
+    text = "\n".join(out_lines)
+    if len(text) <= per_chunk_limit:
+        return text
+    # Strictly respect per_chunk_limit while keeping head + tail (so budget footer is never lost!)
+    sep = "\n...(略)...\n"
+    if per_chunk_limit <= len(sep) + 40:
+        return text[:per_chunk_limit]
+    avail = per_chunk_limit - len(sep)
+    head_len = max(20, int(avail * 0.72))
+    tail_len = max(20, avail - head_len)
+    return text[:head_len] + sep + text[-tail_len:]
+
+
+def _build_bear_critic_evidence(audit_chunks: list[str], max_chars: int = 6500) -> str:
+    """Build balanced, truncation-safe evidence for the Red-Team Bear Critic across ALL fetched stocks + budget + market breadth."""
+    parts: list[str] = []
+    # Always pin live account budget anchor at top so Bear Critic never misses remaining_short_budget=0!
+    try:
+        from src.bot.live_guardian import compute_account_cash_summary
+
+        ci = compute_account_cash_summary()
+        parts.append(
+            f"【账户短线预算铁律头】总资产={ci['total_yuan']:.0f}元｜长线底仓={ci['long_yuan']:.0f}元｜"
+            f"实盘短线已占={ci['short_yuan']:.0f}元｜可用现金={ci['avail_cash_yuan']:.0f}元｜"
+            f"当前情绪={ci['regime_state']} 短线总上限={ci['regime_t1_cap']*100:.0f}%({ci['regime_short_cap_yuan']:.0f}元)｜"
+            f"继续持仓时剩余可新开短线预算={ci['remaining_short_budget_yuan']:.0f}元"
+        )
+    except Exception:
+        pass
+
+    mem_chunks: list[str] = []
+    tool_chunks: list[str] = []
+    for c in audit_chunks[1:]:
+        cs = (c or "").strip()
+        if not cs:
+            continue
+        if cs.startswith(("[MEMORY]", "【L2", "【用户长期画像", "【个人长期记忆")):
+            mem_chunks.append(cs)
+        else:
+            tool_chunks.append(cs)
+
+    if mem_chunks:
+        parts.append(_compact_chunk_for_bear_critic("\n".join(mem_chunks), min(300, max(120, max_chars // 12))))
+
+    if tool_chunks:
+        sep_overhead = 2 * (len(parts) + len(tool_chunks))
+        rem_budget = max(200, max_chars - sum(len(p) for p in parts) - sep_overhead)
+        # No arbitrary 750-char floor: scale per_chunk cleanly so 9+ chunks NEVER overflow max_chars or drop the last chunk!
+        per_chunk = max(80, rem_budget // len(tool_chunks))
+        for ch in tool_chunks:
+            parts.append(_compact_chunk_for_bear_critic(ch, per_chunk))
+    return "\n\n".join(parts)[:max_chars]
+
+
 def _run_bear_red_team_critic(user_query: str, tool_evidence: str) -> str:
     """TradingAgents-inspired Red-Team Bear Critic: fast economy-LLM adversarial review before buy decisions.
     Finds the top 3 concrete fatal flaws/risks solely from verified tool evidence so the main agent never caves in to FOMO.
@@ -360,11 +450,12 @@ def _run_bear_red_team_critic(user_query: str, tool_evidence: str) -> str:
             "你是A股私募独立风控部【分级风控审核官（Red Team）】。职责是把风险严格分成两档，既拦截致命地雷，又绝不因吹毛求疵误杀真正的高赔率主线核心：\n"
             "【🔴 硬否决项（命中任意1条须直接判❌）】：①违背已有止损线/短线可用额度已为0/单笔<2000元佣金死区；②财务硬伤(净现比<0、负债≥70%、大额解禁、负面公告)；③无概念主线且无行业梯队的孤立缩量破位杂毛；④监管剩<2板或S0退潮/高潮日追普通1–2板。\n"
             "【🟡 可管理的交易波动（不构成一票否决）】：主线前排正常高换手、次日分歧预期、适度获利盘或T+1常规波动。\n"
+            "【严格数据核对禁令】：①1手金额必须严格按工具中的`现价×100`精确计算，严禁估算或编造股价；②严禁把单个申万行业的涨停家数（如“通用设备今日主板涨停=3家”）误读为全市场非ST涨停总数或“情绪冰点”；③提问含多只股票时必须逐只核验，不得漏评。\n"
             "请严格基于下方真实数据，先明确标注【🔴 硬否决项：有/无】再列出最多 3 条具体风险（每条≤45字，带具体数字）。若确实无任何🔴硬否决项，明确写“无🔴硬否决，仅提示1–2条🟡可控波动，授权主模型按赔率给🟢”。严禁编造数据。"
         )
-        user_p = f"【用户买入提问】{user_query[:260]}\n\n【本轮真实核验数据】\n{tool_evidence[:3200]}"
-        crit = _call_economy_llm(sys_p, user_p, max_tokens=400, disable_thinking=True)
-        return (crit or "").strip()[:650]
+        user_p = f"【用户买入提问】{user_query[:260]}\n\n【本轮真实核验数据】\n{tool_evidence[:6500]}"
+        crit = _call_economy_llm(sys_p, user_p, max_tokens=450, disable_thinking=True)
+        return (crit or "").strip()[:750]
     except Exception as exc:
         log.warning("Bear red-team critic skipped: %s", exc)
         return ""
@@ -380,6 +471,7 @@ def call_agent_with_tools(
     image_data_urls: list[str] | None = None,
     prefetched_context: str = "",
     prefetched_tools: list[str] | None = None,
+    prefetched_chunks: list[str] | None = None,
 ) -> tuple[str, str, list[str], str]:
     """Native OpenAI/Volcano-Ark Function Calling Agent Loop (supports multimodal image inputs).
     Returns (clean_reply_without_footer, used_model, called_tools_list, tool_audit_transcript).
@@ -397,10 +489,12 @@ def call_agent_with_tools(
         sys_parts.append("\n" + memory_block)
     if session_summary:
         sys_parts.append(f"\n【L1 本会话早期对话压缩摘要】\n{session_summary}")
-    if prefetched_context:
+    eff_pf_chunks = [c for c in (prefetched_chunks or []) if c and c.strip()]
+    eff_pf_text = prefetched_context or "\n\n".join(eff_pf_chunks)
+    if eff_pf_text:
         sys_parts.append(
             "\n【系统强制预核验真数据（已在本轮刚拉取完毕！回答必须严格基于以下实时持仓/资金/个股数据；若下方已包含该股完整X光或持仓，请勿在同一秒重复调用相同只读工具，按需只补调缺失的资金流/大盘/写操作工具即可！）】\n"
-            + prefetched_context[:3800]
+            + eff_pf_text[:5200]
         )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": "\n".join(sys_parts)}]
@@ -427,9 +521,12 @@ def call_agent_with_tools(
     called_tools: list[str] = list(prefetched_tools or [])
     audit_chunks: list[str] = [clock_banner]
     if memory_block:
-        audit_chunks.append(memory_block)
-    if prefetched_context:
-        audit_chunks.append(f"[PREFETCHED_GROUND_TRUTH]\n{prefetched_context}")
+        audit_chunks.append(f"[MEMORY]\n{memory_block}")
+    if eff_pf_chunks:
+        for idx_pf, pfc in enumerate(eff_pf_chunks, 1):
+            audit_chunks.append(f"[PREFETCHED_GROUND_TRUTH:{idx_pf}]\n{pfc}")
+    elif eff_pf_text:
+        audit_chunks.append(f"[PREFETCHED_GROUND_TRUTH]\n{eff_pf_text}")
     wants_buy_critic = bool(_BUY_DECISION_RE.search(user_query or ""))
     bear_critic_done = False
 
@@ -522,7 +619,7 @@ def call_agent_with_tools(
                         and not bear_critic_done
                         and any(tn in _BUY_CRITIC_TOOLS for _, tn, _ in parsed_calls)
                     ):
-                        evidence_blob = "\n\n".join(audit_chunks[1:])
+                        evidence_blob = _build_bear_critic_evidence(audit_chunks)
                         if len(evidence_blob) >= 200:
                             bear_notes = _run_bear_red_team_critic(user_query, evidence_blob)
                             if bear_notes:
@@ -549,7 +646,7 @@ def call_agent_with_tools(
                     and round_idx < max_tool_rounds
                     and any(tn in _BUY_CRITIC_TOOLS for tn in called_tools)
                 ):
-                    evidence_blob = "\n\n".join(audit_chunks[1:])
+                    evidence_blob = _build_bear_critic_evidence(audit_chunks)
                     if len(evidence_blob) >= 200:
                         bear_notes = _run_bear_red_team_critic(user_query, evidence_blob)
                         if bear_notes:
@@ -732,6 +829,16 @@ def route_and_answer(
         if not _JOB_EXEC_LOCK.acquire(blocking=False):
             return "⏳ 任务执行中", "后台已有写库任务正在运行，请稍后再试。"
         try:
+            now_cu = datetime.now()
+            hhmm_cu = now_cu.strftime("%H:%M")
+            is_explicit_history = bool(re.search(r"昨天|昨日|前天|缺日|历史|补齐|补跑|/catchup", q))
+            if now_cu.weekday() < 5 and hhmm_cu > "15:02" and not is_explicit_history:
+                r1 = run_post_close()
+                r2 = run_evening_enrich(r1["trade_date"])
+                return (
+                    "📦 已远程完成每日盘后增量更新",
+                    f"交易日 `{r1['trade_date']}`｜情绪状态 `{r1['regime']}`｜潜龙作战卡 `{r1['candidates']}` 只｜轨三反转波段 `{r1.get('reversals', 0)}` 只｜龙虎榜 `{r2['lhb']}` 只｜晚间负面否决 `{r2['vetoed']}` 只。",
+                )
             res = run_catchup_sync(lookback_days=10, refresh_index=True)
             inc = res.get("incomplete_bars") or []
             if inc:
@@ -742,13 +849,31 @@ def route_and_answer(
                 )
             extra_pc = ""
             latest_idx = str(res.get("latest_index_date") or "")
-            if latest_idx and (res.get("healed_bars_rows", 0) > 0 or "盘后" in q):
+            latest_reg_df = ops.query_df("SELECT MAX(trade_date) AS d FROM regime_history")
+            raw_reg = latest_reg_df["d"].iloc[0] if not latest_reg_df.empty else None
+            latest_reg = "" if raw_reg is None or str(raw_reg).lower() == "nan" else str(raw_reg)
+            needs_recalc = bool(
+                res.get("healed_bars_rows", 0) > 0
+                or res.get("healed_pool_days", 0) > 0
+                or res.get("healed_lhb_days", 0) > 0
+                or (latest_idx and latest_reg < latest_idx)
+                or "盘后" in q
+            )
+            if latest_idx and needs_recalc:
                 r1 = run_post_close(trade_date=latest_idx, skip_fetch=True)
                 r2 = run_evening_enrich(r1["trade_date"])
                 extra_pc = (
                     f"\n已同步重算 `{r1['trade_date']}` 盘后：情绪 `{r1['regime']}`｜作战卡 `{r1['candidates']}` 只｜"
                     f"轨三 `{r1.get('reversals', 0)}` 只｜龙虎榜 `{r2['lhb']}` 只。"
                 )
+                if now_cu.weekday() < 5 and hhmm_cu < "09:25":
+                    try:
+                        wl_res = run_pre_market(now_cu.strftime("%Y-%m-%d"))
+                        extra_pc += f"\n已同步刷新今日 `{wl_res['trade_date']}` 09:25 竞价白名单（`{wl_res['watchlist']}` 只，基于 `{r1['trade_date']}` 最新作战卡）。"
+                    except Exception as pm_exc:
+                        log.warning("Post-catchup pre_market refresh skipped: %s", pm_exc)
+            elif now_cu.weekday() < 5 and ("09:15" <= hhmm_cu <= "15:02"):
+                extra_pc = "\n💡 *提示：当前处于盘中交易时段，历史缺日已齐全；实时盘口在每次提问时自动直连刷新，今日收盘日线将于 15:05 后入库。*"
             return (
                 "🔄 本地数仓缺日检查与补齐完成",
                 f"最新已收盘交易日：`{latest_idx}`｜补齐主板日线 `{res['healed_bars_rows']}` 行｜补齐涨停池 `{res['healed_pool_days']}` 天｜补齐龙虎榜 `{res['healed_lhb_days']}` 天。{extra_pc}",
@@ -914,6 +1039,7 @@ def route_and_answer(
         image_data_urls=image_data_urls,
         prefetched_context="\n\n".join(prefetched_chunks),
         prefetched_tools=prefetched_tools,
+        prefetched_chunks=prefetched_chunks,
     )
 
     title = _choose_card_title(called_tools, q)
