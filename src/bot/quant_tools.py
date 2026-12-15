@@ -189,16 +189,23 @@ def get_market_clock_banner(latest_trade_date: str | None = None) -> str:
         status = "盘后已收盘"
     td = latest_trade_date or get_latest_trade_date()
     wd_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    past_items = []
+    for offset in range(3, 0, -1):
+        past_dt = now - timedelta(days=offset)
+        p_wd = wd_names[past_dt.weekday()]
+        rest_tag = "休" if past_dt.weekday() >= 5 else ""
+        past_items.append(f"{past_dt.strftime('%m-%d')}({p_wd}{rest_tag})")
     cal_items = []
     for offset in range(1, 6):
         fut_dt = now + timedelta(days=offset)
         f_wd = wd_names[fut_dt.weekday()]
         rest_tag = "休" if fut_dt.weekday() >= 5 else ""
         cal_items.append(f"{fut_dt.strftime('%m-%d')}({f_wd}{rest_tag})")
+    past_str = "｜".join(past_items)
     cal_str = "｜".join(cal_items)
     banner = (
         f"【当前真实时间】{now.strftime('%Y-%m-%d %H:%M')}（{wd_cn} · {status}｜本地数仓最新已收盘交易日：{td}）\n"
-        f"【未来5日日历对照（严禁算错星期几）】{cal_str}"
+        f"【过去3日与未来5日日历对照（严禁算错星期几）】过去：{past_str} ◀ 今日{now.strftime('%m-%d')}({wd_cn}) ▶ 未来：{cal_str}"
     )
     try:
         from src.jobs.catchup_sync import check_data_freshness
@@ -705,9 +712,18 @@ def get_stock_xray_context(code: str) -> str:
             chg_pct = ((last_px / pre_c) - 1.0) * 100.0 if (last_px > 0 and pre_c > 0) else 0.0
             vwap_val = float(r.get("vwap") or 0.0)
             vwap_s = f"｜分时均线 {vwap_val:.2f}" if vwap_val > 0 else ""
+            nm_s = str(r.get("name") or "")
+            lim_ratio = 0.05 if ("ST" in nm_s.upper()) else (0.20 if c.startswith(("300", "301", "688")) else 0.10)
+            lim_s = ""
+            if pre_c > 0 and last_px > 0:
+                td_dn = round(pre_c * (1.0 - lim_ratio), 2)
+                td_up = round(pre_c * (1.0 + lim_ratio), 2)
+                nxt_dn = round(last_px * (1.0 - lim_ratio), 2)
+                nxt_up = round(last_px * (1.0 + lim_ratio), 2)
+                lim_s = f"｜今日涨跌停 {td_up:.2f}/{td_dn:.2f}｜次日参考涨跌停(按现价±{int(lim_ratio*100)}%) {nxt_up:.2f}/{nxt_dn:.2f}"
             parts.append(
                 f"【{q_label}】{r['name']}({c}) 现价/收盘 {last_px:.2f} 元({chg_pct:+.2f}%)｜开盘 {r['open_px']}({r['open_pct']:+.2f}%)｜"
-                f"前收 {pre_c:.2f}{vwap_s}｜{amt_label} {live_amt_yi:.2f} 亿"
+                f"前收 {pre_c:.2f}{vwap_s}｜{amt_label} {live_amt_yi:.2f} 亿{lim_s}"
             )
     except Exception as exc:
         parts.append(f"【{q_label}】拉取失败({exc})")
@@ -857,20 +873,40 @@ def get_stock_xray_context(code: str) -> str:
 
     # 5. Recent Eastmoney announcements (positive catalyst + negative veto)
     try:
-        ann = fetch_stock_announcements(c, page_size=12)
+        ann = fetch_stock_announcements(c, page_size=20)
         if not ann.empty:
             neg_rows = ann[ann["is_neg_veto"] == 1]
             cat_rows = ann[ann["catalyst_type"] != "NONE"]
-            # Always prioritize veto + catalyst rows before filling remaining recent titles (up to 8)
+            # Rank: 1) negative veto & hard catalysts, 2) substantive announcements (is_excluded==0), 3) routine attachments
             important = ann[(ann["is_neg_veto"] == 1) | (ann["catalyst_type"] != "NONE")]
-            others = ann[(ann["is_neg_veto"] == 0) & (ann["catalyst_type"] == "NONE")]
-            shown = pd.concat([important, others], ignore_index=True).head(8)
+            substantive = ann[
+                (ann["is_neg_veto"] == 0)
+                & (ann["catalyst_type"] == "NONE")
+                & (ann.get("is_excluded", 0) == 0)
+            ]
+            routine = ann[
+                (ann["is_neg_veto"] == 0)
+                & (ann["catalyst_type"] == "NONE")
+                & (ann.get("is_excluded", 0) == 1)
+            ]
+            max_show = 12
+            shown = pd.concat([important, substantive, routine], ignore_index=True).head(max_show)
+
+            def _fmt_ann_ts(ts_val: Any) -> str:
+                s = str(ts_val or "").strip()
+                if len(s) >= 16 and not s.endswith("00:00:00") and s[11:16] != "00:00":
+                    return s[:16]
+                return s[:10]
+
             recent_titles = [
-                f"  - [{r['publish_ts'][:10]}] ({r['catalyst_type']}{'|🚨负面否决' if r['is_neg_veto'] else ''}) {r['title']}"
+                f"  - [{_fmt_ann_ts(r['publish_ts'])}] ({r['catalyst_type']}{'|🚨负面否决' if r['is_neg_veto'] else ''}) {r['title']}"
                 for _, r in shown.iterrows()
             ]
+            omitted = max(0, len(ann) - len(shown))
+            omit_note = f"（另有 {omitted} 条程序性附件/较早公告未展开，严禁据此断言某公告不存在）" if omitted > 0 else ""
             parts.append(
-                f"【近期东财公告（近{len(ann)}条）】命中硬催化 {len(cat_rows)} 条，命中负面排雷 {len(neg_rows)} 条：\n" + "\n".join(recent_titles)
+                f"【近期东财公告（拉取{len(ann)}条，展示前{len(shown)}条）】命中硬催化 {len(cat_rows)} 条，命中负面排雷 {len(neg_rows)} 条{omit_note}：\n"
+                + "\n".join(recent_titles)
             )
     except Exception as exc:
         parts.append(f"【近期公告】拉取失败({exc})")
@@ -1868,19 +1904,70 @@ def search_financial_news_context(keyword: str = "", limit: int = 12) -> str:
         out.extend(base_news.splitlines()[1 : min(7, len(base_news.splitlines()))])
 
     wh = DuckDBWarehouse()
+    ann_limit = max(12, min(25, int(limit or 12)))
+    kw_tokens = [tok.strip() for tok in re.split(r"[\s:：,，;；]+", kw) if tok.strip()]
+    resolved_code, _, is_inv_code = _resolve_single_stock(kw_tokens[0] if kw_tokens else kw)
+    if is_inv_code:
+        resolved_code = ""
+    ann_matched = False
     if wh.has_table("announcements"):
         try:
-            ann = wh.query(
-                "SELECT publish_ts, code, title, catalyst_type, is_neg_veto FROM announcements WHERE title LIKE ? OR code = ? ORDER BY publish_ts DESC LIMIT 8",
-                [f"%{kw}%", kw],
+            where_clauses: list[str] = []
+            sql_params: list[Any] = []
+            if len(kw_tokens) > 1:
+                tok_conds = []
+                for tok in kw_tokens[:4]:
+                    tok_conds.append("title LIKE ?")
+                    sql_params.append(f"%{tok}%")
+                where_clauses.append("(" + " AND ".join(tok_conds) + ")")
+            else:
+                where_clauses.append("title LIKE ?")
+                sql_params.append(f"%{kw}%")
+            if resolved_code:
+                if len(kw_tokens) > 1:
+                    # Stock code + remaining topic keywords
+                    sub_toks = [t for t in kw_tokens[1:4] if t]
+                    if sub_toks:
+                        sub_sql = " AND ".join(["title LIKE ?"] * len(sub_toks))
+                        where_clauses.append(f"(code = ? AND {sub_sql})")
+                        sql_params.append(resolved_code)
+                        sql_params.extend([f"%{t}%" for t in sub_toks])
+                else:
+                    where_clauses.append("code = ?")
+                    sql_params.append(resolved_code)
+            sql = (
+                f"SELECT publish_ts, code, title, catalyst_type, is_neg_veto FROM announcements "
+                f"WHERE {' OR '.join(where_clauses)} ORDER BY publish_ts DESC LIMIT {ann_limit}"
             )
+            ann = wh.query(sql, sql_params)
             if not ann.empty:
-                out.append("• 本地公告库命中：")
+                ann_matched = True
+                out.append(f"• 本地公告库命中（{len(ann)} 条）：")
                 for _, r in ann.iterrows():
                     flag = "🚨负面" if int(r["is_neg_veto"]) else str(r["catalyst_type"])
-                    out.append(f"  - [{str(r['publish_ts'])[:10]}] {r['code']} ({flag}) {r['title']}")
+                    pts = str(r["publish_ts"] or "")
+                    ts_disp = pts[:16] if (len(pts) >= 16 and not pts.endswith("00:00:00") and pts[11:16] != "00:00") else pts[:10]
+                    out.append(f"  - [{ts_disp}] {r['code']} ({flag}) {r['title']}")
         except Exception as exc:
             log.warning("Local announcement search failed: %s", exc)
+    # Live Eastmoney announcement fallback when local warehouse missed a stock-specific query
+    if not ann_matched and resolved_code:
+        try:
+            live_ann = fetch_stock_announcements(resolved_code, page_size=25)
+            if not live_ann.empty:
+                sub_toks = [t for t in kw_tokens[1:] if t] if len(kw_tokens) > 1 else []
+                if sub_toks:
+                    mask = live_ann["title"].astype(str).apply(lambda s: all(t in s for t in sub_toks))
+                    live_ann = live_ann[mask]
+                if not live_ann.empty:
+                    out.append(f"• 实时东财公告命中（{len(live_ann.head(ann_limit))} 条）：")
+                    for _, r in live_ann.head(ann_limit).iterrows():
+                        flag = "🚨负面" if int(r["is_neg_veto"]) else str(r["catalyst_type"])
+                        pts = str(r["publish_ts"] or "")
+                        ts_disp = pts[:16] if (len(pts) >= 16 and not pts.endswith("00:00:00") and pts[11:16] != "00:00") else pts[:10]
+                        out.append(f"  - [{ts_disp}] {r['code']} ({flag}) {r['title']}")
+        except Exception as exc:
+            log.warning("Live announcement search fallback failed for %s: %s", resolved_code, exc)
     return "\n".join(out)
 
 
@@ -2236,6 +2323,38 @@ def manage_portfolio_and_watchlist_context(
             log.warning("Auto-cleanup closed alerts failed for %s: %s", code_k, exc)
         return notes
 
+    def _sync_realized_pnl_to_capital(acc_type: str, tr_name: str, sell_shares: int, entry_px_v: float, exit_px_v: float) -> float:
+        """Adjust persistent account_total_yuan by realized PnL on live-account sells so total equity & cash stay accurate."""
+        if str(acc_type or tr_name or "") == "SIM_SHORT":
+            return 0.0
+        if sell_shares <= 0 or entry_px_v <= 0 or exit_px_v <= 0:
+            return 0.0
+        realized = round((float(exit_px_v) - float(entry_px_v)) * int(sell_shares), 2)
+        if abs(realized) < 0.5:
+            return realized
+        try:
+            old_tot = get_account_total_yuan(ops)
+            new_tot = round(old_tot + realized, 2)
+            if new_tot >= 1000.0:
+                ops.set_setting("account_total_yuan", f"{new_tot:.2f}")
+        except Exception as exc:
+            log.warning("Failed to sync realized PnL to account_total_yuan: %s", exc)
+        return realized
+
+    def _format_cash_snapshot_line() -> str:
+        """Return authoritative post-trade cash & short-budget line so LLM never hand-computes set_account_capital."""
+        try:
+            ci = compute_account_cash_summary(ops)
+            return (
+                f"\n- 💰 **最新统一资金快照（系统已自动重算，严禁自行手算再次调用 `set_account_capital`）**："
+                f"参考总资产 `{ci['total_yuan']:.0f}` 元｜长线已用 `{ci['long_yuan']:.0f}` 元｜"
+                f"实盘短线已用 `{ci['short_yuan']:.0f}` 元（`{ci['short_pct']*100:.1f}%`）｜"
+                f"估算可用现金 **`{ci['avail_cash_yuan']:.0f}` 元**（`{ci['cash_pct']*100:.1f}%`）｜"
+                f"情绪 `{ci['regime_state']}` 短线剩余可新开 `{ci['remaining_short_budget_yuan']:.0f}` 元。"
+            )
+        except Exception:
+            return ""
+
     if act == "reduce_position":
         if price <= 0 or int(shares) <= 0:
             return f"部分减仓记录失败：请同时提供卖出价 price({price}) 与卖出股数 shares({shares})。"
@@ -2256,10 +2375,16 @@ def manage_portfolio_and_watchlist_context(
                 "UPDATE positions SET status='CLOSED', exit_date=?, exit_price=?, exit_reason=?, pnl_pct=?, updated_at=? WHERE pos_id=?",
                 (today, float(price), note or "全部减仓平仓", pnl_pct, now_s, pid),
             )
+            _sync_realized_pnl_to_capital(
+                str(row.get("account_type") or ""), str(row.get("track") or ""), cur_sh if cur_sh > 0 else sell_sh, entry_px, float(price)
+            )
             c_notes = _cleanup_closed_position_side_effects(c)
             c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
-            return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）{c_str}。"
+            return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）{c_str}。{_format_cash_snapshot_line()}"
         rem_sh = cur_sh - sell_sh
+        _sync_realized_pnl_to_capital(
+            str(row.get("account_type") or ""), str(row.get("track") or ""), sell_sh, entry_px, float(price)
+        )
         total_yuan = get_account_total_yuan(ops)
         old_pct = float(row.get("pos_pct") or 0.10)
         new_pct = round((rem_sh * entry_px) / total_yuan, 4) if (total_yuan > 0 and entry_px > 0) else round(old_pct * (rem_sh / cur_sh), 4)
@@ -2320,7 +2445,7 @@ def manage_portfolio_and_watchlist_context(
         return (
             f"✅ 已记录部分减仓：`{c} {nm}` 卖出 **`{sell_sh}` 股** @ `{price:.2f}`（原成本 `{entry_px:.2f}`｜该笔盈亏 **`{pnl_pct:+.2f}%`**）。\n"
             f"- 剩余持仓：`{rem_sh}` 股（估算仓位 `{new_pct*100:.1f}%`）｜**双口径成本参考**：原买入价 `{entry_px:.2f}` 元 / 理论摊薄成本(含已实现盈亏) **`{diluted_cost:.3f}` 元**（若券商显示摊薄成本有差异，可用 `update_position` 同步券商口径，修改旧提醒请用 `update_price_alert` 原子更新）。"
-            f"{al_sync_note}{al_list_note}"
+            f"{al_sync_note}{al_list_note}{_format_cash_snapshot_line()}"
         )
 
     if act == "add_watchlist":
@@ -2360,7 +2485,7 @@ def manage_portfolio_and_watchlist_context(
             (c, nm, tr, acc, cur_reg, today, float(price), int(shares), norm_pct, norm_note, now_s),
         )
         note_str = f"｜备注：{norm_note}" if norm_note else ""
-        return f"✅ 已记录开仓：`{c} {nm}`｜账户 `{acc}`｜轨道 `{tr}`｜情绪 `{cur_reg}`｜成本 `{price:.2f}` 元｜股数 `{int(shares)}`｜仓位 `{norm_pct*100:.0f}%`{note_str}。"
+        return f"✅ 已记录开仓：`{c} {nm}`｜账户 `{acc}`｜轨道 `{tr}`｜情绪 `{cur_reg}`｜成本 `{price:.2f}` 元｜股数 `{int(shares)}`｜仓位 `{norm_pct*100:.0f}%`｜⚠️T+1今日不可卖{note_str}。{_format_cash_snapshot_line()}"
 
     if act == "update_position":
         open_pos = ops.query_df(
@@ -2416,18 +2541,24 @@ def manage_portfolio_and_watchlist_context(
             (new_tr, new_acc, new_px, new_sh, new_pct, new_note, now_s, pid),
         )
         sync_hints: list[str] = []
-        # Synchronize long-term memory items when track/account changes so stale thesis NEVER conflicts with live position!
-        if new_tr != old_tr or new_acc != old_acc:
+        # Synchronize long-term memory items whenever track, account, shares, OR price changes so stale thesis NEVER conflicts with live position!
+        if new_tr != old_tr or new_acc != old_acc or new_sh != old_sh or abs(new_px - old_px) >= 1e-4:
             try:
                 old_mems = ops.query_df(
                     "SELECT id, chat_id FROM bot_memory_items WHERE entity_code = ? AND status = 'active'",
                     (c,),
                 )
                 target_chat = str(old_mems["chat_id"].iloc[0]) if not old_mems.empty else "global"
-                mem_content = (
-                    f"持仓改轨同步：{c} {nm}（{new_sh}股 @ {new_px:.2f}元）已由 {old_tr}/{old_acc} 调整为 "
-                    f"{new_tr}/{new_acc}。最新纪律：{new_note[:120] if new_note else '按新轨道纪律执行'}"
-                )
+                t1_tag = "（今日新建仓·T+1今日不可卖）" if entry_dt == today else (f"（建仓{entry_dt}）" if entry_dt else "")
+                if new_tr != old_tr or new_acc != old_acc:
+                    mem_content = (
+                        f"持仓改轨同步：{c} {nm}（{new_sh}股 @ {new_px:.2f}元{t1_tag}）已由 {old_tr}/{old_acc} 调整为 "
+                        f"{new_tr}/{new_acc}。最新纪律：{new_note[:100] if new_note else '按新轨道纪律执行'}"
+                    )
+                else:
+                    mem_content = (
+                        f"持仓同步：{c} {nm} 当前持有 {new_sh}股 @ 成本{new_px:.2f}元{t1_tag}，按 {new_tr}/{new_acc} 跟踪。"
+                    )
                 ops.execute(
                     """
                     INSERT INTO bot_memory_items (chat_id, category, entity_code, content, salience, valid_until, status, source, created_at, updated_at)
@@ -2450,9 +2581,9 @@ def manage_portfolio_and_watchlist_context(
                             "UPDATE bot_memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
                             (new_mid, now_s, int(mid)),
                         )
-                    sync_hints.append(f"已自动将旧轨道记忆({len(old_mems)}条)置为失效并写入新轨道记忆#{new_mid}")
+                    sync_hints.append(f"已自动将旧持仓记忆({len(old_mems)}条)置为失效并同步最新记忆#{new_mid}")
                 elif new_mid is not None:
-                    sync_hints.append(f"已写入新轨道记忆#{new_mid}")
+                    sync_hints.append(f"已同步最新持仓记忆#{new_mid}")
             except Exception as exc:
                 log.warning("Memory sync on update_position failed for %s: %s", c, exc)
 
@@ -2478,7 +2609,8 @@ def manage_portfolio_and_watchlist_context(
             except Exception:
                 pass
         hint_str = ("｜" + "；".join(sync_hints)) if sync_hints else ""
-        return f"✅ 已更新持仓 `#{pid}` `{c} {nm}`｜账户 `{new_acc}`｜轨道 `{new_tr}`｜成本 `{new_px:.2f}` 元｜股数 `{new_sh}`｜仓位 `{new_pct*100:.0f}%`{hint_str}。"
+        t1_disp = "｜⚠️T+1今日不可卖" if entry_dt == today else (f"｜建仓{entry_dt}" if entry_dt else "")
+        return f"✅ 已更新持仓 `#{pid}` `{c} {nm}`｜账户 `{new_acc}`｜轨道 `{new_tr}`｜成本 `{new_px:.2f}` 元｜股数 `{new_sh}`｜仓位 `{new_pct*100:.0f}%`{t1_disp}{hint_str}。{_format_cash_snapshot_line()}"
 
     if act == "delete_position":
         open_pos = ops.query_df(
@@ -2504,6 +2636,7 @@ def manage_portfolio_and_watchlist_context(
             return f"未找到 `{c} {nm}` 的 OPEN 持仓记录。"
         pid = int(open_pos["pos_id"].iloc[0])
         entry_px = float(open_pos["entry_price"].iloc[0])
+        close_sh = int(open_pos["shares"].iloc[0] or 0) or int(shares or 0)
         pnl_pct = ((float(price) / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
         ops.execute(
             """
@@ -2513,12 +2646,15 @@ def manage_portfolio_and_watchlist_context(
             """,
             (today, float(price), note or "飞书指令平仓", note or "", pnl_pct, now_s, pid),
         )
+        _sync_realized_pnl_to_capital(
+            str(open_pos["account_type"].iloc[0] or ""), str(open_pos["track"].iloc[0] or ""), close_sh, entry_px, float(price)
+        )
         c_notes = _cleanup_closed_position_side_effects(c)
         c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
         extra = ""
         if pnl_pct <= -3.0:
             extra = "\n📝 **复盘提醒**：本笔亏损达到 `-3%` 以上，建议直接回一句 `记住教训：...`（追高违纪 / 龙头核按钮拖累 / 炸板未走），自动沉淀进你的错题本！"
-        return f"✅ 已记录平仓：`{c} {nm}`｜成本 `{entry_px:.2f}` → 卖出 `{price:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**（原因：{note or '手动平仓'}）{c_str}。{extra}"
+        return f"✅ 已记录平仓：`{c} {nm}`｜成本 `{entry_px:.2f}` → 卖出 `{price:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**（原因：{note or '手动平仓'}）{c_str}。{_format_cash_snapshot_line()}{extra}"
 
     return f"不支持的 portfolio action: `{act}`。"
 
@@ -2904,8 +3040,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "price": {"type": "number", "description": "买入或卖出成交价"},
                     "shares": {"type": "integer", "description": "股数（open_position/update_position 为持有股数，reduce_position 为本次卖出股数）"},
                     "pos_pct": {"type": "number", "description": "仓位占比(0-1)，如 0.44 表示 44%；update_position 不修改可留空"},
-                    "total_capital_yuan": {"type": "number", "description": "set_account_capital 时使用：用户最新的账户总资产(元)，如转出资金后为 21535"},
-                    "available_cash_yuan": {"type": "number", "description": "set_account_capital 时使用：若用户只告知最新可用现金(元，如 5747)，系统自动加上实盘持仓市值反算最新总资产"},
+                    "total_capital_yuan": {"type": "number", "description": "仅在用户明确报出券商真实总资产或出入金时使用（如转出资金后为 21535）；严禁在买卖股票后自行手算调用 set_account_capital！"},
+                    "available_cash_yuan": {"type": "number", "description": "仅在用户明确报出券商端最新可用现金或新入金到账时使用；买卖平仓/减仓已由系统自动重算现金，严禁自行口算现金调用！"},
                     "target_buy_px": {"type": "number", "description": "可选，加自选时设置的目标低吸提醒价（元）"},
                     "trigger_px": {"type": "number", "description": "设置盘中自动提醒时的触发价（元）"},
                     "direction": {"type": "string", "enum": ["LTE", "GTE"], "description": "触发方向：LTE(跌破/<=，用于止损或低吸) 或 GTE(突破/>=，用于止盈或突破)"},

@@ -32,7 +32,9 @@ POS_NOISE_EXCLUDE = re.compile(
 NEG_VETO_PATTERN = re.compile(
     r"减持|减持计划|澄清公告|不涉及|问询函|关注函|监管工作函|监管函|监管警示|通报批评|纪律处分|"
     r"立案调查|立案告知书|业绩预亏|预亏|退市风险|终止上市|面值退市|低于1元|强赎|"
-    r"严重异常波动|停牌核查|重点监控|违规担保|资金占用|风险提示.*终止"
+    r"严重异常波动|停牌核查|重点监控|违规担保|资金占用|风险提示.*终止|"
+    r"募投.{0,10}(?:延期|终止|变更|调减|取消)|调减募集资金|"
+    r"(?:调减|变更|终止).{0,16}永久补充流动资金|重大合同终止|放弃.{0,12}优先认购权"
 )
 
 # Severe regulatory/delisting red cards looked back 60 calendar days
@@ -82,7 +84,9 @@ def fetch_stock_announcements(
     for it in items:
         art_code = str(it.get("art_code") or "")
         title = str(it.get("title") or "").strip()
-        pub_ts = str(it.get("notice_date") or it.get("display_time") or "").strip()[:19]
+        disp_ts = str(it.get("display_time") or "").strip()[:19]
+        notice_ts = str(it.get("notice_date") or "").strip()[:19]
+        pub_ts = disp_ts if (disp_ts and not disp_ts.endswith("00:00:00")) else (notice_ts or disp_ts)
         cat, is_noise, is_neg = classify_announcement_title(title)
         eff_td = map_publish_ts_to_trade_date(pub_ts, trading_dates) if trading_dates else pub_ts[:10]
         rows.append(

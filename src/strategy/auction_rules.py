@@ -83,10 +83,12 @@ def evaluate_auction_0925(
                 if track_s == "TRACK1_RELAY" and auc_yi < min_abs_yi:
                     reasons.append(f"竞价绝对额不足({auc_yi:.2f}亿<{min_abs_yi:.2f}亿，虚高易回落)")
                 if prev_amt_yi > 0:
-                    if auc_ratio > float(cfg["auc_ratio_dump"]):
-                        reasons.append(f"竞价爆量抢跑出货(量比{auc_ratio:.2f}>0.30)")
-                    elif auc_ratio < float(cfg["auc_ratio_min"]):
-                        reasons.append(f"竞价承接偏弱(量比{auc_ratio:.2f}<0.06)")
+                    dump_th = float(cfg["auc_ratio_dump"])
+                    min_th = float(cfg["auc_ratio_min"])
+                    if auc_ratio > dump_th:
+                        reasons.append(f"竞价爆量抢跑出货(量比{auc_ratio:.3f}>{dump_th:.2f})")
+                    elif auc_ratio < min_th:
+                        reasons.append(f"竞价承接偏弱(量比{auc_ratio:.3f}<{min_th:.2f})")
 
             if theme_nuclear.get(th, False) and r.get("role") != "SPACE_LEADER":
                 reasons.append(f"主题材[{th}]龙头竞价核按钮")

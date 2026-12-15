@@ -94,7 +94,7 @@ def record_predictions_from_turn(
 
     code_hint_s = f"\n\n【本轮工具已核验股票代码参考（严禁臆造代码）】\n{', '.join(tool_codes[:12])}" if tool_codes else ""
     user_p = f"【用户问题】\n{user_text[:400]}{code_hint_s}\n\n【AI 助理回复】\n{assistant_reply[:2400]}"
-    raw = _call_economy_llm(sys_p, user_p, max_tokens=500)
+    raw = _call_economy_llm(sys_p, user_p, max_tokens=500, disable_thinking=True)
     parsed = _parse_json_block(raw)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("predictions"), list):
         return 0

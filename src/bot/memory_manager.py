@@ -47,7 +47,7 @@ def _call_economy_llm(
     system_prompt: str,
     user_prompt: str,
     max_tokens: int = 800,
-    disable_thinking: bool = False,
+    disable_thinking: bool = True,
 ) -> str:
     """Fast, low-cost economy LLM call dedicated to background memory filtering, consolidation, and Red-Team critic."""
     api_key = (os.getenv("LLM_API_KEY") or "").strip()
@@ -230,11 +230,12 @@ def maybe_compress_session_summary(chat_id: str, ops: OpsDB | None = None) -> bo
     sys_p = (
         "你是会话摘要压缩器。请把【已有摘要】与【新增历史对话】合并压缩为 220 字以内的中文摘要。\n"
         "只保留：用户正在研究哪些股票/主题、用户提出的核心疑问与前提条件、助理给出的关键结论框架。\n"
-        "硬红线：必须严格区分“助理建议操作”与“用户已确认成交”！除非用户明确说出已成交的价格/股数，否则一律写“助理建议清仓/止损（待执行）”，严禁把建议错写成“已清仓/已止损/已买入”！\n"
-        "严禁照抄过时的盘口价格细节，不要输出多余寒暄。"
+        "硬红线：①必须严格区分“助理建议操作”与“用户已确认成交”，除非用户明确说出已成交的价格/股数，否则一律写“助理建议清仓/止损（待执行）”，严禁把建议错写成“已清仓/已止损/已买入”；"
+        "②严禁在摘要里保留易过期的具体可用现金数字或旧持仓股数（账户资金与持仓股数以数据库实时锚点为准）；\n"
+        "严禁照抄过时的盘口价格细节，不要输出多余寒暄，确保句子完整不被截断。"
     )
     user_p = f"【已有摘要】\n{summary or '（无）'}\n\n【新增历史对话】\n{transcript}"
-    new_sum = _call_economy_llm(sys_p, user_p, max_tokens=400)
+    new_sum = _call_economy_llm(sys_p, user_p, max_tokens=500, disable_thinking=True)
     if new_sum:
         ops.save_session_summary(chat_id, new_sum, to_compress[-1]["id"])
         log.info("Compressed L1 session summary for chat=%s up to msg_id=%d", chat_id, to_compress[-1]["id"])
@@ -400,12 +401,25 @@ def govern_memory_turn(
 输出格式（严格 JSON，不要额外解释）：
 {"actions": [{"op": "ADD|UPDATE|DELETE", "target_id": null或整数, "category": "USER_PREF|TRADE_LESSON|STOCK_THESIS", "entity_code": "6位代码或空字符串", "content": "精炼的一句话事实(<=80字)", "salience": 0.75, "ttl_days": 0或21}]}"""
 
+        pos_anchor_txt = "（当前空仓）"
+        try:
+            open_pos_df = ops.query_df(
+                "SELECT code, name, shares, entry_price, entry_date, track FROM positions WHERE status = 'OPEN' ORDER BY pos_id ASC"
+            )
+            if not open_pos_df.empty:
+                pos_anchor_txt = "；".join(
+                    f"{r['code']}{r['name']}({int(r.get('shares') or 0)}股@{float(r.get('entry_price') or 0):.2f}/建仓{str(r.get('entry_date') or '')[:10]}/{r.get('track')})"
+                    for _, r in open_pos_df.iterrows()
+                )
+        except Exception:
+            pass
         user_p = (
+            f"【数据库实时持仓权威事实（写STOCK_THESIS股数/成本必须严格以此为准，严禁采信回复中的旧数字或口误）】\n{pos_anchor_txt}\n\n"
             f"【当前活跃长期记忆】\n{existing_txt}\n\n"
             f"【本轮用户原话】\n{user_text[:800]}\n\n"
-            f"【本轮助理回复摘要】\n{assistant_reply[:400]}"
+            f"【本轮助理回复摘要】\n{assistant_reply[:800]}"
         )
-        raw = _call_economy_llm(sys_p, user_p, max_tokens=600)
+        raw = _call_economy_llm(sys_p, user_p, max_tokens=600, disable_thinking=True)
         parsed = _parse_json_block(raw)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("actions"), list):
             return {"added": 0, "updated": 0, "deleted": 0}
@@ -549,7 +563,7 @@ def run_memory_consolidation(ops: OpsDB | None = None) -> dict[str, int]:
                     f"你是记忆整理器。请把下面过于零散的 `{cat}` 记忆合并去重，压缩为 2-4 条高度精炼、无冲突的新记忆。\n"
                     '严格输出 JSON：{"merged": [{"content": "...", "salience": 0.8}]}'
                 )
-                raw = _call_economy_llm(sys_p, items_txt, max_tokens=500)
+                raw = _call_economy_llm(sys_p, items_txt, max_tokens=500, disable_thinking=True)
                 parsed = _parse_json_block(raw)
                 if isinstance(parsed, dict) and isinstance(parsed.get("merged"), list) and parsed["merged"]:
                     vu = (now + timedelta(days=21)).strftime("%Y-%m-%d") if cat == "STOCK_THESIS" else ""

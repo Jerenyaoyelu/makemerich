@@ -448,7 +448,12 @@ def _run_bear_red_team_critic(user_query: str, tool_evidence: str) -> str:
 
         sys_p = (
             "你是A股私募独立风控部【分级风控审核官（Red Team）】。职责是把风险严格分成两档，既拦截致命地雷，又绝不因吹毛求疵误杀真正的高赔率主线核心：\n"
-            "【🔴 硬否决项（命中任意1条须直接判❌）】：①违背已有止损线/短线可用额度已为0/单笔<2000元佣金死区；②财务硬伤(净现比<0、负债≥70%、大额解禁、负面公告)；③无概念主线且无行业梯队的孤立缩量破位杂毛；④监管剩<2板或S0退潮/高潮日追普通1–2板。\n"
+            "【🔴 硬否决项（命中任意1条须直接判❌，绝不可授权🟢）】：\n"
+            "①违背已有止损线/短线可用额度已为0/单笔<2000元佣金死区；\n"
+            "②财务或公告硬伤（净现比<0、负债≥70%、大额解禁、负面公告如减持/立案/募投延期/调减募资永久补流等）；\n"
+            "③无概念主线且无行业梯队的孤立缩量破位杂毛；\n"
+            "④监管剩<2板或S0退潮/高潮日追普通1–2板；\n"
+            "⑤纯脉冲跟风陷阱：非板块前排（跟随股）且同时满足【近5日主力资金持续净流出(全负或合计为负) + 近30日无龙虎榜且公募外资占比<2% + 筹码重套牢(获利盘<35%且上方套牢峰距现价<8%)】。\n"
             "【🟡 可管理的交易波动（不构成一票否决）】：主线前排正常高换手、次日分歧预期、适度获利盘或T+1常规波动。\n"
             "【严格数据核对禁令】：①1手金额必须严格按工具中的`现价×100`精确计算，严禁估算或编造股价；②严禁把单个申万行业的涨停家数（如“通用设备今日主板涨停=3家”）误读为全市场非ST涨停总数或“情绪冰点”；③提问含多只股票时必须逐只核验，不得漏评。\n"
             "请严格基于下方真实数据，先明确标注【🔴 硬否决项：有/无】再列出最多 3 条具体风险（每条≤45字，带具体数字）。若确实无任何🔴硬否决项，明确写“无🔴硬否决，仅提示1–2条🟡可控波动，授权主模型按赔率给🟢”。严禁编造数据。"
@@ -950,7 +955,7 @@ def route_and_answer(
         since_7d = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
         try:
             open_pos_df = ops.query_df(
-                "SELECT code, name, shares, entry_price, track, account_type FROM positions WHERE status = 'OPEN' ORDER BY pos_id ASC"
+                "SELECT code, name, shares, entry_price, entry_date, track, account_type FROM positions WHERE status = 'OPEN' ORDER BY pos_id ASC"
             )
             if open_pos_df is not None and not open_pos_df.empty:
                 for _, pr in open_pos_df.iterrows():
@@ -1003,11 +1008,14 @@ def route_and_answer(
         has_open = open_pos_df is not None and not open_pos_df.empty
         has_today_closed = today_closed_df is not None and not today_closed_df.empty
         if not needs_pos_prefetch and (has_open or has_today_closed):
+            def _fmt_open_anchor(r: Any) -> str:
+                ed = str(r.get("entry_date") or "")[:10]
+                t1_tag = "⚠️T+1今日不可卖" if ed == today_ymd else (f"建仓{ed}·今日可卖" if ed else "")
+                suffix = f"/{t1_tag}" if t1_tag else ""
+                return f"{r['code']}{r['name']}({int(r.get('shares') or 0)}股@{float(r.get('entry_price') or 0):.2f}/{r.get('track')}{suffix})"
+
             open_s = (
-                "；".join(
-                    f"{r['code']}{r['name']}({int(r.get('shares') or 0)}股@{float(r.get('entry_price') or 0):.2f}/{r.get('track')})"
-                    for _, r in open_pos_df.iterrows()
-                )
+                "；".join(_fmt_open_anchor(r) for _, r in open_pos_df.iterrows())
                 if has_open
                 else "无"
             )
@@ -1019,10 +1027,23 @@ def route_and_answer(
                 if has_today_closed
                 else "无"
             )
+            cash_anchor_line = ""
+            try:
+                from src.bot.live_guardian import compute_account_cash_summary
+
+                ci_a = compute_account_cash_summary(ops)
+                cash_anchor_line = (
+                    f"\n- 账户资金锚点：总资产 `{ci_a['total_yuan']:.0f}` 元｜"
+                    f"实盘短线已用 `{ci_a['short_yuan']:.0f}` 元｜"
+                    f"可用现金 `{ci_a['avail_cash_yuan']:.0f}` 元｜"
+                    f"短线剩余可新开预算 `{ci_a['remaining_short_budget_yuan']:.0f}` 元（严禁引用历史旧现金数！）"
+                )
+            except Exception:
+                pass
             prefetched_chunks.append(
-                f"【实盘持仓状态锚点（数据库唯一事实，严禁将助理历史建议当作用户已成交）】\n"
+                f"【实盘持仓状态锚点（数据库唯一事实，严禁将助理历史建议当作用户已成交，亦严禁把今日新建仓当成可今日卖出的老仓）】\n"
                 f"- 当前仍在持仓(OPEN)：{open_s}\n"
-                f"- 今日已平仓(CLOSED)：{closed_s}"
+                f"- 今日已平仓(CLOSED)：{closed_s}{cash_anchor_line}"
             )
 
     memory_block = build_memory_prompt_block(user_query=q, mentioned_codes=mentioned_codes, ops=ops) if is_owner else ""

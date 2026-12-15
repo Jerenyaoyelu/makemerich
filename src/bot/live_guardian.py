@@ -738,6 +738,14 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
         triggered.append({"code": code, "key": alert_key, "title": title})
         return True
 
+    # Identify positions that are 100% bought today (T+1 locked: cannot sell until next trading day)
+    t1_locked_codes: set[str] = set()
+    if not pos_df.empty and "entry_date" in pos_df.columns:
+        for code_k, grp in pos_df.groupby(pos_df["code"].astype(str)):
+            edates = [str(x or "")[:10] for x in grp["entry_date"].tolist()]
+            if edates and all(ed == today for ed in edates):
+                t1_locked_codes.add(str(code_k))
+
     # 1. Monitor custom user-configured price_alerts
     for _, al in alerts_df.iterrows():
         aid = int(al["alert_id"])
@@ -768,16 +776,25 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
         else:
             icon, color, verb = "🔔", "orange", "触及预设监控价位"
 
+        is_sell_alert = atype in ("STOP_LOSS", "REDUCE", "TAKE_PROFIT", "PROFIT")
+        defer_for_t1 = is_sell_alert and (c in t1_locked_codes)
+        t1_note = (
+            f"\n- ⚠️ **T+1 锁仓自动顺延**：该股为今日（`{today}`）新建仓，今日无法卖出；"
+            f"本提醒今日仅预警一次并保持 **`ACTIVE`**，下交易日开盘竞价自动继续生效！"
+            if defer_for_t1
+            else ""
+        )
+
         sent = _emit(
             c,
             f"CUSTOM_ALERT_{aid}",
             f"{icon} 价格触发提醒 · {c} {nm}",
             f"**现价**：**`{last_px:.2f}` 元**（今日 `{chg_pct:+.2f}%`），已{verb} **`{tpx:.2f}` 元**！\n"
             f"- **预设指令**：**{act_txt}**\n"
-            f"- **触发时间**：`{now.strftime('%H:%M:%S')}`（提醒编号 `#{aid}`）",
+            f"- **触发时间**：`{now.strftime('%H:%M:%S')}`（提醒编号 `#{aid}`）{t1_note}",
             color=color,
         )
-        if sent and int(al.get("one_shot") or 1) == 1:
+        if sent and int(al.get("one_shot") or 1) == 1 and not defer_for_t1:
             ops.mark_price_alert_triggered(aid)
 
     # 2. Monitor OPEN positions built-in guardrails
