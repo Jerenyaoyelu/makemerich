@@ -122,3 +122,67 @@ def test_crisis_intraday_transitions_and_evening_announcement_push(tmp_path):
         with patch.object(cm, "fetch_orderbook_l1", return_value={"002015": q_reseal, "002506": peer_q}):
             ev_reseal = cm.run_crisis_monitor_tick(now=datetime(2026, 12, 17, 10, 5, 0), ops=ops)
             assert "002015:RESEALED_LIMIT_DOWN" in ev_reseal
+
+
+def test_hk_peer_backfill_status_report_and_alerts(tmp_path):
+    ops = OpsDB(tmp_path / "ops.db")
+    # Simulate legacy persisted 002015 config without hk_peers or 协鑫科技 keyword
+    ops.set_setting(
+        cm._CRISIS_SETTINGS_KEY,
+        '{"002015": {"code": "002015", "name": "协鑫能科", "peers": ["002506"], "keywords": ["协鑫能科", "002015"], "enabled": true}}',
+    )
+    targets = cm.get_crisis_targets(ops)
+    assert targets["002015"]["hk_peers"] == ["03800"]
+    assert "协鑫科技" in targets["002015"]["keywords"]
+    assert "03800" in targets["002015"]["keywords"]
+    assert cm.normalize_hk_code("3800.HK") == "03800"
+
+    q_main = _mk_quote(last_px=9.10, pre_close=10.11, ld=9.10, ask1=(9.10, 300000), qts="20261217093500")
+    q_peer = _mk_quote(code="002506", name="协鑫集成", last_px=1.63, pre_close=1.81, ld=1.63, ask1=(1.63, 2500000), qts="20261217093500")
+    hk_rebound = {
+        "03800": {
+            "code": "03800",
+            "symbol": "03800.HK",
+            "name": "协鑫科技",
+            "last_px": 0.390,
+            "pre_close": 0.370,
+            "open_px": 0.380,
+            "high_px": 0.395,
+            "low_px": 0.375,
+            "pct": 5.41,
+            "vol_shares": 300000000.0,
+            "amount_hkd_yi": 1.15,
+            "quote_ts": "2026/12/17 09:42:00",
+            "delay_note": "免费源约15分钟延迟",
+        }
+    }
+
+    with patch.object(cm, "fetch_orderbook_l1", return_value={"002015": q_main, "002506": q_peer}), \
+         patch.object(cm, "fetch_hk_quotes", return_value=hk_rebound):
+        _, _, md = cm.build_crisis_status_report("002015", ops=ops, now=datetime(2026, 12, 17, 9, 42, 0), include_news=False)
+        assert "03800.HK" in md
+        assert "协鑫科技" in md
+        assert "+5.41%" in md
+        assert "港股情绪锚研判" in md
+
+    sent_cards: list[tuple[str, str, str]] = []
+    cm._INTRADAY_STATE.clear()
+    cm._LAST_ANN_POLL_TS = 1e12
+    cm._LAST_NEWS_POLL_TS = 1e12
+
+    def _fake_send(title: str, md: str, header_color: str = "blue") -> bool:
+        sent_cards.append((title, md, header_color))
+        return True
+
+    with patch.object(cm, "send_feishu_card", side_effect=_fake_send), \
+         patch.object(cm, "fetch_orderbook_l1", return_value={"002015": q_main, "002506": q_peer}), \
+         patch.object(cm, "fetch_hk_quotes", return_value=hk_rebound):
+        ev_reb = cm.run_crisis_monitor_tick(now=datetime(2026, 12, 17, 9, 42, 0), ops=ops)
+        assert "002015:HK_REBOUND_03800" in ev_reb
+        assert any("03800.HK" in c[0] and c[2] == "green" for c in sent_cards)
+
+        # 16:03 HK close preview
+        ev_cls = cm.run_crisis_monitor_tick(now=datetime(2026, 12, 17, 16, 3, 0), ops=ops)
+        assert "002015:HK_CLOSE_1602_03800" in ev_cls
+        assert any("16:02" in c[0] for c in sent_cards)
+

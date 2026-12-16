@@ -1325,9 +1325,9 @@ def start_intraday_guardian() -> None:
                         hhmm = now.strftime("%H:%M")
                         if "08:00" <= hhmm <= "23:30":
                             run_crisis_monitor_tick(now=now)
-                        if now.weekday() < 5 and ("09:15" <= hhmm <= "10:00" or "14:30" <= hhmm <= "15:02"):
+                        if now.weekday() < 5 and ("09:05" <= hhmm <= "10:00" or "14:30" <= hhmm <= "15:02"):
                             time.sleep(30)
-                        elif now.weekday() < 5 and ("10:00" < hhmm <= "11:32" or "12:58" <= hhmm < "14:30"):
+                        elif now.weekday() < 5 and ("10:00" < hhmm <= "11:32" or "12:58" <= hhmm < "14:30" or "15:02" < hhmm <= "16:10"):
                             time.sleep(60)
                         elif "08:00" <= hhmm <= "23:30":
                             time.sleep(120)

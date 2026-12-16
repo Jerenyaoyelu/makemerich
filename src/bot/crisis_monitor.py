@@ -30,17 +30,34 @@ DEFAULT_002015_CONFIG: dict[str, Any] = {
     "code": "002015",
     "name": "协鑫能科",
     "peers": ["002506"],
-    "keywords": ["协鑫能科", "002015", "协鑫集团", "朱共山", "协鑫集成", "002506"],
+    "hk_peers": ["03800"],
+    "keywords": [
+        "协鑫能科",
+        "002015",
+        "协鑫集团",
+        "朱共山",
+        "协鑫集成",
+        "002506",
+        "协鑫科技",
+        "03800",
+        "时代数字",
+        "00451",
+        "中国信达",
+        "蚂蚁鑫能",
+        "问询函",
+    ],
     "reason": "间接控股股东协鑫集团及实际控制人朱共山收到证监会《立案告知书》",
     "enabled": True,
 }
 
 _SEVERE_NEG_RE = re.compile(
     r"立案|调查|行政处罚|警示函|问询函|关注函|监管工作函|监管函|退市|ST|强平|平仓|冻结|"
-    r"轮候冻结|违约|债务逾期|违规担保|资金占用|业绩预亏|下修|募集资金.*永久补充流动资金|募投.*延期"
+    r"轮候冻结|违约|债务逾期|违规担保|资金占用|业绩预亏|下修|大额减值|资产减值|抽贷|断贷|"
+    r"银行账户.*冻结|财务总监.*辞|审计机构.*变更|会计师.*辞|非标|无法表示意见|保留意见|"
+    r"募集资金.*永久补充流动资金|募投.*延期"
 )
 _RELIEF_POS_RE = re.compile(
-    r"增持|回购|中标|重大合同|核查完成|调查结束|撤销|澄清|不涉及.*本公司|无实质影响|补充质押|解除质押"
+    r"增持|回购|中标|重大合同|核查完成|调查结束|撤销|澄清|不涉及.*本公司|无实质影响|补充质押|解除质押|国资.*入主|战略投资"
 )
 
 
@@ -51,6 +68,14 @@ def _qt_symbol(code: str) -> str:
     if c.startswith(("0", "2", "3")):
         return f"sz{c}"
     return f"bj{c}"
+
+
+def normalize_hk_code(code: str) -> str:
+    """Normalize HK stock code to 5-digit string (e.g. '3800', '03800.HK', 'hk03800' -> '03800')."""
+    s = re.sub(r"[^0-9]", "", str(code or "").strip())
+    if not s:
+        return ""
+    return s.zfill(5)[-5:]
 
 
 def _safe_float(v: Any, default: float = 0.0) -> float:
@@ -68,13 +93,30 @@ def _safe_int(v: Any, default: int = 0) -> int:
 
 
 def get_crisis_targets(ops: OpsDB | None = None) -> dict[str, dict[str, Any]]:
-    """Load enabled crisis watch targets from ops.db; auto-seed 002015 on first init."""
+    """Load enabled crisis watch targets from ops.db; auto-seed & backfill 002015 HK peer config."""
     ops = ops or OpsDB()
     raw = str(ops.get_setting(_CRISIS_SETTINGS_KEY, "") or "").strip()
     if raw:
         try:
             data = json.loads(raw)
             if isinstance(data, dict):
+                changed = False
+                cfg_002015 = data.get("002015")
+                if isinstance(cfg_002015, dict):
+                    if not cfg_002015.get("hk_peers"):
+                        cfg_002015["hk_peers"] = list(DEFAULT_002015_CONFIG["hk_peers"])
+                        changed = True
+                    kws = list(cfg_002015.get("keywords") or [])
+                    for kw in DEFAULT_002015_CONFIG["keywords"]:
+                        if kw not in kws:
+                            kws.append(kw)
+                            changed = True
+                    cfg_002015["keywords"] = kws
+                if changed:
+                    try:
+                        ops.set_setting(_CRISIS_SETTINGS_KEY, json.dumps(data, ensure_ascii=False))
+                    except Exception:
+                        pass
                 return data
         except Exception as exc:
             log.warning("Failed to parse crisis_watch_targets: %s", exc)
@@ -96,6 +138,7 @@ def enable_crisis_target(
     code: str,
     name: str = "",
     peers: list[str] | None = None,
+    hk_peers: list[str] | None = None,
     keywords: list[str] | None = None,
     reason: str = "",
     ops: OpsDB | None = None,
@@ -107,10 +150,12 @@ def enable_crisis_target(
     if c == "002015" and not existing:
         existing = dict(DEFAULT_002015_CONFIG)
     nm = name or existing.get("name") or c
+    raw_hk = hk_peers if hk_peers is not None else existing.get("hk_peers") or []
     cfg = {
         "code": c,
         "name": nm,
         "peers": [normalize_code(p) for p in (peers if peers is not None else existing.get("peers") or []) if p],
+        "hk_peers": [normalize_hk_code(p) for p in raw_hk if normalize_hk_code(p)],
         "keywords": keywords if keywords is not None else (existing.get("keywords") or [nm, c]),
         "reason": reason or existing.get("reason") or "黑天鹅/跌停专项实时盯盘",
         "enabled": True,
@@ -198,6 +243,94 @@ def fetch_orderbook_l1(codes: list[str]) -> dict[str, dict[str, Any]]:
             "quote_ts": quote_ts,
         }
     return out
+
+
+def fetch_hk_quotes(hk_codes: list[str]) -> dict[str, dict[str, Any]]:
+    """Fetch HK peer quotes via Tencent qt.gtimg.cn/q=hkXXXXX (note: free web feed has ~15-min intraday delay)."""
+    clean_codes = list(dict.fromkeys(normalize_hk_code(c) for c in hk_codes if normalize_hk_code(c)))
+    if not clean_codes:
+        return {}
+    syms = ",".join(f"hk{c}" for c in clean_codes)
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        with build_session() as s:
+            r = s.get(f"https://qt.gtimg.cn/q={syms}", timeout=6)
+            r.encoding = "gbk"
+            text = r.text
+    except Exception as exc:
+        log.warning("Tencent HK quote fetch failed (%s): %s", syms, exc)
+        return {}
+
+    for line in text.splitlines():
+        line = line.strip()
+        if '="' not in line:
+            continue
+        body = line.split('="', 1)[1].rstrip('";')
+        parts = body.split("~")
+        if len(parts) < 38:
+            continue
+        code = normalize_hk_code(parts[2])
+        if not code:
+            continue
+        name = str(parts[1]).strip()
+        last_px = _safe_float(parts[3])
+        pre_close = _safe_float(parts[4])
+        open_px = _safe_float(parts[5])
+        vol_shares = _safe_float(parts[6])
+        quote_ts = str(parts[30]).strip() if len(parts) > 30 else ""
+        pct = _safe_float(parts[32])
+        high_px = _safe_float(parts[33])
+        low_px = _safe_float(parts[34])
+        amt_hkd = _safe_float(parts[37])
+        if last_px <= 0 and open_px > 0:
+            last_px = open_px
+        if pct == 0.0 and last_px > 0 and pre_close > 0:
+            pct = round((last_px / pre_close - 1.0) * 100.0, 2)
+        out[code] = {
+            "code": code,
+            "symbol": f"{code}.HK",
+            "name": name,
+            "last_px": last_px,
+            "pre_close": pre_close,
+            "open_px": open_px,
+            "high_px": high_px,
+            "low_px": low_px,
+            "pct": pct,
+            "vol_shares": vol_shares,
+            "amount_hkd_yi": round(amt_hkd / 1e8, 3),
+            "quote_ts": quote_ts,
+            "delay_note": "免费源约15分钟延迟",
+        }
+    return out
+
+
+def _is_hk_today_quote(hq: dict[str, Any], now: datetime) -> bool:
+    qts = re.sub(r"[^0-9]", "", str(hq.get("quote_ts") or ""))
+    return (not qts) or qts.startswith(now.strftime("%Y%m%d"))
+
+
+def classify_hk_sentiment(hq: dict[str, Any]) -> tuple[str, str]:
+    """Classify HK peer mood for A-share contagion/relief reference: (badge, level='POS'|'NEUTRAL'|'WEAK'|'PANIC')."""
+    pct = float(hq.get("pct") or 0.0)
+    if pct >= 1.5:
+        return "🟢港股止跌翻红反弹", "POS"
+    if pct >= -2.0:
+        return "🟡港股止跌企稳震荡", "NEUTRAL"
+    if pct > -8.0:
+        return "🟠港股延续承压走弱", "WEAK"
+    return "🔴港股再度深跌恐慌", "PANIC"
+
+
+def format_hk_peer_lines(hk_quotes: dict[str, dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for code, hq in hk_quotes.items():
+        badge, _ = classify_hk_sentiment(hq)
+        ts_short = str(hq.get("quote_ts") or "")[5:16] or str(hq.get("quote_ts") or "")
+        lines.append(
+            f"- **港股情绪锚 `{code}.HK` {hq['name']}**：现价 **`{hq['last_px']:.3f}`** 港元（`{hq['pct']:+.2f}%`｜开 `{hq['open_px']:.3f}`｜高 `{hq['high_px']:.3f}`｜低 `{hq['low_px']:.3f}`）"
+            f"｜成交 `{hq['amount_hkd_yi']:.2f}亿港元`｜{badge}（`{ts_short}`，{hq.get('delay_note', '约15分钟延迟')}）"
+        )
+    return lines
 
 
 def analyze_orderbook_seal(q: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
@@ -404,6 +537,7 @@ def build_crisis_action_guidance(
     peer_seals: dict[str, dict[str, Any]],
     pos: dict[str, Any] | None,
     prev_amt_yi: float,
+    hk_quotes: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Generate blunt, stage-specific operational guidance for a crisis/limit-down position."""
     phase = seal["phase"]
@@ -487,6 +621,21 @@ def build_crisis_action_guidance(
                     "- **执行建议（分批降敞口）**：放量换手撬板后，可先减仓至少一半把风险敞口降下来；剩余仓位以**分时均线/开板低点**作最后防守线，跌破无条件清仓，严禁回买或加仓。"
                 )
 
+    if hk_quotes:
+        for hcode, hq in hk_quotes.items():
+            badge, level = classify_hk_sentiment(hq)
+            if level == "POS":
+                hint = "港股先行企稳翻红，情绪边际缓和；若 A 股同步放量开板，可优先借反抽分批减仓降敞口（勿盲目排地板自杀）。"
+            elif level == "NEUTRAL":
+                hint = "港股跌势趋缓，重点观察 A 股封单是否同步松动与放量换手承接。"
+            elif level == "PANIC":
+                hint = "港股情绪仍在深跌探底，极易向 A 股传导压制；警惕弱开回封陷阱，开板优先果断逃生，严禁补仓！"
+            else:
+                hint = "港股仍偏弱承压，A 股反抽持续性受限，冲高优先降仓。"
+            advice.append(
+                f"- **港股情绪锚研判（`{hcode}.HK` {hq['name']} `{hq['pct']:+.2f}%`｜{badge}）**：{hint}（提示：免费港股接口约 15 分钟延迟，09:15–09:25 关键撤单窗口请同步核对券商 App 实时价）"
+            )
+
     return advice
 
 
@@ -503,9 +652,11 @@ def build_crisis_status_report(
     targets = get_crisis_targets(ops)
     cfg = targets.get(c) or (dict(DEFAULT_002015_CONFIG) if c == "002015" else {"code": c, "name": c, "peers": [], "keywords": [c], "reason": "专项监控", "enabled": True})
     peers = [normalize_code(p) for p in (cfg.get("peers") or []) if p]
+    hk_peers = [normalize_hk_code(p) for p in (cfg.get("hk_peers") or []) if normalize_hk_code(p)]
     keywords = list(cfg.get("keywords") or [cfg.get("name") or c, c])
 
     ob_map = fetch_orderbook_l1([c] + peers)
+    hk_map = fetch_hk_quotes(hk_peers) if hk_peers else {}
     q = ob_map.get(c)
     if not q:
         return (
@@ -517,6 +668,7 @@ def build_crisis_status_report(
     seal = analyze_orderbook_seal(q, now)
     peer_quotes = {p: ob_map[p] for p in peers if p in ob_map}
     peer_seals = {p: analyze_orderbook_seal(pq, now) for p, pq in peer_quotes.items()}
+    hk_quotes = {hp: hk_map[hp] for hp in hk_peers if hp in hk_map}
     pos, prev_amt_yi = _load_position_and_prev_bar(c, ops, now)
 
     anns = fetch_crisis_announcements([c] + peers, page_size=8) if include_news else []
@@ -552,9 +704,12 @@ def build_crisis_status_report(
             f"- **同系风向标 `{p}` {pq['name']}**：现价 `{pq['last_px']:.2f}`（`{pq['pct']:+.2f}%`）｜成交 `{pq['amount_yi']:.2f}亿`（换手 `{pq['turnover_pct']:.2f}%`）｜{p_stat}"
         )
 
+    if hk_quotes:
+        lines.extend(format_hk_peer_lines(hk_quotes))
+
     lines.append("")
     lines.append("### 二、后续操作研判与硬纪律")
-    lines.extend(build_crisis_action_guidance(q, seal, peer_quotes, peer_seals, pos, prev_amt_yi))
+    lines.extend(build_crisis_action_guidance(q, seal, peer_quotes, peer_seals, pos, prev_amt_yi, hk_quotes=hk_quotes))
 
     if include_news:
         lines.append("")
@@ -627,6 +782,7 @@ def run_crisis_monitor_tick(
     now_ts = time.time()
     is_weekday = now.weekday() < 5
     in_market = is_weekday and ("09:15" <= hhmm <= "15:02") and not ("11:33" <= hhmm <= "12:57")
+    in_hk_window = is_weekday and ("09:05" <= hhmm <= "16:10") and not ("12:03" <= hhmm <= "12:57")
 
     def _slot_sent(code: str, tag: str) -> bool:
         return bool(ops.get_setting(f"crisis_sent:{today}:{code}:{tag}", ""))
@@ -636,6 +792,11 @@ def run_crisis_monitor_tick(
             ops.set_setting(f"crisis_sent:{today}:{code}:{tag}", now.strftime("%H:%M:%S"))
         except Exception:
             pass
+
+    all_hk_codes: list[str] = []
+    for cfg in active_targets.values():
+        all_hk_codes.extend(normalize_hk_code(p) for p in (cfg.get("hk_peers") or []) if normalize_hk_code(p))
+    hk_map: dict[str, dict[str, Any]] = fetch_hk_quotes(all_hk_codes) if (in_hk_window and all_hk_codes) else {}
 
     # 1. Intraday & Call Auction Orderbook / Seal-Change Watchdog
     if in_market:
@@ -653,8 +814,11 @@ def run_crisis_monitor_tick(
             if not seal["is_today_quote"]:
                 continue
             peers = [normalize_code(p) for p in (cfg.get("peers") or []) if p]
+            hk_peers = [normalize_hk_code(p) for p in (cfg.get("hk_peers") or []) if normalize_hk_code(p)]
             peer_quotes = {p: ob_map[p] for p in peers if p in ob_map}
             peer_seals = {p: analyze_orderbook_seal(pq, now) for p, pq in peer_quotes.items()}
+            hk_quotes = {hp: hk_map[hp] for hp in hk_peers if hp in hk_map}
+            hk_md_block = ("\n" + "\n".join(format_hk_peer_lines(hk_quotes))) if hk_quotes else ""
             pos, prev_amt_yi = _load_position_and_prev_bar(c, ops, now)
             nm = q["name"] or cfg.get("name") or c
 
@@ -703,11 +867,11 @@ def run_crisis_monitor_tick(
                 # (i) Limit-Down Opened / Breakout! (Highest Priority!)
                 if prev_sealed is True and not seal["is_sealed_down"]:
                     if not _slot_sent(c, "OPENED_LIMIT_DOWN"):
-                        guide = "\n".join(build_crisis_action_guidance(q, seal, peer_quotes, peer_seals, pos, prev_amt_yi))
+                        guide = "\n".join(build_crisis_action_guidance(q, seal, peer_quotes, peer_seals, pos, prev_amt_yi, hk_quotes=hk_quotes))
                         md = (
                             f"⚡ **跌停板已撬开！流动性窗口已打开！**\n"
                             f"- **现价**：**`{q['last_px']:.2f}`**（`{q['pct']:+.2f}%`｜分时均线 `{q['vwap_px']:.2f}`｜成交 `{q['amount_yi']:.2f}亿`｜换手 `{q['turnover_pct']:.2f}%`）\n"
-                            f"- **盘口**：买一 `{seal['bid1_px']:.2f}`（`{seal['bid1_lots']:,}` 手）｜卖一 `{seal['ask1_px']:.2f}`（`{seal['ask1_lots']:,}` 手）\n"
+                            f"- **盘口**：买一 `{seal['bid1_px']:.2f}`（`{seal['bid1_lots']:,}` 手）｜卖一 `{seal['ask1_px']:.2f}`（`{seal['ask1_lots']:,}` 手）{hk_md_block}\n"
                             f"{guide}"
                         )
                         if send_feishu_card(f"🚨 撬板开板预警 · {c} {nm}（流动性已打开）", md, header_color="green"):
@@ -719,7 +883,7 @@ def run_crisis_monitor_tick(
                     if not _slot_sent(c, "RESEALED_LIMIT_DOWN"):
                         md = (
                             f"🔴 **撬板失败，重新封死跌停 `{q['limit_down_px']:.2f}`！**\n"
-                            f"- 当前卖一封单：**`{seal['seal_yi']:.2f} 亿`**（`{seal['seal_lots']:,}` 手）｜累计成交 `{q['amount_yi']:.2f} 亿`（换手 `{q['turnover_pct']:.2f}%`）\n"
+                            f"- 当前卖一封单：**`{seal['seal_yi']:.2f} 亿`**（`{seal['seal_lots']:,}` 手）｜累计成交 `{q['amount_yi']:.2f} 亿`（换手 `{q['turnover_pct']:.2f}%`）{hk_md_block}\n"
                             f"- 纪律：流动性再次锁死，严禁挂单抄底补仓，等待下一次放量松动或次日竞价。"
                         )
                         if send_feishu_card(f"🔴 回封跌停警报 · {c} {nm}", md, header_color="red"):
@@ -733,12 +897,58 @@ def run_crisis_monitor_tick(
                         md = (
                             f"⚡ **跌停封单明显松动/撤单！**\n"
                             f"- 卖一封单由日内峰值 **`{peak_seal:.2f} 亿`** 降至 **`{seal['seal_yi']:.2f} 亿`**（降幅 **`-{drop_ratio*100:.0f}%`**，`{seal['seal_lots']:,}` 手）\n"
-                            f"- 当前成交 `{q['amount_yi']:.2f} 亿`｜换手 `{q['turnover_pct']:.2f}%`\n"
+                            f"- 当前成交 `{q['amount_yi']:.2f} 亿`｜换手 `{q['turnover_pct']:.2f}%`{hk_md_block}\n"
                             f"- **准备动作**：若继续放量撬开跌停，立刻按“先降敞口、破分时均线清仓、绝不补仓”执行！"
                         )
                         if send_feishu_card(f"⚡ 跌停封单骤减预警 · {c} {nm}", md, header_color="orange"):
                             _mark_sent(c, "SEAL_LOOSENING")
                             events.append(f"{c}:SEAL_LOOSENING")
+
+    # 1c. HK Leading Sentiment Watchdog (09:30-16:10: rebound/plunge breakout + 16:02 HK close preview)
+    if in_hk_window and hk_map:
+        for c, cfg in active_targets.items():
+            hk_peers = [normalize_hk_code(p) for p in (cfg.get("hk_peers") or []) if normalize_hk_code(p)]
+            nm = cfg.get("name") or c
+            for hp in hk_peers:
+                hq = hk_map.get(hp)
+                if not hq or not _is_hk_today_quote(hq, now):
+                    continue
+                hpct = float(hq.get("pct") or 0.0)
+                hname = hq.get("name") or f"{hp}.HK"
+                h_line = format_hk_peer_lines({hp: hq})[0]
+
+                if "09:30" <= hhmm <= "16:00":
+                    if hpct >= 2.0 and not _slot_sent(c, f"HK_REBOUND_{hp}"):
+                        md = (
+                            f"🟢 **港股同系先行翻红拉升，情绪显著缓和！**\n"
+                            f"{h_line}\n"
+                            f"- **联动研判（`{c}` {nm}）**：港股无涨跌幅限制，先行止跌反弹往往领先于 A 股封单松动；"
+                            f"若 A 股同步出现封单骤减或放量开板，优先借反抽分批减仓降敞口，勿盲目在地板排死卖单。"
+                        )
+                        if send_feishu_card(f"🟢 港股情绪转暖预警 · {hp}.HK {hname}（联动 {c}）", md, header_color="green"):
+                            _mark_sent(c, f"HK_REBOUND_{hp}")
+                            events.append(f"{c}:HK_REBOUND_{hp}")
+                    elif hpct <= -8.0 and not _slot_sent(c, f"HK_PLUNGE_{hp}"):
+                        md = (
+                            f"🔴 **港股同系再度深跌恐慌，警惕向 A 股传导！**\n"
+                            f"{h_line}\n"
+                            f"- **联动研判（`{c}` {nm}）**：港股二次探底说明协鑫系整体抛压未尽，A 股即便盘中开板也极易诱多回封，开板优先果断逃生，**严禁补仓**。"
+                        )
+                        if send_feishu_card(f"🔴 港股再度深跌预警 · {hp}.HK {hname}（联动 {c}）", md, header_color="red"):
+                            _mark_sent(c, f"HK_PLUNGE_{hp}")
+                            events.append(f"{c}:HK_PLUNGE_{hp}")
+
+                if "16:02" <= hhmm <= "16:10" and not _slot_sent(c, f"HK_CLOSE_1602_{hp}"):
+                    badge, level = classify_hk_sentiment(hq)
+                    hdr_c = "green" if level == "POS" else ("red" if level == "PANIC" else "wathet")
+                    md = (
+                        f"**港股已收盘（比 A 股多交易 1 小时），作为次日 `{c}` {nm} 竞价情绪前瞻锚**：\n"
+                        f"{h_line}\n"
+                        f"- **次日参考**：{badge}；请结合今晚交易所是否新增问询/立案进展公告，制定次日 09:15 挂单与减仓纪律。"
+                    )
+                    if send_feishu_card(f"🌆 16:02 港股收盘情绪锚 · {hp}.HK {hname}（前瞻 {c}）", md, header_color=hdr_c):
+                        _mark_sent(c, f"HK_CLOSE_1602_{hp}")
+                        events.append(f"{c}:HK_CLOSE_1602_{hp}")
 
     # 2. Live Announcements Polling (every 3 min intraday, every 5 min off-hours 08:00-23:30)
     ann_interval = 180.0 if in_market else 300.0
