@@ -94,6 +94,7 @@ def screen_full_market_mainboard(
     snap_as_of: str = "",
     limit: int = 8,
     now: datetime | None = None,
+    enable_risk_gate: bool = True,
 ) -> dict[str, Any]:
     """Full-market Main-Board (60/00 non-ST) multi-condition dynamic stock screener (P0-2 hardened!).
 
@@ -385,25 +386,55 @@ def screen_full_market_mainboard(
     picked_rows = []
     ind_counts: dict[str, int] = {}
     lim = max(1, min(15, int(limit)))
+    # Pre-fetch extra candidates when Unified RiskGate is enabled so RED vetoes still leave clean picks!
+    pre_lim = min(24, max(lim * 2, lim + 6)) if enable_risk_gate else lim
     for _, r in cand.iterrows():
         ind_k = str(r.get("industry") or "UNKNOWN")
         if ind_counts.get(ind_k, 0) >= max_per_ind:
             continue
         ind_counts[ind_k] = ind_counts.get(ind_k, 0) + 1
         picked_rows.append(r)
-        if len(picked_rows) >= lim:
+        if len(picked_rows) >= pre_lim:
             break
 
+    risk_map: dict[str, dict[str, Any]] = {}
+    if enable_risk_gate and picked_rows:
+        try:
+            from src.strategy.risk_gate import batch_evaluate_risk_gate
+
+            risk_map = batch_evaluate_risk_gate([str(r["code"]) for r in picked_rows], include_live_ann=True)
+        except Exception as rg_exc:
+            log.warning("Market screener RiskGate batch failed (%s); marking candidates UNVERIFIED", rg_exc)
+
+    risk_vetoed_samples: list[str] = []
     items: list[dict[str, Any]] = []
     for r in picked_rows:
         c = str(r["code"])
+        nm = str(r["name"])
+        rg = risk_map.get(c) if enable_risk_gate else None
+        if enable_risk_gate:
+            if rg is None:
+                rg = {
+                    "status": "UNVERIFIED",
+                    "badge": "⚪接口未核验·禁给🟢",
+                    "allow_green": False,
+                    "red_reasons": [],
+                    "yellow_reasons": [],
+                    "one_liner": "排雷：[⚪接口未核验·禁给🟢]",
+                }
+            if rg.get("status") == "RED":
+                why = (rg.get("red_reasons") or ["负面排雷"])[0]
+                risk_vetoed_samples.append(f"{c}{nm}({why})")
+                continue
+        if len(items) >= lim:
+            continue
         sub_bars = hist[hist["code"] == c]
         chip = compute_chip_distribution(sub_bars, current_price=float(r["cur_px"]))
         lu10 = _safe_int(r.get("lu_10d"))
         items.append(
             {
                 "code": c,
-                "name": str(r["name"]),
+                "name": nm,
                 "industry": str(r.get("industry") or "UNKNOWN"),
                 "ind_lu_cnt": int(r["ind_lu_cnt"]),
                 "price": round(float(r["cur_px"]), 2),
@@ -426,6 +457,10 @@ def screen_full_market_mainboard(
                 "profit_ratio_pct": chip.get("profit_ratio_pct"),
                 "prev_streak": _safe_int(r.get("streak_days")),
                 "score": round(float(r["rank_score"]), 1),
+                "risk_status": rg.get("status", "PASS") if rg else "PASS",
+                "risk_badge": rg.get("badge", "✅通过") if rg else "✅通过",
+                "risk_allow_green": bool(rg.get("allow_green", True)) if rg else True,
+                "risk_one_liner": rg.get("one_liner", "") if rg else "",
             }
         )
 
@@ -434,6 +469,8 @@ def screen_full_market_mainboard(
         "mode": m,
         "total_scanned": total_scanned,
         "matched": matched_cnt,
+        "risk_vetoed_cnt": len(risk_vetoed_samples),
+        "risk_vetoed_samples": risk_vetoed_samples[:8],
         "sealed_lu_excluded": lu_watch_cnt,
         "sealed_lu_leaders": sealed_lu_leaders,
         "is_intraday_proj": is_intraday_proj,

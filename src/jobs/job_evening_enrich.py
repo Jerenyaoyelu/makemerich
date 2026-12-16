@@ -46,6 +46,9 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
 
     vetoed = 0
     watchlist_veto_lines: list[str] = []
+    holding_veto_lines: list[str] = []
+    pos_codes_set = set(pos["code"].astype(str).tolist()) if not pos.empty else set()
+    pos_name_map = dict(zip(pos["code"].astype(str), pos["name"].astype(str))) if not pos.empty else {}
     if codes:
         idx_df = wh.query("SELECT trade_date FROM index_bars WHERE index_key='sh_main' ORDER BY trade_date") if wh.has_table("index_bars") else None
         sh_dates = idx_df["trade_date"].tolist() if idx_df is not None and not idx_df.empty else None
@@ -61,13 +64,35 @@ def run_evening_enrich(trade_date: str | None = None) -> dict:
                 )
                 if code in set(sigs["code"].tolist()):
                     vetoed += 1
+                if code in pos_codes_set:
+                    sub_h = today_neg[today_neg["code"] == code]
+                    for _, hr in sub_h.head(3).iterrows():
+                        aid = str(hr.get("ann_id") or "")
+                        holding_veto_lines.append(f"- 🚨 **`{code}` {pos_name_map.get(code, code)}** `[{str(hr['publish_ts'])[:16]}]`：{hr['title']}")
+                        if aid:
+                            try:
+                                ops.set_setting(f"holding_neg_sent:{aid}", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                            except Exception:
+                                pass
                 if code in set(wl_codes):
                     titles = "；".join(today_neg[today_neg["code"] == code]["title"].head(2).tolist())
                     nm = str(wl_user[wl_user["code"] == code]["name"].iloc[0]) if not wl_user[wl_user["code"] == code].empty else ""
                     watchlist_veto_lines.append(f"- `{code}` {nm}：{titles}")
 
+    if holding_veto_lines:
+        send_feishu_card(
+            f"🚨 晚间持仓突发重大利空警报（{trade_date}）",
+            "**以下 OPEN 持仓盘后突发负面排雷公告，请立即评估风险：**\n"
+            + "\n".join(holding_veto_lines)
+            + "\n\n**铁律**：若属立案/处罚/重大利空，严禁补仓摊平，防范次日一字跌停并提前评估 09:15 挂单抢跑。",
+            header_color="red",
+        )
+
     # Evaluate OPEN positions for tomorrow's exit discipline
     open_pos_lines: list[str] = []
+    if holding_veto_lines:
+        open_pos_lines.append("⚠️ **【持仓晚间负面公告红警】**")
+        open_pos_lines.extend(holding_veto_lines)
     if not pos.empty:
         from src.strategy.exit_engine import evaluate_live_position_exit
 

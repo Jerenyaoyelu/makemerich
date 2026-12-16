@@ -9,7 +9,8 @@ import pandas as pd
 from src.collectors.em_announcements import fetch_announcements_for_codes
 from src.infra.config import load_settings
 from src.infra.logger import get_logger
-from src.infra.storage import DuckDBWarehouse, OpsDB
+from src.infra.notifier import send_feishu_card
+from src.infra.storage import DuckDBWarehouse, OpsDB, write_partitioned_by_year
 
 log = get_logger("jobs.pre_market")
 
@@ -40,14 +41,28 @@ def run_pre_market(next_trade_date: str | None = None) -> dict:
     sigs = ops.query_df("SELECT * FROM daily_signals WHERE trade_date = ? AND neg_flag = 0", (prev_td,))
     pos = ops.query_df("SELECT code, name, track FROM positions WHERE status = 'OPEN'")
 
-    # Re-check overnight negative announcements for candidates + user's watchlist (gracefully degrade on transient API blip)
+    # Re-check overnight negative announcements for candidates + OPEN positions + user's watchlist!
     wl_user = ops.list_watchlist()
-    scan_codes = list(set((sigs["code"].tolist() if not sigs.empty else []) + (wl_user["code"].astype(str).tolist() if not wl_user.empty else [])))
+    pos_codes = pos["code"].astype(str).tolist() if not pos.empty else []
+    scan_codes = list(
+        set(
+            (sigs["code"].astype(str).tolist() if not sigs.empty else [])
+            + pos_codes
+            + (wl_user["code"].astype(str).tolist() if not wl_user.empty else [])
+        )
+    )
     if scan_codes:
         try:
-            ann = fetch_announcements_for_codes(scan_codes, workers=4, page_size=10)
+            idx_df = wh.query("SELECT trade_date FROM index_bars WHERE index_key='sh_main' ORDER BY trade_date") if wh.has_table("index_bars") else None
+            sh_dates = idx_df["trade_date"].tolist() if idx_df is not None and not idx_df.empty else None
+            ann = fetch_announcements_for_codes(scan_codes, trading_dates=sh_dates, workers=4, page_size=12)
             if not ann.empty:
-                fresh_neg = ann[(ann["publish_ts"].str[:10] >= prev_td) & (ann["is_neg_veto"] == 1)]["code"].unique()
+                try:
+                    write_partitioned_by_year(ann, "announcements", date_col="effective_trade_date", dedup_keys=["ann_id"])
+                except Exception as w_exc:
+                    log.debug("Pre-market announcement parquet persist skipped: %s", w_exc)
+                fresh_neg_df = ann[(ann["publish_ts"].str[:10] >= prev_td) & (ann["is_neg_veto"] == 1)]
+                fresh_neg = fresh_neg_df["code"].unique()
                 for c in fresh_neg:
                     ops.execute(
                         "UPDATE daily_signals SET neg_flag = 1, action_note = '🚨 早盘前补漏负面公告否决 | ' || action_note WHERE trade_date = ? AND code = ? AND neg_flag = 0",
@@ -55,6 +70,29 @@ def run_pre_market(next_trade_date: str | None = None) -> dict:
                     )
                 if not sigs.empty:
                     sigs = sigs[~sigs["code"].isin(fresh_neg)].copy()
+                # Immediate high-priority red card if any OPEN position received an overnight negative filing!
+                pos_neg_lines: list[str] = []
+                pos_name_map = dict(zip(pos["code"].astype(str), pos["name"].astype(str))) if not pos.empty else {}
+                for c in set(pos_codes) & set(fresh_neg):
+                    sub_n = fresh_neg_df[fresh_neg_df["code"] == c]
+                    for _, nr in sub_n.head(3).iterrows():
+                        aid = str(nr.get("ann_id") or "")
+                        if aid and ops.get_setting(f"holding_neg_sent:{aid}", ""):
+                            continue
+                        pos_neg_lines.append(f"- **`{c}` {pos_name_map.get(c, c)}** `[{str(nr['publish_ts'])[:16]}]`：{nr['title']}")
+                        if aid:
+                            try:
+                                ops.set_setting(f"holding_neg_sent:{aid}", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                            except Exception:
+                                pass
+                if pos_neg_lines:
+                    send_feishu_card(
+                        f"🚨 盘前持仓突发重大利空警报（{target_td}）",
+                        "**以下 OPEN 持仓在盘前/隔夜出现负面排雷公告，请立即核查并防范开盘低开或一字跌停：**\n"
+                        + "\n".join(pos_neg_lines)
+                        + "\n\n**铁律**：若属立案/处罚/重大利空，切勿幻想反抽、严禁补仓，评估 09:15 集合竞价第一时间挂单抢流动性。",
+                        header_color="red",
+                    )
         except Exception as ann_exc:
             log.warning("Pre-market overnight announcement sweep degraded (%s); continuing watchlist freeze", ann_exc)
 

@@ -189,6 +189,21 @@ def evaluate_second_wave_pool(
     except Exception as exc:
         log.warning("Second-wave risk gate preload skipped: %s", exc)
 
+    # Unified RiskGate batch check (live dual-pledge + financials + 30d filings; skip on historical replay dates for strict PIT!)
+    sw_risk_map: dict[str, dict[str, Any]] = {}
+    is_historical_replay = now.date() != datetime.now().date()
+    if ordered_codes and not is_historical_replay:
+        try:
+            from src.strategy.risk_gate import batch_evaluate_risk_gate
+
+            sw_risk_map = batch_evaluate_risk_gate(ordered_codes, include_live_ann=True)
+            for rc, rg in sw_risk_map.items():
+                if rg.get("status") == "RED" and rc not in neg_ann_map:
+                    why = "；".join((rg.get("red_reasons") or ["统一排雷一票否决"])[:2])
+                    neg_ann_map[rc] = f"排雷一票否决:{why}"
+        except Exception as rg_exc:
+            log.warning("Second-wave Unified RiskGate skipped: %s", rg_exc)
+
     results: list[dict[str, Any]] = []
     for c in ordered_codes:
         bars = wh.query(
@@ -418,6 +433,13 @@ def evaluate_second_wave_pool(
                     stage_label = f"🟡孤立反抽(T+{t_plus_n}·{ind_scope_lbl}涨停仅{ind_lu_cnt}家)"
                     next_action = f"前日健康缩量至{min_recent_shrink:.0f}%且破前高，但{ind_scope_lbl}[{ind}]仅{ind_lu_cnt}家涨停属孤立单点，仅观察不给🟢买点"
                     priority = 2
+                elif sw_risk_map.get(c, {}).get("status") in ("YELLOW", "UNVERIFIED"):
+                    rg_c = sw_risk_map[c]
+                    why_y = "；".join((rg_c.get("yellow_reasons") or [rg_c.get("badge") or "排雷未全绿"])[:2])
+                    stage_code = "RISK_WARN"
+                    stage_label = f"⚠️排雷高危警示(T+{t_plus_n}·禁直接🟢)"
+                    next_action = f"虽破前高但触发统一排雷警示（{why_y}），按风控纪律降级观察、禁止直接给🟢买点"
+                    priority = 3
                 else:
                     stage_code = "BUY_SIGNAL"
                     stage_label = f"🟢二波买点触发(T+{t_plus_n}放量破前高)"

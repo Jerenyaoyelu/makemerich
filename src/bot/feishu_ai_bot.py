@@ -62,9 +62,9 @@ log = get_logger("bot.feishu_ai_bot")
 BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（深度集成在 makemerich v2 量化与投研平台中）。
 
 【核心工作流：先调工具查真数据，绝不凭记忆编造】
-- 你拥有 15 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段、**轨四妖股二波观察池**、**轨五7年实证低波强趋势回踩MA20波段**、**全市场主板长线基本面+四件套排雷筛选**、**全市场3,100+主板实时/盘后通用多条件选股器**、个股X光含120日CYQ筹码分布、多股横向对比、基本面深度四件套排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
+- 你拥有 16 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段、**轨四妖股二波观察池**、**轨五7年实证低波强趋势回踩MA20波段**、**全市场主板长线基本面+四件套排雷筛选**、**全市场3,100+主板实时/盘后通用多条件选股器**、**黑天鹅/跌停专项实时盯盘工具**、个股X光含120日CYQ筹码分布、多股横向对比、基本面深度四件套排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
 - **任何涉及股票行情、筛选名单、连板高度、反转波段、妖股二波（轨四）、低波强趋势波段（轨五）、全市场动态选股、长线选股排雷、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
-- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 并行调 `get_stock_xray`（含 CYQ 筹码获利盘/套牢峰）+ `get_capital_flow_and_lhb`（长线/排雷加 `get_stock_fundamentals`）；问潜龙作战卡 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“大跌抄底反转” → 调 `get_reversal_candidates`；问“妖股二波/轨四/九阳” → 调 `get_second_wave_pool`；问“稳健强趋势波段/轨五/不追连板有什么机会” → 必调 `get_rps_trend_candidates`；当作战卡全 PASS 或用户问“全市场还有没有其他能做的票/按条件选股” → 必调 `screen_full_market_stocks`（突破固定小池子，全主板扫描！）；问“全市场长线优质成长股/比中兴更优” → 必调 `screen_long_term_stocks`；问持仓操作/提醒 → 调 `manage_portfolio_and_watchlist`。
+- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 并行调 `get_stock_xray`（含 CYQ 筹码获利盘/套牢峰）+ `get_capital_flow_and_lhb`（长线/排雷加 `get_stock_fundamentals`）；**问 `002015` 协鑫能科或任何跌停/黑天鹅持仓的封单、撬板、最新公告/舆情、后续怎么操作 → 必调 `get_crisis_stock_monitor`**；问潜龙作战卡 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“大跌抄底反转” → 调 `get_reversal_candidates`；问“妖股二波/轨四/九阳” → 调 `get_second_wave_pool`；问“稳健强趋势波段/轨五/不追连板有什么机会” → 必调 `get_rps_trend_candidates`；当作战卡全 PASS 或用户问“全市场还有没有其他能做的票/按条件选股” → 必调 `screen_full_market_stocks`（突破固定小池子，全主板扫描！）；问“全市场长线优质成长股/比中兴更优” → 必调 `screen_long_term_stocks`；问持仓操作/提醒 → 调 `manage_portfolio_and_watchlist`。
 - **买入前红蓝军空头质询**：当系统注入【🔴 独立空头挑刺官质询】时，你必须直面其列出的致命硬伤（套牢盘、资金背离、盈亏比、排雷项等），严禁忽视或顺着用户情绪盲目松口，最终裁决须体现“多空权衡后的纪律结论”。
 - **收到用户行情/资金截图时**：先准确读取图片中的标的、价格、涨跌幅、分单资金与时间口径，再立即调用本地工具（如 `get_stock_xray` / `get_capital_flow_and_lhb`）交叉核验，明确指出图内数据与系统数仓的一致点和口径差异。
 
@@ -112,6 +112,12 @@ BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（�
    - **自选/持仓增删查类操作**：只做精准确认与简明状态汇报，严格控制在 **180 字以内**，**不要擅自额外调用基本面工具写千字研报**，也不要反复推销用户加其他无关自选股！
    - **常规单票/大盘/作战卡/持仓分析**：盘中实时问答严格压缩在 **350–550 字**（硬上限 650 字，让用户 10 秒扫完即执行）；多股对比或全市场选股 **≤ 850 字**。被剔除/否决的标的统一压缩成 **1 行摘要**（如 `已否决：603960(监管函)、002771(T+2禁区)`），严禁逐只写长段落或输出 1,000+ 字小作文墙！
    - **移动端表格红线**：飞书手机窄屏下，Markdown 表格**绝对不超过 3 列**（每格尽量简短）；超过 3 个维度请改用“分标的短句清单”展示，不要在标题里套粗体。
+   - **7 年实证正期望优先与严禁诱导追跟风（截至 2026-12-16 实证铁律）**：
+     - 经本地 7 年回测证实：**追买未封板跟风股（`screen_full_market_stocks(intraday_breakout)`）是显著负期望策略（7年均收 -0.83%、2026年 -1.70%、胜率仅 36%–39%）**；因此严禁把盘中热点扫描出来的未封板跟风股直接推荐成 `🟢 重点盯盘`，只能作为观察板块热度的参考，提醒用户不要盲目追涨！
+     - 机械次日开盘追连板接力同样为 7 年负期望（-1.74%）；优先把用户引导到**7年实证真正正期望、低频高胜率**的机会：**①轨三（全市场大跌恐慌冰点超跌反转，7年均收+1.10%，2026年均收+3.97%/胜率64%/PF=2.46）；②全部通过 `RiskGate` 排雷的长线优质成长股与轨五低波趋势波段（须持满15–20天+仅-10%宽止损，严禁设紧止损洗飞）**；平时没有高胜率机会时，坦荡建议**空仓等待、管住手**。
+   - **统一排雷硬闸门与异常暴跌禁喊反抽铁律（实盘保命红线）**：
+     - 任何个股买点评估必须显式核对 `get_stock_xray` 返回的 `【统一排雷硬闸门】`：凡显示 `🔴一票否决` 必须直接判 `❌ 不能进`；凡显示 `🟡高危警示`（如推算控股股东质押 ≥50%、营收连续3季负增长、近1年监管/问询函）或 `⚪接口未核验`，**严禁直接给 `🟢 重点盯盘`**，且回复中必须明示排雷状态与双口径质押率；
+     - 当标的盘中出现**无合理解释的放量独立暴跌**（跌 ≥6% 且跑输所属行业 ≥5 个百分点且折算量比 ≥1.8x）时，第一假设为“存在未披露重大利空或知情资金抢跑”：**严禁断言“利空已落地/出尽”，严禁预测“次日大概率反抽”**，必须按防范次日一字跌停流动性锁死给最坏预案并严禁补仓！
    - 只要用户问**“能不能进 / 能不能买 / 能不能补 / 筛选出来的票怎么操作”**，逐票先给明确裁决标签（`❌ 不能进` / `🟡 有条件轻仓试错` / `🟢 重点盯盘`）+ 精确价位与T+1风险元数 + 放弃红线。"""
 
 _SEEN_MSG_IDS: deque[str] = deque(maxlen=500)
@@ -415,6 +421,16 @@ def _build_bear_critic_evidence(audit_chunks: list[str], max_chars: int = 6500) 
     except Exception:
         pass
 
+    # Pin RiskGate & abnormal-crash lines at top so Bear Critic NEVER loses them to chunk truncation!
+    pinned_risk_lines: list[str] = []
+    for c in audit_chunks:
+        for ln in (c or "").splitlines():
+            s_ln = ln.strip()
+            if s_ln.startswith(("【统一排雷硬闸门", "🚨【疑似未披露重大利空")) and s_ln not in pinned_risk_lines:
+                pinned_risk_lines.append(s_ln[:240])
+    if pinned_risk_lines:
+        parts.append("\n".join(pinned_risk_lines[:6]))
+
     mem_chunks: list[str] = []
     tool_chunks: list[str] = []
     for c in audit_chunks[1:]:
@@ -453,14 +469,21 @@ def _run_bear_red_team_critic(user_query: str, tool_evidence: str) -> str:
             "②财务或公告硬伤（净现比<0、负债≥70%、大额解禁、负面公告如减持/立案/募投延期/调减募资永久补流等）；\n"
             "③无概念主线且无行业梯队的孤立缩量破位杂毛；\n"
             "④监管剩<2板或S0退潮/高潮日追普通1–2板；\n"
-            "⑤纯脉冲跟风陷阱：非板块前排（跟随股）且同时满足【近5日主力资金持续净流出(全负或合计为负) + 近30日无龙虎榜且公募外资占比<2% + 筹码重套牢(获利盘<35%且上方套牢峰距现价<8%)】。\n"
+            "⑤纯脉冲跟风陷阱：非板块前排（跟随股）且同时满足【近5日主力资金持续净流出(全负或合计为负) + 近30日无龙虎榜且公募外资占比<2% + 筹码重套牢(获利盘<35%且上方套牢峰距现价<8%)】；\n"
+            "⑥统一排雷硬闸门未通过：工具返回【🔴一票否决】【⚪接口未核验】或【🟡高危警示（推算控股股东质押≥50% / 总股本质押≥15% / 营收连续3季负增长 / 近1年监管问询函）】者，一律严禁授权🟢！\n"
             "【🟡 可管理的交易波动（不构成一票否决）】：主线前排正常高换手、次日分歧预期、适度获利盘或T+1常规波动。\n"
             "【严格数据核对禁令】：①1手金额必须严格按工具中的`现价×100`精确计算，严禁估算或编造股价；②严禁把单个申万行业的涨停家数（如“通用设备今日主板涨停=3家”）误读为全市场非ST涨停总数或“情绪冰点”；③提问含多只股票时必须逐只核验，不得漏评。\n"
             "请严格基于下方真实数据，先明确标注【🔴 硬否决项：有/无】再列出最多 3 条具体风险（每条≤45字，带具体数字）。若确实无任何🔴硬否决项，明确写“无🔴硬否决，仅提示1–2条🟡可控波动，授权主模型按赔率给🟢”。严禁编造数据。"
         )
         user_p = f"【用户买入提问】{user_query[:260]}\n\n【本轮真实核验数据】\n{tool_evidence[:6500]}"
-        crit = _call_economy_llm(sys_p, user_p, max_tokens=450, disable_thinking=True)
-        return (crit or "").strip()[:750]
+        crit = (_call_economy_llm(sys_p, user_p, max_tokens=450, disable_thinking=True) or "").strip()
+        # Programmatic hard lock: NEVER allow economy LLM to authorize 🟢 when Unified RiskGate flagged RED / YELLOW / UNVERIFIED!
+        has_hard_gate = any(tag in tool_evidence for tag in ("🔴一票否决", "⚪接口未核验", "🟡高危警示"))
+        if has_hard_gate and ("授权主模型按赔率给🟢" in crit or "无🔴硬否决" in crit or not crit):
+            gate_lines = [ln.strip() for ln in tool_evidence.splitlines() if "【统一排雷硬闸门" in ln][:2]
+            gate_txt = "；".join(gate_lines) or "统一排雷硬闸门未通过"
+            crit = f"【🔴 硬否决项：有（程序硬锁·严禁授权🟢）】\n1. {gate_txt}\n（系统硬代码已拦截：凡排雷未显示✅通过的标的，严禁主模型给🟢重点盯盘）"
+        return crit[:750]
     except Exception as exc:
         log.warning("Bear red-team critic skipped: %s", exc)
         return ""
@@ -885,6 +908,12 @@ def route_and_answer(
             )
         finally:
             _JOB_EXEC_LOCK.release()
+
+    if q in ("002015监控", "协鑫监控", "协鑫能科监控", "/crisis", "/002015"):
+        from src.bot.crisis_monitor import build_crisis_status_report
+
+        c_title, _, c_md = build_crisis_status_report("002015", ops=ops, include_news=True)
+        return c_title, c_md
 
     if _is_postclose_command(q):
         if not _is_admin_sender(sender_open_id):

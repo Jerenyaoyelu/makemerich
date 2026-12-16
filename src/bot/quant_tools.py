@@ -802,6 +802,19 @@ def get_stock_xray_context(code: str) -> str:
                             f"【{phase_cn}同行业热度 ({snap_as_of} · 申万行业[{ind_name}]口径 · 当日主证据)】"
                             f"今日主板涨停={live_mb}家（全市场非ST涨停={live_all}家｜行业均涨={live_avg:+.2f}%｜前排：{live_leaders}｜{live_tag}）{early_warn}"
                         )
+                        # Abnormal independent crash detector (prevents AI from rationalizing insider leaks as "利空出尽/次日大概率反抽"!)
+                        if (
+                            "chg_pct" in locals()
+                            and chg_pct <= -6.0
+                            and (live_avg - chg_pct) >= 5.0
+                            and "vr" in locals()
+                            and vr >= 1.80
+                        ):
+                            parts.append(
+                                f"🚨【疑似未披露重大利空/资金提前抢跑红警】"
+                                f"申万[{ind_name}]行业均涨 {live_avg:+.2f}%，但该股放量 {vr:.2f}x 独立暴跌 {chg_pct:+.2f}%（超额跑输行业 {live_avg - chg_pct:.1f} 个百分点）！"
+                                f"【硬禁令】严禁强行归因并断言“利空已落地/出尽”，严禁给出“明日大概率反抽”的乐观判断，严禁建议补仓，必须按“防范次日一字跌停流动性锁死”做最坏预案！"
+                            )
                 except Exception as exc:
                     log.warning("Live intraday industry lookup failed for %s (%s): %s", c, ind_name, exc)
 
@@ -870,6 +883,21 @@ def get_stock_xray_context(code: str) -> str:
                 f"产业/大股东锁定={float(hr['free_float_locked_pct']):.1f}%｜公募+外资机构占比={float(hr['inst_ratio_pct']):.2f}%｜"
                 f"私募={float(hr['private_fund_pct']):.2f}%｜第一大股东={hr['top1_holder']}({float(hr['top1_pct']):.1f}%)"
             )
+
+    # 4.5 Unified RiskGate mandatory transparent check (dual-scope pledge + financials + 30d negative filings + 1y regulatory history + live 7x24 flash!)
+    try:
+        from src.strategy.risk_gate import evaluate_stock_risk_gate
+
+        rg = evaluate_stock_risk_gate(
+            c,
+            stock_name=nm_s if "nm_s" in locals() else "",
+            include_live_ann=True,
+            include_live_news=True,
+            wh=wh,
+        )
+        parts.append(f"【统一排雷硬闸门（必读·红/黄/未核验均严禁直接给🟢）】{rg['one_liner']}")
+    except Exception as rg_exc:
+        parts.append(f"【统一排雷硬闸门】排雷：[⚪接口未核验·禁给🟢]｜核验异常({rg_exc})，按保守风控禁止给🟢")
 
     # 5. Recent Eastmoney announcements (positive catalyst + negative veto)
     try:
@@ -2733,7 +2761,9 @@ def screen_long_term_stocks_context(
         gw_s = f"商誉{x['goodwill_equity_pct']:.1f}%" if x.get("goodwill_equity_pct") is not None else "商誉-"
         c2p_s = f"净现比{x['cash_to_profit_ratio']:.2f}" if x.get("cash_to_profit_ratio") is not None else "净现比-"
         debt_s = f"｜负债{x['debt_ratio_pct']:.0f}%" if x.get("debt_ratio_pct") is not None else ""
-        plg_s = f"｜质押{x['pledge_ratio_pct']:.1f}%" if x.get("pledge_ratio_pct") is not None else "｜质押0"
+        ctrl_p = x.get("est_ctrl_pledge_pct")
+        ctrl_s = f"(控股约{ctrl_p:.0f}%)" if ctrl_p is not None else ""
+        plg_s = f"｜质押{x['pledge_ratio_pct']:.1f}%{ctrl_s}" if x.get("pledge_ratio_pct") is not None else "｜质押0"
         ul_list = x.get("upcoming_unlocks") or []
         ul_s = f"｜⚠️90天解禁{len(ul_list)}笔" if ul_list else "｜90天无解禁"
         r4_s = "✅4季连增" if x.get("rev_4q_all_positive") is True else ("⚠️非4季连增" if x.get("rev_4q_all_positive") is False else "")
@@ -2768,8 +2798,9 @@ def get_rps_trend_candidates_context(
         limit=int(limit or 6),
     )
     header = (
-        "【轨五·低波强趋势回踩 MA20 波段（经本地 7 年 4,750 笔实证：全样本 T+20 PF=1.37，2024-2026 样本外胜率 55.7%/均收+1.74%/PF=1.75）】\n"
-        "纪律：只做全主板 RPS120∈[65,92] + 低波动(后40%) + 低换手(后35%) + 均线多头温和回踩 MA20；持有窗 10–20 交易日，破 MA60 或 -8% 防守，严禁用短线 MA5 洗出局。\n"
+        "【轨五·低波强趋势回踩 MA20 波段（2020–2026.12.16 7年实证：纯持满T+20均收+0.73%/PF=1.24/p=0.010；注意2026风格偏弱宜轻仓分散）】\n"
+        "纪律：只做全主板 RPS120∈[65,92] + 低波动(后40%) + 低换手(后35%) + 均线多头温和回踩 MA20；"
+        "核心铁律：持满 15–20 交易日 + 仅用 -10% 极端宽止损（7年消融证实破 MA5/MA60 紧止损会把正期望洗成负期望！）。\n"
     )
     return header + "\n".join(format_rps_trend_markdown_lines(res, compact=False))
 
@@ -2826,7 +2857,7 @@ def screen_full_market_stocks_context(
     if res.get("error"):
         return f"全市场选股暂时失败：{res['error']}"
     mode_cn = {
-        "intraday_breakout": "主线强共振启动（不因资金/额度拦截，已封涨停单独分区展示）",
+        "intraday_breakout": "板块热度与未封板跟风观察（⚠️7年实证追买未封板跟风股为负期望-0.83%/2026年-1.70%，仅作观察，严禁直接当买点推荐！）",
         "oversold_rebound": "盈利股低位超跌真缩量企稳反抽",
         "custom": "自定义多维全市场筛选",
     }.get(res.get("mode", ""), res.get("mode", ""))
@@ -2834,10 +2865,16 @@ def screen_full_market_stocks_context(
     lu_note = f"（另有 {lu_ex} 只已封死涨停股，前排已在下方单独列出不隐藏；已按单行业≤3只均衡分散）" if lu_ex > 0 else ""
     total_yuan = get_account_total_yuan()
     single_cap_ref = total_yuan * 0.12
+    rv_cnt = int(res.get("risk_vetoed_cnt") or 0)
+    rv_note = (
+        f"；统一排雷硬闸门已自动剔除 `{rv_cnt}` 只高危/高质押/负面公告股（{'、'.join((res.get('risk_vetoed_samples') or [])[:4])}）"
+        if rv_cnt > 0
+        else "；已全量通过双口径质押/财报/实时公告排雷"
+    )
     lines = [
         f"【全市场沪深主板(60/00)动态选股｜模式：{mode_cn}】",
         f"【数据时效头】as_of={res.get('as_of')}｜session_status={session_status}｜phase={phase_cn}",
-        f"全主板扫描 `{res['total_scanned']}` 只（已剔除300/688/北交所/ST及近15日负面公告股；默认不因资金/额度过滤）→ 可买启动命中 **`{res['matched']}`** 只{lu_note}，展示前 {len(res['items'])} 只：",
+        f"全主板扫描 `{res['total_scanned']}` 只（已剔除300/688/北交所/ST及近15日负面公告股{rv_note}；默认不因资金/额度过滤）→ 可买启动命中 **`{res['matched']}`** 只{lu_note}，展示前 {len(res['items'])} 只：",
     ]
     if not res["items"]:
         lines.append("⚪ 当前条件下全主板未封板启动命中 0 只，可放宽涨跌幅/行业涨停共振/流通市值条件重试。")
@@ -2868,9 +2905,10 @@ def screen_full_market_stocks_context(
                 fee_tag = f" ⚠️佣金-上限死区(1手<2000元,{min_l}手={min_l*lot_y}元超单票上限{single_cap_ref:.0f}元)"
             else:
                 fee_tag = f" (起买≥{min_l}手摊薄5元佣金)"
+        risk_line_s = f"\n   🛡️ {x['risk_one_liner']}" if x.get("risk_one_liner") else ""
         lines.append(
             f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']} · 同行业主板涨停`{x['ind_lu_cnt']}`家｜流通`{x['float_yi']:.0f}亿`｜1手约`{lot_y}元`{fee_tag}）\n"
-            f"   盘口与位置：现价 `{x['price']:.2f}`（{lu_tag}）｜{amt_s}{vr_s}｜MA20 `{x['ma20']:.2f}`｜60日 `{x['gain60_pct']:+.1f}%`｜RPS120 `{x['rps_120']:.0f}`{lu10_s}{cyq_s}"
+            f"   盘口与位置：现价 `{x['price']:.2f}`（{lu_tag}）｜{amt_s}{vr_s}｜MA20 `{x['ma20']:.2f}`｜60日 `{x['gain60_pct']:+.1f}%`｜RPS120 `{x['rps_120']:.0f}`{lu10_s}{cyq_s}{risk_line_s}"
         )
     sealed_leaders = res.get("sealed_lu_leaders") or []
     if sealed_leaders:
@@ -3145,7 +3183,79 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_crisis_stock_monitor",
+            "description": "黑天鹅/跌停专项实时盯盘工具（默认重点监控 002015 协鑫能科及同系风向标 002506 协鑫集成）。实时拉取五档盘口与跌停卖一封单金额、换手、同系联动股封单、最新实时东财公告与7x24快讯，并给出分阶段（竞价/跌停锁死/开板撬板/盘后）后续操作研判；也可用于开启或关闭某只股的专项后台自动监控。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "stock": {"type": "string", "description": "股票代码或简称，默认 002015"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "enable", "disable", "list"],
+                        "description": "status=拉取最新五档封单/公告/舆情与操作研判；enable=开启某股后台专项盯盘；disable=关闭专项盯盘；list=列出当前专项盯盘清单",
+                    },
+                    "peers": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：关联同系联动股代码列表（enable 时使用，如 ['002506']）",
+                    },
+                    "reason": {"type": "string", "description": "可选：开启专项监控的事由说明"},
+                },
+            },
+        },
+    },
 ]
+
+
+def get_crisis_stock_monitor_context(
+    stock: str = "002015",
+    action: str = "status",
+    peers: list[str] | None = None,
+    reason: str = "",
+) -> str:
+    """Tool wrapper for real-time crisis/limit-down stock monitor (5-level seal, peer联动, live news/ann, action guidance)."""
+    from src.bot.crisis_monitor import (
+        build_crisis_status_report,
+        disable_crisis_target,
+        enable_crisis_target,
+        get_crisis_targets,
+    )
+
+    ops = OpsDB()
+    act = (action or "status").strip().lower()
+    if act == "list":
+        targets = get_crisis_targets(ops)
+        if not targets:
+            return "当前暂无已配置的专项危机盯盘标的。"
+        lines = ["【当前专项危机/跌停盯盘清单】"]
+        for c, cfg in targets.items():
+            st = "🟢开启" if cfg.get("enabled", True) else "⚪已关闭"
+            ps = "、".join(cfg.get("peers") or []) or "无"
+            lines.append(f"- `{c}` {cfg.get('name') or c}（{st}）｜同系风向标：{ps}｜事由：{cfg.get('reason') or '-'}")
+        return "\n".join(lines)
+
+    raw_s = (stock or "002015").strip()
+    c, nm, inv = _resolve_single_stock(raw_s)
+    if inv or not c:
+        c = normalize_code(raw_s) if re.fullmatch(r"\d{6}", raw_s) else "002015"
+        nm = "协鑫能科" if c == "002015" else c
+
+    if act == "enable":
+        cfg = enable_crisis_target(c, name=nm, peers=peers, reason=reason, ops=ops)
+        return (
+            f"✅ 已开启 **`{cfg['code']}` {cfg['name']}** 黑天鹅/跌停专项实时监控：\n"
+            f"- 09:15–15:02 每 30–60 秒盯五档跌停封单（封单骤减 ≥35% / 撬板开板 / 回封跌停秒推飞书，含 09:18/09:25/11:30/14:40 定时战报）\n"
+            f"- 08:00–23:30 每 3–5 分钟全天候盯实时东财公告 + 7×24 快讯（关键词：{', '.join(cfg.get('keywords') or [])}），有新消息立即推送。"
+        )
+    if act == "disable":
+        ok = disable_crisis_target(c, ops=ops)
+        return f"✅ 已关闭 `{c}` 的后台专项实时监控。" if ok else f"未找到 `{c}` 的专项监控配置。"
+
+    title, _, md = build_crisis_status_report(c, ops=ops, include_news=True)
+    return f"{title}\n\n{md}"
 
 
 def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str:
@@ -3239,6 +3349,13 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
             )
         elif name == "query_stock_knowledge":
             res = query_stock_knowledge(str(args.get("topic") or ""))
+        elif name == "get_crisis_stock_monitor":
+            res = get_crisis_stock_monitor_context(
+                stock=str(args.get("stock") or "002015"),
+                action=str(args.get("action") or "status"),
+                peers=args.get("peers") if isinstance(args.get("peers"), list) else None,
+                reason=str(args.get("reason") or ""),
+            )
         else:
             res = f"未知工具 `{name}`"
     except Exception as exc:

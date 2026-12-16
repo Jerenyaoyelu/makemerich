@@ -23,6 +23,7 @@ JOB_EXEC_LOCK = threading.Lock()
 
 _GUARDIAN_STARTED = False
 _SCHEDULER_STARTED = False
+_CRISIS_STARTED = False
 _GUARDIAN_LOCK = threading.Lock()
 _SENT_ALERTS: set[tuple[str, str, str]] = set()
 _RAN_SLOTS: set[tuple[str, str]] = set()
@@ -419,6 +420,21 @@ def build_holdings_brief_markdown(
         )
         if rnote:
             lines.append(f"- **已定纪律备注**：{rnote[:400]}")
+        # Check recent 48h negative announcements for every OPEN holding (prevents overnight black-swan blindspot on 09:26 card!)
+        try:
+            if wh.has_table("announcements"):
+                since_48h = (now - pd.Timedelta(days=2)).strftime("%Y-%m-%d")
+                na_h = wh.query(
+                    "SELECT publish_ts, title FROM announcements WHERE code = ? AND is_neg_veto = 1 AND substr(publish_ts, 1, 10) >= ? ORDER BY publish_ts DESC LIMIT 3",
+                    [c, since_48h],
+                )
+                if not na_h.empty:
+                    has_urgent = True
+                    color = "red"
+                    titles_h = "；".join(f"[{str(nr['publish_ts'])[:16]}] {str(nr['title'])[:48]}" for _, nr in na_h.iterrows())
+                    lines.append(f"- 🚨 **近 48h 持仓负面公告警报**：{titles_h}（**严禁补仓，防范低开或一字跌停**）")
+        except Exception:
+            pass
         if alert_notes:
             lines.append("- **已设监控价位**：" + " ｜ ".join(alert_notes[:5]))
 
@@ -582,13 +598,22 @@ def build_intraday_breakout_radar_markdown(
         cq = fetch_auction_batch(cand_codes)
         cmap = cq.set_index("code").to_dict("index") if (not cq.empty and "code" in cq.columns) else {}
         single_cap = ci["total_yuan"] * 0.12
-        lines.append(f"**🌐 全主板主线可买启动雷达（同行业主板涨停≥{eff_min_ind_lu}家｜不因资金拦截、仅标风险，命中 `{res['matched']}` 只，精选前 `{len(items)}` 只）**：")
+        lines.append(
+            f"**🌐 盘中板块热度与未封板跟风观察（仅观察板块热度，⚠️ 7年4,423笔回测证实追买未封板跟风股为负期望，严禁直接当买点追高！命中 `{res['matched']}` 只，参考前 `{len(items)}` 只）**："
+        )
         for idx, x in enumerate(items, 1):
             c_q = cmap.get(x["code"], {})
             vw = float(c_q.get("vwap") or 0.0)
+            r_stat = str(x.get("risk_status") or "PASS")
+            r_badge = str(x.get("risk_badge") or "✅通过")
+            r_line = str(x.get("risk_one_liner") or "")
             vw_tag = ""
             if vw > 0:
-                vw_tag = "｜✅站上均线" if x["price"] >= vw else f"｜⚠️破均线({vw:.2f})"
+                if x["price"] >= vw:
+                    # Never stamp positive ✅ on YELLOW / UNVERIFIED risky stocks!
+                    vw_tag = "｜✅站上均线" if r_stat == "PASS" else "｜均线上方(⚠️排雷未全绿)"
+                else:
+                    vw_tag = f"｜⚠️破均线({vw:.2f})"
             cyq_s = f"｜获利盘`{x['profit_ratio_pct']:.0f}%`" if x.get("profit_ratio_pct") is not None else ""
             vr1_s = f"｜vs昨量比`{x['vol_ratio_1d']:.2f}x`" if x.get("vol_ratio_1d") is not None else ""
             lot_y = int(x["one_lot_yuan"])
@@ -599,11 +624,16 @@ def build_intraday_breakout_radar_markdown(
                 min_l = math.ceil(2000 / lot_y)
                 max_l = int(single_cap // lot_y)
                 lot_warn = "⚠️佣金-上限死区" if min_l > max_l else f"(起买≥{min_l}手)"
+            risk_row = f"\n   🛡️ {r_line}" if r_line else f"\n   🛡️ 排雷：`{r_badge}`"
             lines.append(
                 f"{idx}. **`{x['code']}` {x['name']}**（{x['industry']}·主板涨停`{x['ind_lu_cnt']}`家｜1手`{lot_y}元`{(' ' + lot_warn) if lot_warn else ''}）\n"
-                f"   现价 `{x['price']:.2f}`(`{x['pct']:+.2f}%`){vw_tag}｜折算换手`{x['turn_pct']:.1f}%`{vr1_s}｜60日`{x['gain60_pct']:+.1f}%`{cyq_s}"
+                f"   现价 `{x['price']:.2f}`(`{x['pct']:+.2f}%`){vw_tag}｜折算换手`{x['turn_pct']:.1f}%`{vr1_s}｜60日`{x['gain60_pct']:+.1f}%`{cyq_s}{risk_row}"
             )
-        lines.append("*💡 看中某只请在群里直接回复 `分析 代码` 做最终筹码/资金/空头质询排雷，严禁未核验盲目下单。*")
+        rv_cnt = int(res.get("risk_vetoed_cnt") or 0)
+        if rv_cnt > 0:
+            rv_s = "、".join((res.get("risk_vetoed_samples") or [])[:5])
+            lines.append(f"🛡️ **前置排雷硬闸门已自动剔除 `{rv_cnt}` 只高危/高质押/负面公告股**：{rv_s}")
+        lines.append("*🛑 重要纪律：以上未封板股仅用于观察资金流向，**不要看到涨了就冲进去追**（7年历史数据显示盘中追跟风股十次亏六次）。真要出手请优先等大盘冰点反转或过完排雷的稳健波段，且必须先发 `分析 代码` 做最终核验。*")
     if sealed_leaders:
         sl_txt = "；".join(
             f"`{s['code']}`{s['name']}({s['industry']}{s['ind_lu_cnt']}家·{s['price']:.2f}·1手{s['one_lot_yuan']}元·⚠️已封涨停)"
@@ -622,11 +652,11 @@ def build_intraday_breakout_radar_markdown(
             f"💰 **短线预算**：总资产 `{ci['total_yuan']:.0f}` 元｜可用现金 `{avail_cash:.0f}` 元｜当前可新开短线额度 **`{rem_short:.0f}` 元**（单笔≥2,000元摊薄佣金，10:30 后未确认买点关闸）。"
         )
 
-    color = "red" if is_meltdown else ("green" if (items and rem_short >= 2000) else "blue")
+    color = "red" if is_meltdown else "blue"
     title = (
-        f"📡 09:40 早盘主线首波爆发雷达（{today}）"
+        f"📡 09:40 盘中热点观察雷达·仅看不追（{today}）"
         if stage == "EARLY_0940"
-        else f"📡 10:05 盘中主线启动雷达（{today}）"
+        else f"📡 10:05 盘中热点观察雷达·仅看不追（{today}）"
     )
     return title, color, "\n".join(lines)
 
@@ -847,6 +877,49 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 )
             continue
 
+        # Intraday abnormal independent crash detector (suspected undisclosed black-swan / insider leak!)
+        # Triggers when holding drops <= -6.0% with projected volume ratio >= 1.8x AND lags its Shenwan industry by >= 5.0pt
+        if chg_pct <= -6.0:
+            try:
+                cur_amt_yi_c = float(q.get("auc_amt_yi") or 0.0)
+                proj_yi_c, mins_c = estimate_intraday_volume_projection(cur_amt_yi_c, now)
+                prev_amt_c = 0.0
+                ind_c = ""
+                wh_c = DuckDBWarehouse()
+                if wh_c.has_table("daily_bars"):
+                    bc = wh_c.query(
+                        "SELECT amount, industry FROM daily_bars WHERE code = ? AND trade_date < ? ORDER BY trade_date DESC LIMIT 1",
+                        [c, today],
+                    )
+                    if not bc.empty:
+                        prev_amt_c = float(bc["amount"].iloc[0] or 0.0) / 1e8
+                        ind_c = str(bc["industry"].iloc[0] or "")
+                vr_c = (proj_yi_c / prev_amt_c) if (proj_yi_c and prev_amt_c > 0) else 0.0
+                ind_avg_c: float | None = None
+                if vr_c >= 1.80 and ind_c:
+                    from src.bot.quant_tools import _get_live_market_snapshot_bundle
+
+                    snap_c, _, _, _ = _get_live_market_snapshot_bundle(force_fresh=False)
+                    if snap_c is not None and not snap_c.empty and "industry" in snap_c.columns:
+                        sub_i = snap_c[snap_c["industry"] == ind_c]
+                        if not sub_i.empty:
+                            ind_avg_c = float(pd.to_numeric(sub_i["pct"], errors="coerce").mean())
+                if vr_c >= 1.80 and (ind_avg_c is None or (ind_avg_c - chg_pct) >= 5.0):
+                    lag_s = f"（申万[{ind_c}]均涨 `{ind_avg_c:+.2f}%`，个股独立跑输 **`{ind_avg_c - chg_pct:.1f}` 个百分点**）" if ind_avg_c is not None else ""
+                    _emit(
+                        c,
+                        "SUSPECTED_BLACK_SWAN_CRASH",
+                        f"🚨 疑似未披露重大利空/资金抢跑警报 · {c} {nm}",
+                        f"现价 **`{last_px:.2f}`**（今日 **`{chg_pct:+.2f}%`**｜折算量比 **`{vr_c:.2f}x`**）{lag_s}。\n"
+                        f"⚠️ **A 股黑天鹅硬纪律**：板块平稳但个股放巨量独立闪崩，第一假设为**存在未披露重大利空或知情资金抢跑**！\n"
+                        f"- **严禁**自我安慰“利空已出尽/错杀”或“明天大概率反抽”；\n"
+                        f"- **严禁**任何形式的下跌补仓摊平；\n"
+                        f"- 若今日可卖请果断离场，若 T+1 锁仓请提前按“防范次日一字跌停”做好 09:15 抢跑预案！",
+                        color="red",
+                    )
+            except Exception as crash_exc:
+                log.debug("Abnormal crash check skipped for %s: %s", c, crash_exc)
+
         # Short-term relay / capacity positions (TRACK1 / TRACK2 / SIM)
         if chg_pct <= -9.5:
             _emit(
@@ -977,6 +1050,101 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
     return triggered
 
 
+def sweep_holdings_negative_announcements(
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+    slot_label: str = "晚间巡检",
+) -> list[str]:
+    """24h black-swan announcement sentinel (08:35 / 20:15 / 22:30):
+    Sweeps live Eastmoney announcements for ALL OPEN positions + user watchlist,
+    persists into parquet warehouse, and immediately pushes a standalone RED Feishu alert
+    on any brand-new is_neg_veto=1 filing (never misses 19:52-style surprise filings!).
+    """
+    from src.collectors.em_announcements import fetch_announcements_for_codes
+    from src.infra.storage import write_partitioned_by_year
+
+    ops = ops or OpsDB()
+    wh = DuckDBWarehouse()
+    now = now or datetime.now()
+    since_48h = (now - pd.Timedelta(days=2)).strftime("%Y-%m-%d")
+
+    pos_df = ops.query_df("SELECT code, name, shares, entry_price FROM positions WHERE status = 'OPEN'")
+    wl_df = ops.list_watchlist()
+    pos_codes = set(pos_df["code"].astype(str).tolist()) if not pos_df.empty else set()
+    wl_codes = set(wl_df["code"].astype(str).tolist()) if not wl_df.empty else set()
+    scan_codes = sorted(pos_codes | wl_codes)
+    if not scan_codes:
+        return []
+
+    idx_df = wh.query("SELECT trade_date FROM index_bars WHERE index_key='sh_main' ORDER BY trade_date") if wh.has_table("index_bars") else None
+    sh_dates = idx_df["trade_date"].tolist() if idx_df is not None and not idx_df.empty else None
+    ann = fetch_announcements_for_codes(scan_codes, trading_dates=sh_dates, workers=4, page_size=15)
+    if ann is None or ann.empty:
+        return []
+
+    try:
+        write_partitioned_by_year(ann, "announcements", date_col="effective_trade_date", dedup_keys=["ann_id"])
+    except Exception as exc:
+        log.debug("Holding sentinel parquet persist skipped: %s", exc)
+
+    neg_df = ann[(ann["publish_ts"].str[:10] >= since_48h) & (ann["is_neg_veto"] == 1)]
+    if neg_df.empty:
+        return []
+
+    name_map: dict[str, str] = {}
+    if not pos_df.empty:
+        name_map.update(dict(zip(pos_df["code"].astype(str), pos_df["name"].astype(str))))
+    if not wl_df.empty:
+        for _, wr in wl_df.iterrows():
+            name_map.setdefault(str(wr["code"]), str(wr.get("name") or wr["code"]))
+
+    hold_lines: list[str] = []
+    wl_lines: list[str] = []
+    sent_ids: list[str] = []
+    for _, r in neg_df.iterrows():
+        aid = str(r.get("ann_id") or "")
+        if aid and ops.get_setting(f"holding_neg_sent:{aid}", ""):
+            continue
+        c = str(r["code"])
+        nm = name_map.get(c, c)
+        line = f"- **`{c}` {nm}** `[{str(r['publish_ts'])[:16]}]`：{r['title']}"
+        if c in pos_codes:
+            hold_lines.append(line)
+        elif c in wl_codes:
+            wl_lines.append(line)
+        if aid:
+            sent_ids.append(aid)
+
+    alerted: list[str] = []
+    if hold_lines:
+        md = (
+            f"**{slot_label}（{now.strftime('%Y-%m-%d %H:%M')}）捕获以下 `OPEN 持仓` 重大负面公告：**\n"
+            + "\n".join(hold_lines[:8])
+            + "\n\n🚨 **紧急风控预案**：\n"
+            + "- 若属立案调查/监管处罚/退市风险/违规担保，**严禁补仓、严禁幻想反抽**；\n"
+            + "- 防范下一交易日一字跌停锁死流动性，请提前评估 **09:15 集合竞价第一时间按跌停价挂单抢跑**。"
+        )
+        if send_feishu_card(f"🚨 持仓突发重大利空警报（{slot_label}）", md, header_color="red"):
+            alerted.append(f"HOLDINGS_NEG:{len(hold_lines)}")
+
+    if wl_lines:
+        md_w = (
+            f"**{slot_label}（{now.strftime('%Y-%m-%d %H:%M')}）捕获以下自选池负面排雷公告（次日禁买）：**\n"
+            + "\n".join(wl_lines[:8])
+        )
+        if send_feishu_card(f"⚠️ 自选池负面排雷警报（{slot_label}）", md_w, header_color="orange"):
+            alerted.append(f"WATCHLIST_NEG:{len(wl_lines)}")
+
+    if alerted:
+        ts_now = now.strftime("%Y-%m-%d %H:%M:%S")
+        for aid in sent_ids:
+            try:
+                ops.set_setting(f"holding_neg_sent:{aid}", ts_now)
+            except Exception:
+                pass
+    return alerted
+
+
 def _job_already_ran_today(ops: OpsDB, job_name: str, today: str) -> bool:
     """Check whether `job_name` already succeeded cleanly (non-degraded, non-empty) for `trade_date == today`.
     Prevents morning catch-up (`trade_date=T-1`) or degraded/0-limit-up poison runs from blocking today's slot!
@@ -1048,6 +1216,9 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
             if use_job_lock:
                 JOB_EXEC_LOCK.release()
 
+    if "08:35:00" <= hhmmss <= "08:44:30":
+        _once("holdings_ann_premarket_0835", lambda: sweep_holdings_negative_announcements(ops=ops, now=now, slot_label="08:35 盘前补漏"))
+
     if "08:45:00" <= hhmmss <= "09:10:00" and not _job_already_ran_today(ops, "pre_market", today):
         from src.jobs.job_pre_market import run_pre_market
 
@@ -1093,12 +1264,18 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
 
         _once("evening_enrich", lambda: run_evening_enrich(trade_date=today), use_job_lock=True)
 
+    if "20:15:00" <= hhmmss <= "20:55:00":
+        _once("holdings_ann_evening_2015", lambda: sweep_holdings_negative_announcements(ops=ops, now=now, slot_label="20:15 晚间高峰巡检"))
+
+    if "22:30:00" <= hhmmss <= "23:15:00":
+        _once("holdings_ann_night_2230", lambda: sweep_holdings_negative_announcements(ops=ops, now=now, slot_label="22:30 晚间终扫"))
+
     return executed
 
 
 def start_intraday_guardian() -> None:
-    """Start full-session intraday guardian + built-in weekday job scheduler inside Feishu bot (idempotent)."""
-    global _GUARDIAN_STARTED, _SCHEDULER_STARTED
+    """Start full-session intraday guardian + built-in weekday job scheduler + crisis monitor inside Feishu bot (idempotent)."""
+    global _GUARDIAN_STARTED, _SCHEDULER_STARTED, _CRISIS_STARTED
     with _GUARDIAN_LOCK:
         if not _GUARDIAN_STARTED:
             _GUARDIAN_STARTED = True
@@ -1134,3 +1311,30 @@ def start_intraday_guardian() -> None:
                     time.sleep(25)
 
             threading.Thread(target=_sched_loop, daemon=True).start()
+
+        if not _CRISIS_STARTED:
+            _CRISIS_STARTED = True
+
+            def _crisis_loop() -> None:
+                from src.bot.crisis_monitor import run_crisis_monitor_tick
+
+                log.info("Crisis stock real-time monitor started (08:00-23:30 announcements/news + 09:15-15:02 L1 limit-down seal & open-board watchdog).")
+                while True:
+                    try:
+                        now = datetime.now()
+                        hhmm = now.strftime("%H:%M")
+                        if "08:00" <= hhmm <= "23:30":
+                            run_crisis_monitor_tick(now=now)
+                        if now.weekday() < 5 and ("09:15" <= hhmm <= "10:00" or "14:30" <= hhmm <= "15:02"):
+                            time.sleep(30)
+                        elif now.weekday() < 5 and ("10:00" < hhmm <= "11:32" or "12:58" <= hhmm < "14:30"):
+                            time.sleep(60)
+                        elif "08:00" <= hhmm <= "23:30":
+                            time.sleep(120)
+                        else:
+                            time.sleep(300)
+                    except Exception as exc:
+                        log.warning("Crisis monitor tick error: %s", exc)
+                        time.sleep(60)
+
+            threading.Thread(target=_crisis_loop, daemon=True).start()

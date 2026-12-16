@@ -420,6 +420,25 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
 
     # Build final <= 3 Action Card (always delete old signals first for idempotency when S0 clears card!)
     action_card = build_daily_action_card(td, cand, today_reg, cooldown_active=cooldown)
+    if not action_card.empty and not skip_fetch:
+        try:
+            from src.strategy.risk_gate import batch_evaluate_risk_gate
+
+            rg_map = batch_evaluate_risk_gate(action_card["code"].astype(str).tolist(), include_live_ann=True)
+            for idx_ac, ac_row in action_card.iterrows():
+                rg = rg_map.get(str(ac_row["code"]))
+                if not rg:
+                    continue
+                if rg.get("status") == "RED":
+                    why = "；".join((rg.get("red_reasons") or ["统一排雷一票否决"])[:2])
+                    action_card.at[idx_ac, "neg_flag"] = 1
+                    action_card.at[idx_ac, "action_note"] = f"🚨 统一排雷一票否决({why}) | {ac_row['action_note']}"
+                elif rg.get("status") in ("YELLOW", "UNVERIFIED"):
+                    why = "；".join((rg.get("yellow_reasons") or [rg.get("badge") or "排雷警示"])[:2])
+                    action_card.at[idx_ac, "action_note"] = f"⚠️ 排雷警示({why}) | {ac_row['action_note']}"
+        except Exception as rg_exc:
+            log.warning("Post-close Action Card RiskGate enrichment skipped: %s", rg_exc)
+
     ops.execute("DELETE FROM daily_signals WHERE trade_date = ?", (td,))
     if not action_card.empty:
         ops.upsert_df("daily_signals", action_card)

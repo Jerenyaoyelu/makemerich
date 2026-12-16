@@ -271,6 +271,26 @@ def scan_reversal_candidates(
             df.at[idx, "main_net_3d_yi"] = n3
             df.at[idx, "neg_flag"] = ng
 
+        # Unified RiskGate: exclude RED landmines (high controlling pledge / debt>=80% / loss+neg OCF / recent veto)
+        try:
+            from src.strategy.risk_gate import batch_evaluate_risk_gate
+
+            clean_codes = df[df["neg_flag"] == 0]["code"].astype(str).tolist()
+            rg_map = batch_evaluate_risk_gate(clean_codes, include_live_ann=True)
+            for idx, row in df.iterrows():
+                if int(row["neg_flag"]) != 0:
+                    continue
+                rg = rg_map.get(str(row["code"]))
+                if not rg:
+                    continue
+                if rg.get("status") == "RED":
+                    df.at[idx, "neg_flag"] = 1
+                elif rg.get("status") in ("YELLOW", "UNVERIFIED"):
+                    why = "；".join((rg.get("yellow_reasons") or [rg.get("badge") or "排雷警示"])[:2])
+                    df.at[idx, "action_note"] = f"⚠️排雷警示({why})｜{row['action_note']}"
+        except Exception as rg_exc:
+            log.warning("Track 3 reversal RiskGate enrichment skipped: %s", rg_exc)
+
         df = df[df["neg_flag"] == 0].copy()
 
     now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

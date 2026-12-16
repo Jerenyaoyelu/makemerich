@@ -284,7 +284,8 @@ def screen_full_market_long_term(
         rk = risk_map.get(c) or {}
         vl = val_map.get(c) or {}
         rflags = list(rk.get("risk_flags") or [])
-        has_hard_red = any("🚨" in f for f in rflags)
+        est_ctrl_plg = rk.get("est_ctrl_pledge_pct")
+        has_hard_red = any("🚨" in f for f in rflags) or (est_ctrl_plg is not None and float(est_ctrl_plg) >= 50.0)
         real_pe = vl.get("pe_dyn") if (vl.get("pe_dyn") is not None and float(vl["pe_dyn"]) > 0) else float(r["pe_est"])
         if real_pe > float(max_pe):
             continue
@@ -353,6 +354,7 @@ def screen_full_market_long_term(
                 "goodwill_equity_pct": rk.get("goodwill_equity_pct"),
                 "cash_to_profit_ratio": rk.get("cash_to_profit_ratio"),
                 "pledge_ratio_pct": rk.get("pledge_ratio_pct"),
+                "est_ctrl_pledge_pct": rk.get("est_ctrl_pledge_pct"),
                 "upcoming_unlocks": rk.get("upcoming_unlocks") or [],
                 "rev_4q_all_positive": rk.get("rev_4q_all_positive"),
                 "holder_ratio_pct": rk.get("holder_ratio_pct"),

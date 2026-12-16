@@ -123,23 +123,45 @@ def scan_quiet_rps_trend_candidates(
         + ma20_closeness
         + cap_bonus
     )
-    cand = cand.sort_values("rank_score", ascending=False).head(max(1, min(15, int(limit))))
+    lim = max(1, min(15, int(limit)))
+    pre_lim = min(20, max(lim * 2, lim + 4))
+    cand = cand.sort_values("rank_score", ascending=False).head(pre_lim)
 
+    risk_map: dict[str, dict[str, Any]] = {}
+    if not cand.empty:
+        try:
+            from src.strategy.risk_gate import batch_evaluate_risk_gate
+
+            risk_map = batch_evaluate_risk_gate(cand["code"].astype(str).tolist(), include_live_ann=True)
+        except Exception:
+            risk_map = {}
+
+    risk_vetoed_samples: list[str] = []
     items: list[dict[str, Any]] = []
     for _, r in cand.iterrows():
         c = str(r["code"])
+        nm = str(r["name"])
+        rg = risk_map.get(c)
+        if rg and rg.get("status") == "RED":
+            why = (rg.get("red_reasons") or ["负面排雷"])[0]
+            risk_vetoed_samples.append(f"{c}{nm}({why})")
+            continue
+        if len(items) >= lim:
+            continue
         af = float(r["adj_factor"] or 1.0)
         px = float(r["close_raw"])
         ma20_raw = float(r["ma20"]) / af
         ma60_raw = float(r["ma60"]) / af
-        stop_px = round(min(ma60_raw * 0.985, px * 0.92), 2)
+        # 7-year ablation (2020-2026.12.16) proved tight MA60/-8% stop washes positive expectancy (+0.73%) into negative (-0.19%)!
+        # Use wide -10% catastrophe floor + hold full 15-20 trading days.
+        stop_px = round(px * 0.90, 2)
         target_px = round(px * 1.12, 2)
         sub_bars = df[df["code"] == c]
         chip = compute_chip_distribution(sub_bars, current_price=px)
         items.append(
             {
                 "code": c,
-                "name": str(r["name"]),
+                "name": nm,
                 "industry": str(r.get("industry") or "UNKNOWN"),
                 "price": round(px, 2),
                 "pct": round(float(r["pct_1d"]), 2),
@@ -157,6 +179,8 @@ def scan_quiet_rps_trend_candidates(
                 "profit_ratio_pct": chip.get("profit_ratio_pct"),
                 "overhead_peak_px": chip.get("overhead_peak_px"),
                 "score": round(float(r["rank_score"]), 1),
+                "risk_status": rg.get("status", "UNVERIFIED") if rg else "UNVERIFIED",
+                "risk_one_liner": rg.get("one_liner", "排雷：[⚪接口未核验·禁给🟢]") if rg else "排雷：[⚪接口未核验·禁给🟢]",
             }
         )
 
@@ -165,6 +189,8 @@ def scan_quiet_rps_trend_candidates(
         "total_scanned": total_scanned,
         "base_matched": base_matched,
         "matched": matched_cnt,
+        "risk_vetoed_cnt": len(risk_vetoed_samples),
+        "risk_vetoed_samples": risk_vetoed_samples[:6],
         "items": items,
     }
 
@@ -183,21 +209,25 @@ def format_rps_trend_markdown_lines(res: dict[str, Any], compact: bool = False) 
         else f"全主板扫描 `{res.get('total_scanned', 0)}` 只 → 命中 `{res.get('matched', 0)}` 只"
     )
     lines: list[str] = [
-        f"**🧭 轨五·低波强趋势回踩 MA20 波段（{td}｜{cnt_s}｜7年实证 OOS T+20 胜率55.7%/PF=1.75）**："
+        f"**🧭 轨五·低波强趋势回踩 MA20 波段（{td}｜{cnt_s}｜7年纯持T+20均收+0.73%/PF=1.24，2026风格偏弱宜轻仓）**："
     ]
     cap = 3 if compact else 8
     for x in items[:cap]:
         chip_s = f"｜获利盘`{x['profit_ratio_pct']:.0f}%`" if x.get("profit_ratio_pct") is not None else ""
         ov_s = f"/套牢峰`{x['overhead_peak_px']:.2f}`" if x.get("overhead_peak_px") else ""
+        rg_line = f"\n  🛡️ {x['risk_one_liner']}" if x.get("risk_one_liner") else ""
         if compact:
             lines.append(
                 f"- **`{x['code']}` {x['name']}**（{x['industry']} · 1手约`{x['one_lot_yuan']}元` · RPS120 `{x['rps_120']:.0f}`）\n"
-                f"  收盘 `{x['price']:.2f}`({x['pct']:+.1f}%)｜MA20 `{x['ma20']:.2f}`({x['dist_ma20_pct']:+.1f}%)｜防守 `{x['stop_loss_px']:.2f}` / 目标 `{x['target_px']:.2f}`{chip_s}"
+                f"  收盘 `{x['price']:.2f}`({x['pct']:+.1f}%)｜MA20 `{x['ma20']:.2f}`({x['dist_ma20_pct']:+.1f}%)｜防守 `{x['stop_loss_px']:.2f}` / 目标 `{x['target_px']:.2f}`{chip_s}{rg_line}"
             )
         else:
             lines.append(
                 f"- **`{x['code']}` {x['name']}**（{x['industry']}｜流通 `{x['float_yi']:.0f}亿`｜1手约 `{x['one_lot_yuan']}元`｜综合分 `{x['score']:.1f}`）\n"
                 f"  趋势与低波：RPS120 **`{x['rps_120']:.0f}`**｜波动率分位 `{x['vol_rank']:.0f}%`｜换手分位 `{x['turn_rank']:.0f}%`(20日均换手 `{x['turn_20d']:.2f}%`){chip_s}{ov_s}\n"
-                f"  计划：收盘 `{x['price']:.2f}`(`{x['pct']:+.2f}%`) 紧贴 MA20 `{x['ma20']:.2f}`(`{x['dist_ma20_pct']:+.1f}%`)｜波段防守 `{x['stop_loss_px']:.2f}`(破MA60或-8%)｜持有窗 10–20 交易日"
+                f"  计划：收盘 `{x['price']:.2f}`(`{x['pct']:+.2f}%`) 紧贴 MA20 `{x['ma20']:.2f}`(`{x['dist_ma20_pct']:+.1f}%`)｜宽止损底线 `{x['stop_loss_px']:.2f}`(-10%极端防守，禁用MA5/MA60紧止损洗出)｜持满 15–20 交易日{rg_line}"
             )
+    rv_cnt = int(res.get("risk_vetoed_cnt") or 0)
+    if rv_cnt > 0:
+        lines.append(f"🛡️ *轨五已自动排雷剔除 `{rv_cnt}` 只高危/高质押/负面公告股：{'、'.join((res.get('risk_vetoed_samples') or [])[:4])}*")
     return lines

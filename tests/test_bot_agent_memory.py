@@ -85,7 +85,7 @@ def test_lhb_classifier_and_knowledge_base_and_tool_schemas():
     kb3 = query_stock_knowledge("封单比5%陷阱与潜龙分")
     assert "0.735" in kb3
 
-    assert len(TOOL_SCHEMAS) == 15
+    assert len(TOOL_SCHEMAS) == 16
     names = {t["function"]["name"] for t in TOOL_SCHEMAS}
     assert {
         "get_market_regime_and_breadth",
@@ -103,6 +103,7 @@ def test_lhb_classifier_and_knowledge_base_and_tool_schemas():
         "search_financial_news",
         "manage_portfolio_and_watchlist",
         "query_stock_knowledge",
+        "get_crisis_stock_monitor",
     } == names
 
     # Safe unknown tool handling

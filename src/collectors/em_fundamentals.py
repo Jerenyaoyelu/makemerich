@@ -546,7 +546,7 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
     url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
     flt = f'(SECURITY_CODE="{c}")'
 
-    def _q(report_name: str, sort_col: str, page_size: int = 4) -> list[dict[str, Any]]:
+    def _q(report_name: str, sort_col: str, page_size: int = 4, sort_types: str = "-1") -> list[dict[str, Any]]:
         try:
             with build_session() as s:
                 r = request_with_retry(
@@ -559,7 +559,7 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
                         "pageNumber": 1,
                         "pageSize": page_size,
                         "sortColumns": sort_col,
-                        "sortTypes": "-1",
+                        "sortTypes": sort_types,
                     },
                     max_retries=2,
                     timeout=7,
@@ -569,17 +569,19 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
             log.warning("Risk profile query %s failed for %s: %s", report_name, c, exc)
             return []
 
-    with ThreadPoolExecutor(max_workers=5) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         f_fin = ex.submit(_q, "RPT_F10_FINANCE_MAINFINADATA", "REPORT_DATE", 4)
         f_bal = ex.submit(_q, "RPT_DMSK_FN_BALANCE", "REPORT_DATE", 2)
         f_plg = ex.submit(_q, "RPT_CSDC_LIST", "TRADE_DATE", 1)
         f_unl = ex.submit(_q, "RPT_LIFT_STAGE", "FREE_DATE", 5)
         f_hld = ex.submit(_q, "RPT_F10_EH_HOLDERNUM", "END_DATE", 2)
+        f_top = ex.submit(_q, "RPT_F10_EH_HOLDERS", "END_DATE,HOLDER_RANK", 10, "-1,1")
         fin_rows = f_fin.result()
         bal_rows = f_bal.result()
         plg_rows = f_plg.result()
         unl_rows = f_unl.result()
         hld_rows = f_hld.result()
+        top_rows = f_top.result()
 
     out: dict[str, Any] = {
         "code": c,
@@ -593,15 +595,20 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
         "debt_ratio_pct": None,
         "net_margin_pct": None,
         "rev_4q_all_positive": None,
+        "rev_3q_all_negative": None,
+        "rev_yoy_recent": [],
         "goodwill_yi": None,
         "goodwill_equity_pct": None,
         "pledge_ratio_pct": None,
         "pledge_date": "",
+        "ctrl_hold_pct": None,
+        "est_ctrl_pledge_pct": None,
         "upcoming_unlocks": [],
         "holder_end_date": "",
         "holder_num": None,
         "holder_ratio_pct": None,
         "holder_focus": "",
+        "data_verified": bool(fin_rows or bal_rows or plg_rows or top_rows),
         "risk_flags": [],
     }
     flags: list[str] = []
@@ -645,9 +652,16 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
                 flags.append(f"⚠️资产负债率偏高({debt:.1f}%)")
 
         rev_yoy_list = [_safe_num(r.get("TOTALOPERATEREVETZ"), 1.0) for r in fin_rows[:4]]
-        valid_revs = [v for v in rev_yoy_list if v is not None]
+        valid_revs = [round(v, 1) for v in rev_yoy_list if v is not None]
+        out["rev_yoy_recent"] = valid_revs
         if len(valid_revs) >= 4:
             out["rev_4q_all_positive"] = all(v > 0 for v in valid_revs)
+        if len(valid_revs) >= 3:
+            rev3_neg = all(v < 0 for v in valid_revs[:3])
+            out["rev_3q_all_negative"] = rev3_neg
+            if rev3_neg:
+                rev_s = "→".join(f"{v:+.1f}%" for v in reversed(valid_revs[:3]))
+                flags.append(f"⚠️营收连续3季负增长({rev_s})")
 
     # 2. Goodwill / Total Equity
     if bal_rows:
@@ -664,15 +678,54 @@ def fetch_stock_risk_profile(code: str, ttl_sec: float = 600.0) -> dict[str, Any
             out["goodwill_yi"] = 0.0
             out["goodwill_equity_pct"] = 0.0
 
-    # 3. Equity pledge
+    # 3. Dual-scope Equity Pledge (total shares + estimated controlling shareholder pledge ratio)
+    import re as _re
+
+    _PASSIVE_HOLDER_RE = _re.compile(
+        r"香港中央结算|证券投资基金|私募|社保|保险|养老|信托计划|资产管理|资管计划|银行股份|"
+        r"ETF|指数|证金|中央汇金|全国社保|QFII|UBS|MORGAN|GOLDMAN|JPMORGAN|CITIGROUP|MERRILL|BARCLAYS",
+        _re.I,
+    )
+    ctrl_hold_pct: float | None = None
+    if top_rows:
+        latest_ed = str(top_rows[0].get("END_DATE") or "")
+        latest_top = [r for r in top_rows if str(r.get("END_DATE") or "") == latest_ed]
+        corp_ratios: list[float] = []
+        non_passive_all: list[float] = []
+        for tr in latest_top:
+            hname = str(tr.get("HOLDER_NAME") or "").strip()
+            hr = _safe_num(tr.get("HOLD_NUM_RATIO"), 1.0)
+            if hr is None or hr <= 0 or _PASSIVE_HOLDER_RE.search(hname):
+                continue
+            non_passive_all.append(hr)
+            if hr >= 3.0:
+                corp_ratios.append(hr)
+        if corp_ratios:
+            ctrl_hold_pct = round(min(100.0, sum(corp_ratios)), 2)
+        elif non_passive_all:
+            ctrl_hold_pct = round(min(100.0, sum(non_passive_all[:3])), 2)
+    out["ctrl_hold_pct"] = ctrl_hold_pct
+
     if plg_rows:
         p0 = plg_rows[0]
         pr = _safe_num(p0.get("PLEDGE_RATIO"), 1.0)
         pd_s = str(p0.get("TRADE_DATE") or "")[:10]
         out["pledge_ratio_pct"] = round(pr, 2) if pr is not None else None
         out["pledge_date"] = pd_s
+        est_ctrl: float | None = None
+        if pr is not None and ctrl_hold_pct and ctrl_hold_pct > 0:
+            est_ctrl = round(min(100.0, (pr / ctrl_hold_pct) * 100.0), 1)
+            out["est_ctrl_pledge_pct"] = est_ctrl
         if pr is not None and pr >= 25.0:
-            flags.append(f"🚨股权质押比例较高({pr:.1f}%，截至{pd_s})")
+            est_s = f"/推算控股股东约{est_ctrl:.1f}%" if est_ctrl is not None else ""
+            flags.append(f"🚨总股本质押率过高({pr:.1f}%{est_s}，截至{pd_s})")
+        elif est_ctrl is not None and est_ctrl >= 70.0:
+            flags.append(f"🚨推算控股股东极高质押(约{est_ctrl:.1f}%｜总股本{pr:.1f}%，截至{pd_s})")
+        elif est_ctrl is not None and est_ctrl >= 50.0:
+            flags.append(f"⚠️推算控股股东质押偏高(约{est_ctrl:.1f}%｜总股本{pr:.1f}%，截至{pd_s})")
+        elif pr is not None and pr >= 15.0:
+            est_s = f"/推算控股股东约{est_ctrl:.1f}%" if est_ctrl is not None else ""
+            flags.append(f"⚠️总股本质押偏高({pr:.1f}%{est_s}，截至{pd_s})")
 
     # 4. Upcoming 90-day restricted share unlocks (LIFT_MARKET_CAP is in 万元 -> /1e4 = 亿元; FREE_RATIO is decimal ratio of tradable shares!)
     today_dt = datetime.now()
