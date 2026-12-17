@@ -915,6 +915,18 @@ def route_and_answer(
         c_title, _, c_md = build_crisis_status_report("002015", ops=ops, include_news=True)
         return c_title, c_md
 
+    if q in ("/ic_list", "/ic列表", "投委会报告", "投委会列表", "调研报告列表", "已调研股票"):
+        from src.bot.quant_tools import get_ic_reports_summary_context
+
+        return "📑 AI 投委会已归档调研报告清单", get_ic_reports_summary_context(ops=ops)
+
+    m_ic_get = re.match(r"^(?:/ic_get|/ic\s*查)\s+([0-9]{6})$", q, re.IGNORECASE)
+    if m_ic_get:
+        from src.bot.quant_tools import get_ic_saved_report_context
+
+        ic_code = m_ic_get.group(1)
+        return f"📄 AI 投委会历史研报 · {ic_code}", get_ic_saved_report_context(ic_code, ops=ops)
+
     m_ic_l1 = re.match(r"^/ic_l1\s+([0-9]{6})(?:\s+(SHORT|MID|LONG))?$", q, re.IGNORECASE)
     if m_ic_l1:
         from src.ic.debate_engine import run_l1_quick_screen

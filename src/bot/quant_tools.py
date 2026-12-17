@@ -3211,19 +3211,92 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_ic_committee",
-            "description": "AI 投委会（固定五角色：老陈价值/阿K游资/林博士产业/周总排雷/苏总监量化）深度研判工具。先过 Stage 0 五重数据准确性与实时性体检闸门，支持 L1 单人快速排雷（l1_only=true，约5秒）或 L2 五人两轮对抗博弈（约60秒），自动输出评级、买点、止损、仓位上限与五大风向标并入库跟踪进化。",
+            "description": "AI 投委会（固定五角色：老陈价值/阿K游资/林博士产业/周总排雷/苏总监量化）深度研判与档案查询工具。支持 action='list'(列出已归档调研报告的股票清单)、action='get'(秒查某只股票已保存的最新五专家综合报告，不重跑)、action='l1'(快速单人排雷预审，约8秒)、action='l2'(发起全新五专家两轮博弈并自动生成HTML综合研报，约50秒)。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "6位A股主板股票代码，如 002015"},
+                    "action": {"type": "string", "enum": ["list", "get", "l1", "l2"], "description": "list=查已有调研报告的股票列表；get=读取某股最新已存报告；l1=发起L1快速排雷；l2=发起全新L2五专家深度博弈(默认l2)"},
+                    "code": {"type": "string", "description": "6位A股主板股票代码，如 000063（action=list时可留空）"},
                     "horizon": {"type": "string", "enum": ["SHORT_5D", "MID_20D", "LONG_60D"], "description": "评估周期：SHORT_5D短线 / MID_20D中线(默认) / LONG_60D长线"},
-                    "l1_only": {"type": "boolean", "description": "是否仅执行 L1 快速排雷预审（默认 false 执行完整 L2 五人两轮博弈）"},
+                    "l1_only": {"type": "boolean", "description": "兼容旧参数：true 等同于 action='l1'"},
                 },
-                "required": ["code"],
+                "required": [],
             },
         },
     },
 ]
+
+
+def get_ic_reports_summary_context(ops: OpsDB | None = None, limit: int = 12) -> str:
+    """List already-archived L2 AI Investment Committee reports from ops.db (instant, zero LLM cost)."""
+    ops = ops or OpsDB()
+    df = ops.query_df(
+        """
+        SELECT session_id, as_of_date, code, name, horizon, data_health, base_price,
+               final_rating, vetoed_by, pos_cap_pct, entry_zone, stop_px, report_path, created_at
+        FROM ic_sessions
+        WHERE mode != 'L1_SCREEN'
+        ORDER BY created_at DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+    if df.empty:
+        return "当前暂无已归档的 L2 五专家调研报告。可发送 `/ic 000063` 发起首次深度调研。"
+
+    lines = [f"共查到最新 **`{len(df)}`** 份已归档的五专家深度调研报告（发送 `/ic_get 代码` 秒查某股详情，或 `/ic 代码` 重跑最新研判）：\n"]
+    seen_codes: set[str] = set()
+    for _, r in df.iterrows():
+        c = str(r["code"])
+        dup_tag = "" if c not in seen_codes else " *(较早版本)*"
+        seen_codes.add(c)
+        veto_s = f"｜否决:{r['vetoed_by']}" if str(r.get("vetoed_by") or "").strip() else ""
+        rpath = str(r.get("report_path") or "").strip()
+        fname = rpath.replace("\\", "/").split("/")[-1] if rpath else "未落盘"
+        lines.append(
+            f"- **`{c}` {r['name']}**{dup_tag}（`{r['as_of_date']}`｜现价 `{float(r['base_price'] or 0):.2f}`｜体检 `{r['data_health']}`）\n"
+            f"  评级：**`{r['final_rating']}`**{veto_s}｜仓位上限 `{float(r['pos_cap_pct'] or 0)*100:.0f}%`｜止损 `{float(r['stop_px'] or 0):.2f}`｜买点 `{r['entry_zone'] or '观望'}`\n"
+            f"  HTML 研报：`reports/ic/{fname}`"
+        )
+    lines.append("\n💡 *电脑端打开 Streamlit 6 号「AI 投委会深度研判」→「历史研判档案回放」可直接预览排版或一键下载 `.html` 文档。*")
+    return "\n".join(lines)
+
+
+def get_ic_saved_report_context(code: str, ops: OpsDB | None = None) -> str:
+    """Fetch the latest saved L2 5-expert IC report for a given stock from ops.db."""
+    ops = ops or OpsDB()
+    c = normalize_code(code)
+    df = ops.query_df(
+        """
+        SELECT session_id, as_of_date, code, name, horizon, data_health, base_price,
+               final_rating, vetoed_by, pos_cap_pct, entry_zone, target_px, stop_px,
+               verdict_md, joint_report_md, report_path, created_at
+        FROM ic_sessions
+        WHERE code = ? AND mode != 'L1_SCREEN'
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        (c,),
+    )
+    if df.empty:
+        return f"暂未找到 `{c}` 已归档的五专家调研报告。直接发送 `/ic {c}` 即可立即发起全新深度调研。"
+    r = df.iloc[0]
+    jmd = str(r.get("joint_report_md") or "")
+    # Extract executive synthesis if present; otherwise fall back to verdict_md
+    i1 = jmd.find("## 一、五位专家联合综合研判综述")
+    i2 = jmd.find("## 二、五位固定专家立场全景对比")
+    synth = jmd[i1:i2].strip() if (i1 >= 0 and i2 > i1) else ""
+    parts = [
+        f"**归档时间**：`{r['created_at']}` ｜ **档案编号**：`{r['session_id']}`",
+        str(r.get("verdict_md") or ""),
+    ]
+    if synth:
+        parts.append("\n" + synth[:1800])
+    rpath = str(r.get("report_path") or "").strip()
+    if rpath:
+        parts.append(f"\n📄 **完整独立 HTML 研报路径**：`{rpath}`")
+    parts.append(f"\n*如需按最新行情重跑，请发 `/ic {c}`；查看全部已调研标的，请发 `/ic_list`。*")
+    return "\n".join(parts)
 
 
 def get_crisis_stock_monitor_context(
@@ -3375,9 +3448,16 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
         elif name == "run_ic_committee":
             from src.ic.debate_engine import format_ic_feishu_card, run_ic_debate, run_l1_quick_screen
 
+            act = str(args.get("action") or "").strip().lower()
+            if not act:
+                act = "l1" if bool(args.get("l1_only", False)) else ("l2" if args.get("code") else "list")
             ic_c = normalize_code(str(args.get("code") or ""))
             ic_h = str(args.get("horizon") or "MID_20D")
-            if bool(args.get("l1_only", False)):
+            if act == "list":
+                res = get_ic_reports_summary_context()
+            elif act == "get":
+                res = get_ic_saved_report_context(ic_c) if ic_c else get_ic_reports_summary_context()
+            elif act == "l1":
                 r_l1 = run_l1_quick_screen(ic_c, horizon=ic_h)
                 res = f"⚡ L1 预审 `{r_l1['code']}` {r_l1['name']}：{r_l1['decision']}（数据体检 `{r_l1['data_health']}`）\n{r_l1.get('summary', '')}"
             else:
