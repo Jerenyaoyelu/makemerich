@@ -341,6 +341,98 @@ CREATE TABLE IF NOT EXISTS price_alerts (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_price_alerts_active ON price_alerts(status, code);
+
+CREATE TABLE IF NOT EXISTS ic_sessions (
+    session_id TEXT PRIMARY KEY,
+    code TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    as_of_date TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'L2_MID',
+    horizon TEXT NOT NULL DEFAULT 'MID_20D',
+    data_health TEXT NOT NULL DEFAULT 'PASS',
+    data_health_json TEXT DEFAULT '{}',
+    regime_state TEXT DEFAULT '',
+    base_price REAL DEFAULT 0.0,
+    fact_digest_md TEXT DEFAULT '',
+    web_snapshot_json TEXT DEFAULT '[]',
+    final_rating TEXT NOT NULL DEFAULT 'WATCH',
+    vetoed_by TEXT DEFAULT '',
+    entry_zone TEXT DEFAULT '',
+    target_px REAL DEFAULT 0.0,
+    stop_px REAL DEFAULT 0.0,
+    pos_cap_pct REAL DEFAULT 0.0,
+    windvanes_json TEXT DEFAULT '[]',
+    verdict_md TEXT DEFAULT '',
+    joint_report_md TEXT DEFAULT '',
+    report_path TEXT DEFAULT '',
+    ret_5d REAL DEFAULT NULL,
+    ret_20d REAL DEFAULT NULL,
+    ret_60d REAL DEFAULT NULL,
+    max_gain_20d REAL DEFAULT NULL,
+    max_dd_20d REAL DEFAULT NULL,
+    graded_status TEXT NOT NULL DEFAULT 'PENDING',
+    graded_at TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ic_sessions_code_date ON ic_sessions(code, as_of_date DESC);
+CREATE INDEX IF NOT EXISTS idx_ic_sessions_graded ON ic_sessions(graded_status, as_of_date DESC);
+
+CREATE TABLE IF NOT EXISTS ic_agent_opinions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    agent_name TEXT DEFAULT '',
+    round1_md TEXT DEFAULT '',
+    round2_md TEXT DEFAULT '',
+    stance TEXT NOT NULL DEFAULT 'WATCH',
+    horizon TEXT NOT NULL DEFAULT 'MID_20D',
+    confidence REAL DEFAULT 50.0,
+    entry_zone TEXT DEFAULT '',
+    target_px REAL DEFAULT 0.0,
+    stop_px REAL DEFAULT 0.0,
+    key_tags_json TEXT DEFAULT '[]',
+    lessons_used_json TEXT DEFAULT '[]',
+    weight_used REAL DEFAULT 0.20,
+    score_5d REAL DEFAULT NULL,
+    score_20d REAL DEFAULT NULL,
+    score_60d REAL DEFAULT NULL,
+    brier_score REAL DEFAULT NULL,
+    outcome_tag TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ic_opinions_session ON ic_agent_opinions(session_id, agent_id);
+CREATE INDEX IF NOT EXISTS idx_ic_opinions_agent ON ic_agent_opinions(agent_id, outcome_tag);
+
+CREATE TABLE IF NOT EXISTS ic_agent_lessons (
+    lesson_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    lesson_type TEXT NOT NULL DEFAULT 'PITFALL',
+    regime_tag TEXT DEFAULT 'ALL',
+    pattern_tag TEXT DEFAULT 'ALL',
+    content TEXT NOT NULL,
+    evidence_sessions_json TEXT DEFAULT '[]',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    miss_count INTEGER NOT NULL DEFAULT 0,
+    salience REAL NOT NULL DEFAULT 0.70,
+    status TEXT NOT NULL DEFAULT 'candidate',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ic_lessons_agent_status ON ic_agent_lessons(agent_id, status);
+
+CREATE TABLE IF NOT EXISTS ic_agent_weights (
+    agent_id TEXT NOT NULL,
+    regime_state TEXT NOT NULL DEFAULT 'ALL',
+    horizon TEXT NOT NULL DEFAULT 'MID_20D',
+    sample_n INTEGER NOT NULL DEFAULT 0,
+    win_rate REAL DEFAULT 0.0,
+    veto_dodge_rate REAL DEFAULT 0.0,
+    avg_return REAL DEFAULT 0.0,
+    brier_score REAL DEFAULT 0.25,
+    weight REAL NOT NULL DEFAULT 0.20,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, regime_state, horizon)
+);
 """
 
 
@@ -370,6 +462,8 @@ class OpsDB:
                 ("positions", "entry_regime", "TEXT DEFAULT ''"),
                 ("positions", "review_note", "TEXT DEFAULT ''"),
                 ("bot_watchlist", "target_buy_px", "REAL DEFAULT NULL"),
+                ("ic_sessions", "joint_report_md", "TEXT DEFAULT ''"),
+                ("ic_sessions", "report_path", "TEXT DEFAULT ''"),
             ):
                 cols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if col not in cols:

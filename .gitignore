@@ -7,3 +7,4 @@ legacy/data/
 legacy/output/
 *.tmp.parquet
 *.tar.gz
+reports/ic/

@@ -498,6 +498,16 @@ def run_post_close(trade_date: str | None = None, skip_fetch: bool = False) -> d
     except Exception as exc:
         log.warning("Live AI prediction grading skipped: %s", exc)
 
+    # Auto-grade pending AI Investment Committee sessions (T+5 / T+20 / T+60) & refresh weights
+    try:
+        from src.ic.grader import grade_pending_ic_sessions
+
+        ic_g = grade_pending_ic_sessions(ops=ops)
+        if ic_g.get("graded_sessions", 0) > 0:
+            log.info("AI IC session auto-grading: %s", ic_g)
+    except Exception as exc:
+        log.warning("AI IC session auto-grading skipped: %s", exc)
+
     return {
         "trade_date": td,
         "regime": today_reg["state"],

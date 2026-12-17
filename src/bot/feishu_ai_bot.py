@@ -915,6 +915,33 @@ def route_and_answer(
         c_title, _, c_md = build_crisis_status_report("002015", ops=ops, include_news=True)
         return c_title, c_md
 
+    m_ic_l1 = re.match(r"^/ic_l1\s+([0-9]{6})(?:\s+(SHORT|MID|LONG))?$", q, re.IGNORECASE)
+    if m_ic_l1:
+        from src.ic.debate_engine import run_l1_quick_screen
+
+        ic_code = m_ic_l1.group(1)
+        h_map = {"SHORT": "SHORT_5D", "MID": "MID_20D", "LONG": "LONG_60D"}
+        ic_h = h_map.get((m_ic_l1.group(2) or "MID").upper(), "MID_20D")
+        res = run_l1_quick_screen(ic_code, horizon=ic_h, ops=ops)
+        md = (
+            f"**L1 快速排雷结论：`{res['decision']}`** ｜ 数据体检 `{res['data_health']}` ｜ 风险等级 `{res.get('risk_level', '-')}`\n"
+            f"- 标的：`{res['code']}` {res['name']}（现价 `{res['base_price']:.2f}`）\n"
+            f"- 周总定性：{res.get('summary', '')}\n"
+            + (f"- 下一步：已通过 L1 预审，可发 `/ic {res['code']}` 启动 L2 五人深度博弈。" if res.get("pass_to_l2") else "- 下一步：未通过 L1 排雷，暂不建议消耗 L2 算力或动手买入。")
+        )
+        return f"⚡ AI 投委会 L1 预审 · {res['code']} {res['name']}", md
+
+    m_ic = re.match(r"^/ic\s+([0-9]{6})(?:\s+(SHORT|MID|LONG))?$", q, re.IGNORECASE)
+    if m_ic:
+        from src.ic.debate_engine import format_ic_feishu_card, run_ic_debate
+
+        ic_code = m_ic.group(1)
+        h_map = {"SHORT": "SHORT_5D", "MID": "MID_20D", "LONG": "LONG_60D"}
+        ic_h = h_map.get((m_ic.group(2) or "MID").upper(), "MID_20D")
+        res = run_ic_debate(ic_code, horizon=ic_h, mode=f"L2_{ic_h.split('_')[0]}", ops=ops)
+        ic_title, _, ic_md = format_ic_feishu_card(res)
+        return ic_title, ic_md
+
     if _is_postclose_command(q):
         if not _is_admin_sender(sender_open_id):
             return "🔒 无权限", "远程写库指令仅限管理员执行。"

@@ -3207,6 +3207,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_ic_committee",
+            "description": "AI 投委会（固定五角色：老陈价值/阿K游资/林博士产业/周总排雷/苏总监量化）深度研判工具。先过 Stage 0 五重数据准确性与实时性体检闸门，支持 L1 单人快速排雷（l1_only=true，约5秒）或 L2 五人两轮对抗博弈（约60秒），自动输出评级、买点、止损、仓位上限与五大风向标并入库跟踪进化。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "6位A股主板股票代码，如 002015"},
+                    "horizon": {"type": "string", "enum": ["SHORT_5D", "MID_20D", "LONG_60D"], "description": "评估周期：SHORT_5D短线 / MID_20D中线(默认) / LONG_60D长线"},
+                    "l1_only": {"type": "boolean", "description": "是否仅执行 L1 快速排雷预审（默认 false 执行完整 L2 五人两轮博弈）"},
+                },
+                "required": ["code"],
+            },
+        },
+    },
 ]
 
 
@@ -3356,6 +3372,18 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
                 peers=args.get("peers") if isinstance(args.get("peers"), list) else None,
                 reason=str(args.get("reason") or ""),
             )
+        elif name == "run_ic_committee":
+            from src.ic.debate_engine import format_ic_feishu_card, run_ic_debate, run_l1_quick_screen
+
+            ic_c = normalize_code(str(args.get("code") or ""))
+            ic_h = str(args.get("horizon") or "MID_20D")
+            if bool(args.get("l1_only", False)):
+                r_l1 = run_l1_quick_screen(ic_c, horizon=ic_h)
+                res = f"⚡ L1 预审 `{r_l1['code']}` {r_l1['name']}：{r_l1['decision']}（数据体检 `{r_l1['data_health']}`）\n{r_l1.get('summary', '')}"
+            else:
+                r_l2 = run_ic_debate(ic_c, horizon=ic_h, mode=f"L2_{ic_h.split('_')[0]}")
+                t_ic, _, m_ic = format_ic_feishu_card(r_l2)
+                res = f"{t_ic}\n\n{m_ic}"
         else:
             res = f"未知工具 `{name}`"
     except Exception as exc:
