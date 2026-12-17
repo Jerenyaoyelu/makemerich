@@ -115,15 +115,25 @@ def build_ic_fact_bundle(
     c = normalize_code(code)
     ref_date = (as_of_date or now_dt.strftime("%Y-%m-%d"))[:10]
 
-    # Pre-resolve name/industry quickly for web search in live mode
+    # Pre-resolve name/industry & latest announcement titles so web search drills down into breaking filings!
     pre_name = c
     pre_ind = ""
-    if not pit_mode and wh.has_table("daily_bars"):
+    recent_ann_titles: list[str] = []
+    if not pit_mode:
+        if wh.has_table("daily_bars"):
+            try:
+                b0 = wh.query("SELECT name, industry FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 1", [c])
+                if not b0.empty:
+                    pre_name = str(b0["name"].iloc[0] or c).strip()
+                    pre_ind = str(b0["industry"].iloc[0] or "").strip()
+            except Exception:
+                pass
         try:
-            b0 = wh.query("SELECT name, industry FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 1", [c])
-            if not b0.empty:
-                pre_name = str(b0["name"].iloc[0] or c).strip()
-                pre_ind = str(b0["industry"].iloc[0] or "").strip()
+            from src.collectors.em_announcements import fetch_stock_announcements
+
+            adf0 = fetch_stock_announcements(c, page_size=6)
+            if adf0 is not None and not adf0.empty:
+                recent_ann_titles = [str(x).strip() for x in adf0["title"].head(6).tolist() if str(x).strip()]
         except Exception:
             pass
 
@@ -131,6 +141,7 @@ def build_ic_fact_bundle(
         c,
         pre_name,
         industry=pre_ind,
+        recent_ann_titles=recent_ann_titles,
         now=now_dt,
         allow_external=not pit_mode,
     )

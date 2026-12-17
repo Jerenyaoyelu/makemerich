@@ -45,9 +45,10 @@ AUTHORITATIVE_DOMAINS = (
     "hkexnews.hk",
 )
 
-# Noisy retail forum / spam UGC paths & domains strictly excluded
+# Noisy retail forum / spam UGC / stale static portal / 2nd-hand AI analysis pages strictly excluded
 BLOCKED_DOMAINS_OR_PATHS = (
     "guba.eastmoney.com",
+    "caifuhao.eastmoney.com",
     "tieba.baidu.com",
     "xueqiu.com/u/",
     "weibo.com",
@@ -56,6 +57,10 @@ BLOCKED_DOMAINS_OR_PATHS = (
     "douyin.com",
     "toutiao.com/w/",
     "baijiahao.baidu.com",
+    "tradingagents-cn.com",
+    "user.guancha.cn",
+    "vip.stock.finance.sina.com.cn",
+    "money.finance.sina.com.cn/corp/",
 )
 
 _DATE_RE = re.compile(r"(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})")
@@ -106,11 +111,11 @@ def classify_freshness_tag(pub_date: str, now: datetime | None = None) -> tuple[
     return "[历史旧闻]", age_days
 
 
-def _search_bocha(query: str, api_key: str, count: int = 6) -> list[dict[str, Any]]:
+def _search_bocha(query: str, api_key: str, count: int = 6, freshness: str = "oneYear") -> list[dict[str, Any]]:
     with build_session({"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}) as s:
         r = s.post(
             "https://api.bochaai.com/v1/web-search",
-            json={"query": query, "freshness": "oneYear", "summary": True, "count": count},
+            json={"query": query, "freshness": freshness, "summary": True, "count": count},
             timeout=10,
         )
         r.raise_for_status()
@@ -130,17 +135,20 @@ def _search_bocha(query: str, api_key: str, count: int = 6) -> list[dict[str, An
     return out
 
 
-def _search_tavily(query: str, api_key: str, count: int = 6) -> list[dict[str, Any]]:
+def _search_tavily(query: str, api_key: str, count: int = 6, time_range: str = "month") -> list[dict[str, Any]]:
+    payload: dict[str, Any] = {
+        "api_key": api_key,
+        "query": query,
+        "search_depth": "basic",
+        "max_results": count,
+        "include_answer": False,
+    }
+    if time_range in ("day", "week", "month", "year"):
+        payload["time_range"] = time_range
     with build_session({"Content-Type": "application/json"}) as s:
         r = s.post(
             "https://api.tavily.com/search",
-            json={
-                "api_key": api_key,
-                "query": query,
-                "search_depth": "basic",
-                "max_results": count,
-                "include_answer": False,
-            },
+            json=payload,
             timeout=12,
         )
         r.raise_for_status()
@@ -159,11 +167,15 @@ def _search_tavily(query: str, api_key: str, count: int = 6) -> list[dict[str, A
     return out
 
 
-def _search_serper(query: str, api_key: str, count: int = 6) -> list[dict[str, Any]]:
+def _search_serper(query: str, api_key: str, count: int = 6, time_range: str = "month") -> list[dict[str, Any]]:
+    tbs_map = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
+    body: dict[str, Any] = {"q": query, "gl": "cn", "hl": "zh-cn", "num": count}
+    if time_range in tbs_map:
+        body["tbs"] = tbs_map[time_range]
     with build_session({"X-API-KEY": api_key, "Content-Type": "application/json"}) as s:
         r = s.post(
             "https://google.serper.dev/search",
-            json={"q": query, "gl": "cn", "hl": "zh-cn", "num": count},
+            json=body,
             timeout=10,
         )
         r.raise_for_status()
@@ -199,6 +211,8 @@ def _clean_and_rank_results(
         if not title and not snippet:
             continue
         if url and is_blocked_source(url):
+            continue
+        if any(spam in title or spam in snippet for spam in ("售楼处", "_标签_网易出品", "官方营销中心电话")):
             continue
         dedup_key = hashlib.md5((title[:50] + _extract_domain(url)).encode("utf-8", errors="ignore")).hexdigest()[:12]
         if dedup_key in seen:
@@ -236,19 +250,11 @@ def fetch_stock_web_intelligence(
     *,
     industry: str = "",
     extra_keywords: list[str] | None = None,
+    recent_ann_titles: list[str] | None = None,
     now: datetime | None = None,
     allow_external: bool = True,
 ) -> dict[str, Any]:
-    """Fetch 4-dimension external web intelligence + built-in 7x24 flash fallback.
-
-    Returns:
-      {
-        "provider": "bocha"|"tavily"|"serper"|"builtin_7x24"|"disabled",
-        "external_ok": bool,
-        "degraded_reason": str,
-        "items": list[dict],  # cleaned, authoritative-ranked, freshness-tagged items
-      }
-    """
+    """Fetch 5-dimension external web intelligence (incl. 7-day breaking & announcement drilldown) + 7x24 flash fallback."""
     now = now or datetime.now()
     if not allow_external:
         return {
@@ -261,7 +267,6 @@ def fetch_stock_web_intelligence(
     provider = (os.getenv("IC_SEARCH_PROVIDER") or "bocha").strip().lower()
     api_key = (os.getenv("IC_SEARCH_API_KEY") or "").strip()
     if not api_key:
-        # Support provider-specific env fallbacks if user already configured one
         for prov_name, env_k in (("bocha", "BOCHA_API_KEY"), ("tavily", "TAVILY_API_KEY"), ("serper", "SERPER_API_KEY")):
             val = (os.getenv(env_k) or "").strip()
             if val:
@@ -270,29 +275,53 @@ def fetch_stock_web_intelligence(
 
     nm = (name or code).strip()
     ind_hint = f" {industry}" if industry else ""
-    queries = [
-        ("业绩与研报", f"{nm} {code} 最新财报 业绩预告 扣非净利润 毛利率"),
-        ("主线催化", f"{nm}{ind_hint} 新订单 产能 政策催化 核心业务 最新进展"),
-        ("排雷与合规", f"{nm} {code} 立案 问询函 资金占用 质押 债务 减持 风险"),
-        ("产业链联动", f"{nm}{ind_hint} 控股股东 关联公司 港股 行业景气度"),
+    ym_str = f"{now.year}年{now.month}月"
+    yr_str = str(now.year)
+
+    # Extract concise keywords from latest non-procedural announcement title to drill down into full details!
+    ann_hint = ""
+    for t in recent_ann_titles or []:
+        clean_t = re.sub(r"^[^:：]+[:：]", "", str(t or "")).strip()
+        if clean_t and not any(skip in clean_t for skip in ("董事会", "监事会", "股东大会通知", "月报表", "法律意见书")):
+            ann_hint = clean_t[:26]
+            break
+
+    # Tuple: (dimension, query, time_range_tavily, freshness_bocha)
+    queries: list[tuple[str, str, str, str]] = [
+        ("近7日重大突发", f"{nm} {code} {ym_str} 最新重大消息 公告 战略投资 增发 合作" + (f" {ann_hint}" if ann_hint else ""), "week", "oneWeek"),
+        ("业绩与研报", f"{nm} {code} {yr_str} 财报 扣非净利润 投资收益 毛利率 现金流", "month", "oneMonth"),
+        ("主线催化", f"{nm}{ind_hint} {yr_str} 新订单 业务进展 政策催化 算力 产能", "month", "oneMonth"),
+        ("排雷与合规", f"{nm} {code} {yr_str} 立案 问询函 财务资助 资金占用 质押 减持 风险", "year", "oneYear"),
     ]
+    if ann_hint:
+        queries.append(("最新公告穿透", f"{nm} {ann_hint} 金额 价格 认购方 详情 {ym_str}", "week", "oneWeek"))
 
     all_items: list[dict[str, Any]] = []
     external_ok = False
     degraded_reason = ""
 
-    search_fn = {"bocha": _search_bocha, "tavily": _search_tavily, "serper": _search_serper}.get(provider)
-    if api_key and search_fn is not None:
+    def _run_one(dim: str, q: str, tr: str, fr: str) -> list[dict[str, Any]]:
+        if provider == "bocha":
+            raw = _search_bocha(q, api_key, count=6, freshness=fr)
+        elif provider == "tavily":
+            raw = _search_tavily(q, api_key, count=6, time_range=tr)
+        elif provider == "serper":
+            raw = _search_serper(q, api_key, count=6, time_range=tr)
+        else:
+            return []
+        return _clean_and_rank_results(raw, dimension=dim, now=now, max_keep=3)
+
+    if api_key and provider in ("bocha", "tavily", "serper"):
         errors: list[str] = []
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futs = {pool.submit(search_fn, q, api_key, 6): dim for dim, q in queries}
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futs = {pool.submit(_run_one, dim, q, tr, fr): dim for dim, q, tr, fr in queries}
             for fut in as_completed(futs):
                 dim = futs[fut]
                 try:
-                    raw = fut.result()
-                    if raw:
+                    items = fut.result()
+                    if items:
                         external_ok = True
-                        all_items.extend(_clean_and_rank_results(raw, dimension=dim, now=now, max_keep=3))
+                        all_items.extend(items)
                 except Exception as exc:
                     errors.append(f"{dim}:{exc}")
                     log.warning("IC web search (%s/%s) failed for %s: %s", provider, dim, code, exc)
