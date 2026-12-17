@@ -140,10 +140,11 @@ def test_l2_debate_veto_guardrail_grading_weight_lock_and_human_approved_distill
     assert bt["cases_run"] == 2
     assert all(s["final_rating"] == "VETO" for s in bt["sessions"])  # Hard guardrail MUST override Chair BUY!
     assert bt["grade_summary"]["graded_sessions"] == 2
-    # Verify mandatory 5-expert joint report is generated and persisted for every debate!
-    rep_files = list((tmp_path / "reports_ic").glob("*.md"))
+    # Verify mandatory 5-expert joint HTML report is generated and persisted for every debate!
+    rep_files = list((tmp_path / "reports_ic").glob("*.html"))
     assert len(rep_files) == 2
     rep_txt = rep_files[0].read_text(encoding="utf-8")
+    assert "<!DOCTYPE html>" in rep_txt
     assert "五位专家联合综合调研报告" in rep_txt
     for nm in ("老陈", "阿K", "林博士", "周总", "苏总监"):
         assert nm in rep_txt

@@ -15,9 +15,10 @@ routing:
   weight_floor: 0.10
   weight_ceiling: 0.35
 
-# 联合综合调研报告硬规则：每次 L2 投委会调研结束后，必须自动合成并归档一份五位专家联合综合调研报告
+# 联合综合调研报告硬规则：每次 L2 投委会调研结束后，必须自动合成并归档一份五位专家联合综合调研报告（HTML独立文档）
 report_policy:
   auto_generate_joint_report: true
+  format: "html"
   output_dir: "reports/ic"
   include_consensus_and_divergence: true
   include_action_playbook: true

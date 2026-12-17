@@ -140,19 +140,24 @@ with tab_run:
         dh = res.get("data_health", "")
         dh_color = "🟢" if dh == "PASS" else ("🟡" if dh == "DEGRADED" else "🔴")
         st.markdown(f"#### {dh_color} 数据体检：`{dh}` ｜ 终审评级：**`{res['final_rating']}`** ｜ 建议仓位上限：**`{res['pos_cap_pct']*100:.0f}%`**")
-        if res.get("joint_report_md"):
+        if res.get("joint_report_html") or res.get("joint_report_md"):
             dl_c1, dl_c2 = st.columns([3.5, 1.5])
             if res.get("report_path"):
-                dl_c1.caption(f"📄 已自动归档五位专家联合综合调研报告：`{res['report_path']}`")
-            dl_c2.download_button(
-                "📥 下载五位专家综合调研报告 (.md)",
-                data=res["joint_report_md"].encode("utf-8"),
-                file_name=f"{res['as_of_date']}_{res['code']}_{res['name']}_五专家综合研报.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
+                dl_c1.caption(f"📄 已自动归档五位专家联合综合调研报告（HTML）：`{res['report_path']}`")
+            html_payload = res.get("joint_report_html") or ""
+            if html_payload:
+                dl_c2.download_button(
+                    "📥 下载综合调研报告 (.html)",
+                    data=html_payload.encode("utf-8"),
+                    file_name=f"{res['as_of_date']}_{res['code']}_{res['name']}_五专家综合研报.html",
+                    mime="text/html",
+                    use_container_width=True,
+                )
             with st.expander("📑 阅读完整《五位专家联合综合调研报告》", expanded=True):
-                st.markdown(res["joint_report_md"])
+                if html_payload:
+                    st.components.v1.html(html_payload, height=780, scrolling=True)
+                else:
+                    st.markdown(res["joint_report_md"])
         else:
             st.markdown(res["verdict_md"])
 
@@ -189,7 +194,21 @@ with tab_hist:
             if not s_one.empty:
                 sr = s_one.iloc[0]
                 jr = str(sr.get("joint_report_md") or "").strip()
-                if jr:
+                rpath = str(sr.get("report_path") or "").strip()
+                html_text = ""
+                if rpath and rpath.lower().endswith(".html") and Path(rpath).exists():
+                    html_text = Path(rpath).read_text(encoding="utf-8", errors="ignore")
+                if html_text:
+                    st.download_button(
+                        "📥 下载该期《五位专家联合综合调研报告》(.html)",
+                        data=html_text.encode("utf-8"),
+                        file_name=f"{sr['as_of_date']}_{sr['code']}_{sr['name']}_五专家综合研报.html",
+                        mime="text/html",
+                        key=f"dl_hist_{sel_sid}",
+                    )
+                    with st.expander("📑 预览该期完整《五位专家联合综合调研报告》(HTML)", expanded=True):
+                        st.components.v1.html(html_text, height=780, scrolling=True)
+                elif jr:
                     st.download_button(
                         "📥 下载该期《五位专家联合综合调研报告》(.md)",
                         data=jr.encode("utf-8"),

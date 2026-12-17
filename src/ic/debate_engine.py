@@ -20,6 +20,7 @@ from src.ic.personas import (
     get_verified_lessons_for_agent,
     load_ic_config,
 )
+from src.ic.report_html import render_joint_report_html
 from src.infra.http_client import build_session
 from src.infra.logger import get_logger
 from src.infra.storage import DuckDBWarehouse, OpsDB
@@ -295,6 +296,7 @@ def run_ic_debate(
             "windvanes": [],
             "verdict_md": verdict_md,
             "joint_report_md": verdict_md,
+            "joint_report_html": "",
             "report_path": "",
             "opinions": [],
             "bundle": bundle,
@@ -463,8 +465,8 @@ def run_ic_debate(
             }
         )
 
-    # --- Stage 4b: Mandatory Unified 5-Expert Joint Research Report ---
-    joint_report_md, report_path = synthesize_joint_committee_report(
+    # --- Stage 4b: Mandatory Unified 5-Expert Joint Research Report (HTML + Markdown) ---
+    joint_report_md, joint_report_html, report_path = synthesize_joint_committee_report(
         session_id=sid,
         bundle=bundle,
         horizon=horizon,
@@ -565,6 +567,7 @@ def run_ic_debate(
         "windvanes": windvanes,
         "verdict_md": verdict_md,
         "joint_report_md": joint_report_md,
+        "joint_report_html": joint_report_html,
         "report_path": report_path,
         "opinions": opinions_out,
         "bundle": bundle,
@@ -593,8 +596,8 @@ def synthesize_joint_committee_report(
     econ_model: str,
     pit_mode: bool = False,
     report_dir: Path | None = None,
-) -> tuple[str, str]:
-    """Generate and persist a unified 5-expert joint investment research report (.md) for every IC debate."""
+) -> tuple[str, str, str]:
+    """Generate and persist a unified 5-expert joint investment research report (standalone .html + markdown)."""
     cfg = load_ic_config()
     policy = cfg.get("report_policy") or {}
     horizon_cn = {"SHORT_5D": "短线波段（3–10交易日）", "MID_20D": "中线主升（1–3个月）", "LONG_60D": "长线底仓（3–12个月）"}.get(horizon, horizon)
@@ -705,7 +708,27 @@ def synthesize_joint_committee_report(
 
     joint_md = "\n".join(lines).strip() + "\n"
 
-    # 3. Persist report file to reports/ic/
+    # 3. Render standalone institutional-grade HTML document
+    joint_html = render_joint_report_html(
+        session_id=session_id,
+        bundle=bundle,
+        horizon=horizon,
+        final_rating=final_rating,
+        vetoed_by=vetoed_by,
+        entry_zone=entry_zone,
+        target_px=target_px,
+        stop_px=stop_px,
+        pos_cap_pct=pos_cap_pct,
+        windvanes=windvanes,
+        guardrail_notes=guardrail_notes,
+        opinions=opinions,
+        exec_synthesis_md=exec_synthesis.strip(),
+        pit_mode=pit_mode,
+        include_full_debate=bool(policy.get("include_full_debate_transcript", True)),
+        include_fact_digest=bool(policy.get("include_fact_digest", True)),
+    )
+
+    # 4. Persist report file to reports/ic/ (default HTML)
     saved_path = ""
     if policy.get("auto_generate_joint_report", True):
         try:
@@ -713,14 +736,16 @@ def synthesize_joint_committee_report(
             out_dir = report_dir if report_dir is not None else (repo_root / str(policy.get("output_dir") or "reports/ic"))
             out_dir.mkdir(parents=True, exist_ok=True)
             safe_name = re.sub(r'[\\/:*?"<>|\s]+', "", str(bundle.get("name") or bundle["code"]))[:16]
-            fname = f"{bundle['as_of_date']}_{bundle['code']}_{safe_name}_{session_id}.md"
+            fmt = str(policy.get("format") or "html").strip().lower()
+            ext = "md" if fmt == "md" else "html"
+            fname = f"{bundle['as_of_date']}_{bundle['code']}_{safe_name}_{session_id}.{ext}"
             fpath = out_dir / fname
-            fpath.write_text(joint_md, encoding="utf-8")
+            fpath.write_text(joint_md if ext == "md" else joint_html, encoding="utf-8")
             saved_path = str(fpath)
         except Exception as exc:
             log.warning("Failed writing joint IC report for %s: %s", session_id, exc)
 
-    return joint_md, saved_path
+    return joint_md, joint_html, saved_path
 
 
 def format_ic_feishu_card(result: dict[str, Any]) -> tuple[str, str, str]:
@@ -743,6 +768,6 @@ def format_ic_feishu_card(result: dict[str, Any]) -> tuple[str, str, str]:
             lines.append("\n### 📊 苏总监终审纪要\n" + snippet[:650])
     rpath = str(result.get("report_path") or "").strip()
     if rpath:
-        lines.append(f"\n📄 **五位专家联合综合调研报告已自动归档**：`{rpath}`")
-    lines.append(f"\n*档案编号：`{result.get('session_id')}`（完整综合研报可在 Streamlit 6 号「AI 投委会深度研判」页面查阅或一键下载 `.md`）*")
+        lines.append(f"\n📄 **五位专家联合综合调研报告（HTML）已自动归档**：`{rpath}`")
+    lines.append(f"\n*档案编号：`{result.get('session_id')}`（完整综合研报可在 Streamlit 6 号「AI 投委会深度研判」页面预览或一键下载 `.html`）*")
     return title, color, "\n".join(lines)
