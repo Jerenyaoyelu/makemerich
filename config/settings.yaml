@@ -57,9 +57,27 @@ risk:
   max_daily_candidates: 3       # 每日作战卡硬截断 <= 3 只
   max_daily_new_buys: 2         # 每日最多新开仓 1-2 只
   track1_single_pos_cap: 0.12   # 轨一小盘连板单票上限 12%（兜底一字跌停卖不出）
-  track2_single_pos_cap: 0.22   # 轨二主线容量中军单票上限 22%
-  track3_single_pos_cap: 0.25   # 轨三冰点错杀反转单票上限 25%（2.5万本金单票~6250元，避开5元最低佣金高损耗）
+  track2_single_pos_cap: 0.22   # 轨二主线容量中军单票上限 22%（已降级为0权重情绪参考）
+  track3_single_pos_cap: 0.25   # 轨三冰点错杀反转单票上限 25%（避开5元最低佣金高损耗）
+  track5_single_pos_cap: 0.30   # 轨五低波强趋势MA20单票上限 30%（小资金核心主战场）
+  daily_drawdown_lock_pct: 2.0  # 当日实盘回撤>=2.0%触发当日只卖不买封盘锁
+  daily_consec_loss_lock_n: 2   # 当日连续亏损2笔触发当日只卖不买封盘锁
   intraday_cutoff_time: "10:30" # 10:30 后未触发买点强制关闸
+
+# P1 策略主战场收口配置（7年实证正期望聚焦）
+strategy_focus:
+  primary_tracks:
+    - TRACK5_QUIET_TREND        # 7年实证正期望低波强趋势回踩MA20
+    - TRACK3_REVERSAL           # 7年实证高胜率大盘冰点错杀反转
+    - LONG_CORE                 # 全市场基本面+四件套排雷长线底仓
+  single_pos_target_range: [0.25, 0.40]
+  sentiment_gauge_only_tracks:
+    - TRACK1_RELAY              # 7年统计准入0组，降级为情绪温度计（0开仓权重）
+    - TRACK2_CAPACITY           # 7年统计准入0组，降级为情绪温度计（0开仓权重）
+    - TRACK4_SECOND_WAVE        # 无7年回测，降级为情绪观察（0开仓权重）
+  ic_routing:
+    short_mid: RISKGATE_PLUS_L1
+    long_heavy_or_crisis: L2_FIVE_EXPERTS
 
 # 早盘 09:25 静态竞价过滤参数
 auction:

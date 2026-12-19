@@ -3230,11 +3230,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_crisis_stock_monitor",
-            "description": "黑天鹅/跌停专项实时盯盘工具（默认重点监控 002015 协鑫能科、同系 A 股风向标 002506 协鑫集成及港股情绪锚 03800.HK 协鑫科技）。实时拉取五档盘口与跌停卖一封单金额、换手、同系联动股封单、港股协鑫科技联动行情（免费源约15分钟延迟）、最新实时东财公告与7x24快讯，并给出分阶段（竞价/跌停锁死/开板撬板/盘后）后续操作研判；也可用于开启或关闭某只股的专项后台自动监控。",
+            "description": "黑天鹅/跌停专项实时盯盘工具。实时拉取指定标的及关联 A/H 联动股的五档盘口与跌停卖一封单金额、换手、最新实时东财公告与 7x24 快讯，并给出分阶段（竞价/跌停锁死/开板撬板/盘后）后续操作研判；也可用于开启、关闭或查看后台专项自动盯盘清单。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "stock": {"type": "string", "description": "股票代码或简称，默认 002015"},
+                    "stock": {"type": "string", "description": "6位股票代码或简称（留空则查询当前已开启的专项监控标的）"},
                     "action": {
                         "type": "string",
                         "enum": ["status", "enable", "disable", "list"],
@@ -3243,7 +3243,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "peers": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选：关联同系联动股代码列表（enable 时使用，如 ['002506']）",
+                        "description": "可选：关联同系联动股代码列表（enable 时使用）",
                     },
                     "reason": {"type": "string", "description": "可选：开启专项监控的事由说明"},
                 },
@@ -3343,7 +3343,7 @@ def get_ic_saved_report_context(code: str, ops: OpsDB | None = None) -> str:
 
 
 def get_crisis_stock_monitor_context(
-    stock: str = "002015",
+    stock: str = "",
     action: str = "status",
     peers: list[str] | None = None,
     reason: str = "",
@@ -3361,25 +3361,41 @@ def get_crisis_stock_monitor_context(
     if act == "list":
         targets = get_crisis_targets(ops)
         if not targets:
-            return "当前暂无已配置的专项危机盯盘标的。"
+            return "当前暂无已配置的专项危机盯盘标的。发送 `/crisis_on 股票代码` 即可开启。"
         lines = ["【当前专项危机/跌停盯盘清单】"]
         for c, cfg in targets.items():
             st = "🟢开启" if cfg.get("enabled", True) else "⚪已关闭"
             ps = "、".join(cfg.get("peers") or []) or "无"
-            lines.append(f"- `{c}` {cfg.get('name') or c}（{st}）｜同系风向标：{ps}｜事由：{cfg.get('reason') or '-'}")
+            hk_ps = "、".join(f"{x}.HK" for x in (cfg.get("hk_peers") or []))
+            hk_s = f"｜港股锚：{hk_ps}" if hk_ps else ""
+            lines.append(f"- `{c}` {cfg.get('name') or c}（{st}）｜同系风向标：{ps}{hk_s}｜事由：{cfg.get('reason') or '-'}")
         return "\n".join(lines)
 
-    raw_s = (stock or "002015").strip()
-    c, nm, inv = _resolve_single_stock(raw_s)
-    if inv or not c:
-        c = normalize_code(raw_s) if re.fullmatch(r"\d{6}", raw_s) else "002015"
-        nm = "协鑫能科" if c == "002015" else c
+    raw_s = (stock or "").strip()
+    c = ""
+    nm = ""
+    if raw_s:
+        c, nm, inv = _resolve_single_stock(raw_s)
+        if inv or not c:
+            c = normalize_code(raw_s) if re.fullmatch(r"\d{6}", raw_s) else ""
+            nm = c
+    if not c:
+        targets = get_crisis_targets(ops)
+        enabled = [k for k, v in targets.items() if isinstance(v, dict) and v.get("enabled", True)]
+        if act == "status" and enabled:
+            c = enabled[0]
+            nm = str(targets[c].get("name") or c)
+        elif act == "status":
+            title, _, md = build_crisis_status_report("", ops=ops, include_news=False)
+            return f"{title}\n\n{md}"
+        else:
+            return f"请提供有效的 6 位 A 股股票代码或简称（当前输入：`{stock}`）。"
 
     if act == "enable":
         cfg = enable_crisis_target(c, name=nm, peers=peers, reason=reason, ops=ops)
         return (
             f"✅ 已开启 **`{cfg['code']}` {cfg['name']}** 黑天鹅/跌停专项实时监控：\n"
-            f"- 09:15–15:02 每 30–60 秒盯五档跌停封单（封单骤减 ≥35% / 撬板开板 / 回封跌停秒推飞书，含 09:18/09:25/11:30/14:40 定时战报）\n"
+            f"- 09:15–15:02 每 30–60 秒盯五档跌停封单（封单骤减 ≥35% / 撬板开板 / 回封跌停秒推飞书，含 09:18 竞价初探，09:25 封单合并进 09:26 早盘总卡）\n"
             f"- 08:00–23:30 每 3–5 分钟全天候盯实时东财公告 + 7×24 快讯（关键词：{', '.join(cfg.get('keywords') or [])}），有新消息立即推送。"
         )
     if act == "disable":
@@ -3483,7 +3499,7 @@ def execute_tool_call(name: str, arguments: dict[str, Any] | None = None) -> str
             res = query_stock_knowledge(str(args.get("topic") or ""))
         elif name == "get_crisis_stock_monitor":
             res = get_crisis_stock_monitor_context(
-                stock=str(args.get("stock") or "002015"),
+                stock=str(args.get("stock") or ""),
                 action=str(args.get("action") or "status"),
                 peers=args.get("peers") if isinstance(args.get("peers"), list) else None,
                 reason=str(args.get("reason") or ""),

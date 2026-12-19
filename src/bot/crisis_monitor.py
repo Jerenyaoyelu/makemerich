@@ -26,29 +26,33 @@ _LAST_ANN_POLL_TS: float = 0.0
 # Per-day intraday orderbook state: (today, code) -> dict
 _INTRADAY_STATE: dict[tuple[str, str], dict[str, Any]] = {}
 
-DEFAULT_002015_CONFIG: dict[str, Any] = {
-    "code": "002015",
-    "name": "协鑫能科",
-    "peers": ["002506"],
-    "hk_peers": ["03800"],
-    "keywords": [
-        "协鑫能科",
-        "002015",
-        "协鑫集团",
-        "朱共山",
-        "协鑫集成",
-        "002506",
-        "协鑫科技",
-        "03800",
-        "时代数字",
-        "00451",
-        "中国信达",
-        "蚂蚁鑫能",
-        "问询函",
-    ],
-    "reason": "间接控股股东协鑫集团及实际控制人朱共山收到证监会《立案告知书》",
-    "enabled": True,
+_KNOWN_GROUP_PROFILES: dict[str, dict[str, Any]] = {
+    "002015": {
+        "code": "002015",
+        "name": "协鑫能科",
+        "peers": ["002506"],
+        "hk_peers": ["03800"],
+        "keywords": [
+            "协鑫能科",
+            "002015",
+            "协鑫集团",
+            "朱共山",
+            "协鑫集成",
+            "002506",
+            "协鑫科技",
+            "03800",
+            "时代数字",
+            "00451",
+            "中国信达",
+            "蚂蚁鑫能",
+            "问询函",
+        ],
+        "reason": "间接控股股东协鑫集团及实际控制人朱共山收到证监会《立案告知书》",
+        "enabled": True,
+    }
 }
+# Backward-compatible alias (no longer auto-seeded on empty DB!)
+DEFAULT_002015_CONFIG: dict[str, Any] = _KNOWN_GROUP_PROFILES["002015"]
 
 _SEVERE_NEG_RE = re.compile(
     r"立案|调查|行政处罚|警示函|问询函|关注函|监管工作函|监管函|退市|ST|强平|平仓|冻结|"
@@ -93,40 +97,36 @@ def _safe_int(v: Any, default: int = 0) -> int:
 
 
 def get_crisis_targets(ops: OpsDB | None = None) -> dict[str, dict[str, Any]]:
-    """Load enabled crisis watch targets from ops.db; auto-seed & backfill 002015 HK peer config."""
+    """Load configured crisis watch targets from ops.db (generic; never auto-seeds hardcoded tickers on an empty DB)."""
     ops = ops or OpsDB()
     raw = str(ops.get_setting(_CRISIS_SETTINGS_KEY, "") or "").strip()
-    if raw:
-        try:
-            data = json.loads(raw)
-            if isinstance(data, dict):
-                changed = False
-                cfg_002015 = data.get("002015")
-                if isinstance(cfg_002015, dict):
-                    if not cfg_002015.get("hk_peers"):
-                        cfg_002015["hk_peers"] = list(DEFAULT_002015_CONFIG["hk_peers"])
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            changed = False
+            for c_key, profile in _KNOWN_GROUP_PROFILES.items():
+                cfg = data.get(c_key)
+                if isinstance(cfg, dict):
+                    if not cfg.get("hk_peers") and profile.get("hk_peers"):
+                        cfg["hk_peers"] = list(profile["hk_peers"])
                         changed = True
-                    kws = list(cfg_002015.get("keywords") or [])
-                    for kw in DEFAULT_002015_CONFIG["keywords"]:
+                    kws = list(cfg.get("keywords") or [])
+                    for kw in profile.get("keywords") or []:
                         if kw not in kws:
                             kws.append(kw)
                             changed = True
-                    cfg_002015["keywords"] = kws
-                if changed:
-                    try:
-                        ops.set_setting(_CRISIS_SETTINGS_KEY, json.dumps(data, ensure_ascii=False))
-                    except Exception:
-                        pass
-                return data
-        except Exception as exc:
-            log.warning("Failed to parse crisis_watch_targets: %s", exc)
-    # First-time initialization: seed 002015 monitor
-    seeded = {"002015": dict(DEFAULT_002015_CONFIG)}
-    try:
-        ops.set_setting(_CRISIS_SETTINGS_KEY, json.dumps(seeded, ensure_ascii=False))
-    except Exception:
-        pass
-    return seeded
+                    cfg["keywords"] = kws
+            if changed:
+                try:
+                    ops.set_setting(_CRISIS_SETTINGS_KEY, json.dumps(data, ensure_ascii=False))
+                except Exception:
+                    pass
+            return data
+    except Exception as exc:
+        log.warning("Failed to parse crisis_watch_targets: %s", exc)
+    return {}
 
 
 def save_crisis_targets(targets: dict[str, dict[str, Any]], ops: OpsDB | None = None) -> None:
@@ -147,8 +147,8 @@ def enable_crisis_target(
     c = normalize_code(code)
     targets = get_crisis_targets(ops)
     existing = targets.get(c, {})
-    if c == "002015" and not existing:
-        existing = dict(DEFAULT_002015_CONFIG)
+    if not existing and c in _KNOWN_GROUP_PROFILES:
+        existing = dict(_KNOWN_GROUP_PROFILES[c])
     nm = name or existing.get("name") or c
     raw_hk = hk_peers if hk_peers is not None else existing.get("hk_peers") or []
     cfg = {
@@ -640,7 +640,7 @@ def build_crisis_action_guidance(
 
 
 def build_crisis_status_report(
-    code: str = "002015",
+    code: str = "",
     ops: OpsDB | None = None,
     now: datetime | None = None,
     include_news: bool = True,
@@ -648,9 +648,18 @@ def build_crisis_status_report(
     """Build complete real-time crisis cockpit report (title, feishu_color, markdown)."""
     ops = ops or OpsDB()
     now = now or datetime.now()
-    c = normalize_code(code)
     targets = get_crisis_targets(ops)
-    cfg = targets.get(c) or (dict(DEFAULT_002015_CONFIG) if c == "002015" else {"code": c, "name": c, "peers": [], "keywords": [c], "reason": "专项监控", "enabled": True})
+    c = normalize_code(code) if (code or "").strip() else ""
+    if not c:
+        enabled_codes = [k for k, v in targets.items() if isinstance(v, dict) and v.get("enabled", True)]
+        if not enabled_codes:
+            return (
+                "🛡️ 当前无启用中的专项危机盯盘标的",
+                "blue",
+                "当前未开启任何黑天鹅/跌停专项盯盘。\n- 发送 `/crisis_on 股票代码`（或 `盯紧 002015`）即可开启专项盘口/公告/快讯监控；\n- 发送 `/crisis_off 股票代码` 可随时关闭。",
+            )
+        c = enabled_codes[0]
+    cfg = targets.get(c) or (dict(_KNOWN_GROUP_PROFILES[c]) if c in _KNOWN_GROUP_PROFILES else {"code": c, "name": c, "peers": [], "keywords": [c], "reason": "专项监控", "enabled": True})
     peers = [normalize_code(p) for p in (cfg.get("peers") or []) if p]
     hk_peers = [normalize_hk_code(p) for p in (cfg.get("hk_peers") or []) if normalize_hk_code(p)]
     keywords = list(cfg.get("keywords") or [cfg.get("name") or c, c])
@@ -728,9 +737,50 @@ def build_crisis_status_report(
             for n in news[:5]:
                 lines.append(f"- `[{n['ts']}]`（{n['source']}·{n['tag']}）{n['text']}")
         else:
-            lines.append("- 最新 7×24 滚动快讯池中暂未命中协鑫相关新增快讯（后台将每 3–5 分钟持续自动扫描，有新消息秒推）。")
+            lines.append(f"- 最新 7×24 滚动快讯池中暂未命中 `{c} {nm}` 相关新增快讯（后台将每 3–5 分钟持续自动扫描，有新消息秒推）。")
 
     return title, color, "\n".join(lines)
+
+
+def build_crisis_morning_snippet(
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+) -> list[str]:
+    """Compact 09:26 morning summary lines for all enabled crisis targets (merged into the single morning card)."""
+    ops = ops or OpsDB()
+    now = now or datetime.now()
+    targets = {c: cfg for c, cfg in get_crisis_targets(ops).items() if isinstance(cfg, dict) and cfg.get("enabled", True)}
+    if not targets:
+        return []
+    all_codes: list[str] = []
+    all_hk: list[str] = []
+    for c, cfg in targets.items():
+        all_codes.append(c)
+        all_codes.extend(normalize_code(p) for p in (cfg.get("peers") or []) if p)
+        all_hk.extend(normalize_hk_code(p) for p in (cfg.get("hk_peers") or []) if normalize_hk_code(p))
+    ob_map = fetch_orderbook_l1(all_codes)
+    hk_map = fetch_hk_quotes(all_hk) if all_hk else {}
+    out: list[str] = ["### 🚨 专项危机标的 09:25 封单速报"]
+    for c, cfg in targets.items():
+        q = ob_map.get(c)
+        nm = (q.get("name") if q else None) or cfg.get("name") or c
+        if not q:
+            out.append(f"- `{c}` {nm}：暂未拉取到最新五档盘口")
+            continue
+        seal = analyze_orderbook_seal(q, now)
+        if seal["is_sealed_down"]:
+            st = f"🔴 跌停封死（卖一封单 **`{seal['seal_yi']:.2f}亿`** / `{seal['seal_lots']:,}`手）"
+        else:
+            st = f"🟢 未封跌停（现价 `{q['last_px']:.2f}` / `{q['pct']:+.2f}%`）"
+        hk_parts = []
+        for hp in (cfg.get("hk_peers") or []):
+            hp_n = normalize_hk_code(hp)
+            hq = hk_map.get(hp_n)
+            if hq:
+                hk_parts.append(f"`{hp_n}.HK` `{hq['pct']:+.2f}%`")
+        hk_s = (" ｜ 港股锚：" + "、".join(hk_parts)) if hk_parts else ""
+        out.append(f"- **`{c}` {nm}**：{st}{hk_s}")
+    return out
 
 
 def _load_seen_set(ops: OpsDB, key: str) -> set[str]:
@@ -844,16 +894,11 @@ def run_crisis_monitor_tick(
                 st["last_seal_yi"] = seal["seal_yi"]
                 st["was_sealed"] = seal["is_sealed_down"]
 
-            # 1a. Scheduled Auction & Intraday Milestone Briefs (09:18, 09:25, 11:30, 14:40)
+            # 1a. Pre-match 09:18 auction seal probe ONLY (09:25/11:30/14:40 redundant milestone cards retired in P1;
+            # 09:25 seal summary is merged into the single 09:26 morning card by live_guardian._sched_loop!)
             milestone = None
             if "09:18" <= hhmm <= "09:20" and not _slot_sent(c, "AUCTION_0918"):
                 milestone = ("AUCTION_0918", f"🔔 09:18 竞价封单初探 · {c} {nm}")
-            elif "09:25" <= hhmm <= "09:28" and not _slot_sent(c, "AUCTION_0925"):
-                milestone = ("AUCTION_0925", f"🔔 09:25 竞价定盘封单 · {c} {nm}")
-            elif "11:30" <= hhmm <= "11:33" and not _slot_sent(c, "MIDDAY_1130"):
-                milestone = ("MIDDAY_1130", f"☀️ 11:30 午盘危机监控战报 · {c} {nm}")
-            elif "14:40" <= hhmm <= "14:45" and not _slot_sent(c, "PRECLOSE_1440"):
-                milestone = ("PRECLOSE_1440", f"⏰ 14:40 尾盘危机处置提醒 · {c} {nm}")
 
             if milestone:
                 m_tag, m_title = milestone
@@ -932,7 +977,7 @@ def run_crisis_monitor_tick(
                         md = (
                             f"🔴 **港股同系再度深跌恐慌，警惕向 A 股传导！**\n"
                             f"{h_line}\n"
-                            f"- **联动研判（`{c}` {nm}）**：港股二次探底说明协鑫系整体抛压未尽，A 股即便盘中开板也极易诱多回封，开板优先果断逃生，**严禁补仓**。"
+                            f"- **联动研判（`{c}` {nm}）**：港股二次探底说明关联体系整体抛压未尽，A 股即便盘中开板也极易诱多回封，开板优先果断逃生，**严禁补仓**。"
                         )
                         if send_feishu_card(f"🔴 港股再度深跌预警 · {hp}.HK {hname}（联动 {c}）", md, header_color="red"):
                             _mark_sent(c, f"HK_PLUNGE_{hp}")
@@ -1013,7 +1058,7 @@ def run_crisis_monitor_tick(
                 md_lines = [f"**监测到 `{len(new_items)}` 条实时 7×24 关联舆情快讯**："]
                 for n in new_items[:5]:
                     md_lines.append(f"- `[{n['ts']}]`（{n['source']}·{n['tag']}）{n['text']}")
-                md_lines.append("\n*回复 `002015监控` 或在群里直接 @我 问「协鑫最新情况」，立即拉取五档封单与全景处置研判。*")
+                md_lines.append(f"\n*回复 `/crisis {c}` 或直接问「{nm}最新情况」，立即拉取五档封单与全景处置研判。*")
                 if send_feishu_card(f"📰 专项监控实时舆情 · {c} {nm}", "\n".join(md_lines), header_color=hdr_color):
                     events.append(f"{c}:NEW_NEWS({len(new_items)})")
 

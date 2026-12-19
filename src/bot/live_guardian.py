@@ -663,8 +663,8 @@ def build_holdings_brief_markdown(
     except Exception as exc:
         log.warning("Cash summary footer skipped in holdings brief: %s", exc)
 
-    # Append Track-4 (Monster Stock Second-Wave) compact status to every scheduled holdings card!
-    if stage in ("OPEN_AUCTION", "MIDDAY", "PRE_CLOSE"):
+    # Append Track-4 (Monster Stock Second-Wave) compact status only for MANUAL inspections (not morning/preclose bloat)
+    if stage == "MANUAL":
         try:
             from src.strategy.second_wave import evaluate_second_wave_pool, format_second_wave_markdown_lines
 
@@ -684,6 +684,81 @@ def build_holdings_brief_markdown(
     if has_urgent:
         color = "red"
     return title, color, "\n".join(lines)
+
+
+def build_morning_combined_card(
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+) -> tuple[str, str, str]:
+    """P1 Decoupled Single Morning Card (09:26): merges pure 09:25 auction results + holdings open brief + active crisis seal."""
+    ops = ops or OpsDB()
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+
+    sections: list[str] = []
+    color = "blue"
+
+    locked, lock_reason = is_daily_sell_only_locked(ops=ops, today=today)
+    if locked:
+        color = "red"
+        sections.append(f"🔒 **当日亏损封盘锁生效中（今日只卖不买）**：{lock_reason}")
+
+    # 1. Pure 09:25 auction decisions already persisted by job_auction_0925
+    dec = ops.query_df(
+        "SELECT code, name, track, decision, open_pct, auc_amt_yi, reason FROM auction_decisions WHERE trade_date = ? ORDER BY decision ASC",
+        (today,),
+    )
+    if not dec.empty:
+        go_df = dec[dec["decision"] == "GO"]
+        pass_df = dec[dec["decision"] != "GO"]
+        auc_lines = [f"### ⚡ 09:25 竞价定盘（GO `{len(go_df)}` ｜ PASS `{len(pass_df)}`）"]
+        if not go_df.empty and not locked:
+            color = "green" if color != "red" else color
+            for _, r in go_df.iterrows():
+                auc_lines.append(
+                    f"- ✅ **GO `{r['code']}` {r['name']}**（{r['track']}｜开 `{float(r.get('open_pct') or 0):+.2f}%`｜竞价 `{float(r.get('auc_amt_yi') or 0):.2f}亿`）：{r.get('reason') or ''}"
+                )
+        elif not go_df.empty and locked:
+            auc_lines.append("- 🔒 当日只卖不买锁生效，今日 GO 信号已自动屏蔽。")
+        if not pass_df.empty:
+            pass_names = "、".join(f"`{r['code']}`{r['name']}" for _, r in pass_df.head(6).iterrows())
+            auc_lines.append(f"- ❌ PASS（`{len(pass_df)}`只）：{pass_names}")
+        sections.append("\n".join(auc_lines))
+    else:
+        sections.append("### ⚡ 09:25 竞价定盘\n- ⚪ 今日无通过硬门禁的短线竞价候选，专注持仓防守或等待轨五/轨三盘后信号。")
+
+    # 2. Active crisis target 09:25 seal snapshot (if any enabled)
+    try:
+        from src.bot.crisis_monitor import build_crisis_morning_snippet
+
+        c_lines = build_crisis_morning_snippet(ops=ops, now=now)
+        if c_lines:
+            sections.append("\n".join(c_lines))
+            if any("跌停封死" in ln for ln in c_lines):
+                color = "red"
+    except Exception as exc:
+        log.warning("Crisis morning snippet skipped: %s", exc)
+
+    # 3. OPEN holdings open-auction guidance
+    built_h = build_holdings_brief_markdown(stage="OPEN_AUCTION", ops=ops, now=now)
+    if built_h:
+        _, h_color, h_md = built_h
+        if h_color == "red":
+            color = "red"
+        sections.append("---\n" + h_md)
+    else:
+        sections.append("---\n🛡️ **当前空仓**：无实盘 OPEN 持仓，按纪律耐心等待高胜率信号。")
+
+    title = f"🔔 09:26 早盘作战总卡（{today}）"
+    return title, color, "\n\n".join(sections)
+
+
+def send_morning_combined_card(
+    ops: OpsDB | None = None,
+    now: datetime | None = None,
+) -> bool:
+    title, color, md = build_morning_combined_card(ops=ops, now=now)
+    return send_feishu_card(title, md, header_color=color)
 
 
 def send_holdings_brief_card(
@@ -1440,12 +1515,13 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
         def _do_auc() -> None:
             if not _job_already_ran_today(ops, "pre_market", today):
                 run_pre_market(today)
-            run_auction_0925(trade_date=today)
+            # Keep job_auction_0925 pure (<2s) & silent here; _sched_loop merges results into 1 morning card at 09:26!
+            run_auction_0925(trade_date=today, push_feishu=False)
 
         _once("auction_0925", _do_auc, use_job_lock=True)
 
-    if "09:26:30" <= hhmmss <= "09:34:00":
-        _once("holdings_open", lambda: send_holdings_brief_card("OPEN_AUCTION", ops=ops, now=now))
+    if "09:26:15" <= hhmmss <= "09:34:00":
+        _once("holdings_open", lambda: send_morning_combined_card(ops=ops, now=now))
 
     # NOTE (P0 Red-Team Audit):
     # - 09:40 & 10:05 intraday breakout radars RETIRED (7-year 4,423-trade backtest proved negative expectancy -0.83%, lose 6 of 10).

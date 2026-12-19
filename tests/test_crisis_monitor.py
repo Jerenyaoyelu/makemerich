@@ -62,6 +62,9 @@ def test_analyze_orderbook_seal_sealed_and_opened():
 
 def test_crisis_intraday_transitions_and_evening_announcement_push(tmp_path):
     ops = OpsDB(tmp_path / "ops.db")
+    # P1: Empty DB no longer auto-seeds 002015; explicitly enable target via generic API
+    assert cm.get_crisis_targets(ops) == {}
+    cm.enable_crisis_target("002015", name="协鑫能科", ops=ops)
     cm._INTRADAY_STATE.clear()
     cm._LAST_ANN_POLL_TS = 0.0
     cm._LAST_NEWS_POLL_TS = 0.0

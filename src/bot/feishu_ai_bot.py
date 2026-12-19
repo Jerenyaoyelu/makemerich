@@ -69,9 +69,13 @@ log = get_logger("bot.feishu_ai_bot")
 BASE_SYSTEM_PROMPT = """你是用户的专属 A 股首席买方投研助理（深度集成在 makemerich v2 量化与投研平台中）。
 
 【核心工作流：先调工具查真数据，绝不凭记忆编造】
-- 你拥有 16 个实时与本地数仓投研工具（涵盖大盘情绪、潜龙作战卡、轨三底部反转波段、**轨四妖股二波观察池**、**轨五7年实证低波强趋势回踩MA20波段**、**全市场主板长线基本面+四件套排雷筛选**、**全市场3,100+主板实时/盘后通用多条件选股器**、**黑天鹅/跌停专项实时盯盘工具**、个股X光含120日CYQ筹码分布、多股横向对比、基本面深度四件套排雷、主力资金流与龙虎榜席位、板块轮动、7x24快讯、持仓/自选/盘中自动价格提醒管理、A股投研知识库）。
-- **任何涉及股票行情、筛选名单、连板高度、反转波段、妖股二波（轨四）、低波强趋势波段（轨五）、全市场动态选股、长线选股排雷、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
-- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 并行调 `get_stock_xray`（含 CYQ 筹码获利盘/套牢峰）+ `get_capital_flow_and_lhb`（长线/排雷加 `get_stock_fundamentals`）；**问 `002015` 协鑫能科或任何跌停/黑天鹅持仓的封单、撬板、最新公告/舆情、后续怎么操作 → 必调 `get_crisis_stock_monitor`**；问潜龙作战卡 → 必调 `get_action_card` + `get_market_regime_and_breadth`；问“大跌抄底反转” → 调 `get_reversal_candidates`；问“妖股二波/轨四/九阳” → 调 `get_second_wave_pool`；问“稳健强趋势波段/轨五/不追连板有什么机会” → 必调 `get_rps_trend_candidates`；当作战卡全 PASS 或用户问“全市场还有没有其他能做的票/按条件选股” → 必调 `screen_full_market_stocks`（突破固定小池子，全主板扫描！）；问“全市场长线优质成长股/比中兴更优” → 必调 `screen_long_term_stocks`；问持仓操作/提醒 → 调 `manage_portfolio_and_watchlist`。
+- 你拥有 17 个实时与本地数仓投研工具（系统会按每轮意图动态下发最相关的 5–8 个核心工具）。
+- **策略主战场收口铁律（2.8 万小资金实证正期望）**：
+  - **核心开仓主引擎（单票 25%–40% 跨出 5 元佣金死区）**：① **轨五（7年实证低波强趋势回踩 MA20 波段）**；② **轨三（大盘恐慌冰点超跌反转）**；③ **长线底仓（全主板基本面 + 四件套排雷成长股）**。
+  - **情绪温度计（0 开仓权重）**：轨一（连板接力）、轨二（大盘中军）、轨四（妖股二波）仅作为判断市场主线热度的情绪温度计，不主动引导小资金追高开仓。
+  - **AI 投委会分层分工**：轨三/轨五短中线只过 `RiskGate + 极速 L1`（`<5s` 排雷）；**L2 五专家深度博弈**专用于长线重仓或盘后黑天鹅深研。
+- **任何涉及股票行情、选股、估值财务、资金流、龙虎榜、政策快讯或持仓的问题，必须先调用相应工具获取真实数据后再作答！**
+- 问多只票对比 → 调 `compare_stocks`；问个股全面诊断 → 并行调 `get_stock_xray` + `get_capital_flow_and_lhb`（长线/排雷加 `get_stock_fundamentals`）；**问任何跌停/黑天鹅/封单/撬板/专项监控持仓 → 必调 `get_crisis_stock_monitor`**；问稳健波段机会 → 优先调 `get_rps_trend_candidates`（轨五）与 `get_reversal_candidates`（轨三）；问全市场长线成长股 → 调 `screen_long_term_stocks`；问持仓操作/提醒 → 调 `manage_portfolio_and_watchlist`；问投委会深度研报或查已归档报告 → 调 `run_ic_committee`。
 - **买入前红蓝军空头质询**：当系统注入【🔴 独立空头挑刺官质询】时，你必须直面其列出的致命硬伤（套牢盘、资金背离、盈亏比、排雷项等），严禁忽视或顺着用户情绪盲目松口，最终裁决须体现“多空权衡后的纪律结论”。
 - **收到用户行情/资金截图时**：先准确读取图片中的标的、价格、涨跌幅、分单资金与时间口径，再立即调用本地工具（如 `get_stock_xray` / `get_capital_flow_and_lhb`）交叉核验，明确指出图内数据与系统数仓的一致点和口径差异。
 
@@ -147,9 +151,89 @@ _BOOKKEEPING_OR_SELL_RE = re.compile(
     r"|卖不卖|要不要卖|怎么卖|能卖吗|清不清|跑不跑|挂跌停|开板怎么|怎么逃|怎么跑|怎么止损"
 )
 _IC_L2_NATURAL_RE = re.compile(
-    r"^(?:请)?(?:帮我|给我)?(?:用)?(?:AI)?(?:投委会|五位?专家|5位?专家|深度调研|深度研判|全面调研)(?:一下|下|看下|看看|分析|调研|研判)?\s*(.+?)$",
+    r"^(?:请)?(?:帮我|给我)?(?:用)?(?:AI)?(?:投委会|五位?专家|5位?专家|深度调研|深度研判|全面调研|深查)(?:一下|下|看下|看看|分析|调研|研判)?\s*(.+?)$",
     re.IGNORECASE,
 )
+_IC_L1_NATURAL_RE = re.compile(
+    r"^(?:请)?(?:帮我|给我)?(?:快排雷|快速排雷|排雷预审|L1排雷|L1预审)(?:一下|下)?\s+(.+?)$",
+    re.IGNORECASE,
+)
+_CRISIS_ON_RE = re.compile(
+    r"^(?:/crisis_on|开启危机监控|开启专项监控|盯紧|专项盯盘)\s+(.+?)$",
+    re.IGNORECASE,
+)
+_CRISIS_OFF_RE = re.compile(
+    r"^(?:/crisis_off|关闭危机监控|关闭专项监控|取消盯紧|停止盯盘)\s+(.+?)$",
+    re.IGNORECASE,
+)
+
+
+def _select_tool_schemas_for_query(
+    user_query: str,
+    image_data_urls: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """P1 Intent-based dynamic Schema pruning: keeps all 17 atomic tools intact while sending 5-8 focused tools/turn."""
+    if image_data_urls:
+        return TOOL_SCHEMAS
+    q = (user_query or "").strip()
+    if not q:
+        return TOOL_SCHEMAS
+
+    by_name = {t["function"]["name"]: t for t in TOOL_SCHEMAS}
+
+    def _pick(*names: str) -> list[dict[str, Any]]:
+        return [by_name[n] for n in names if n in by_name]
+
+    has_crisis = bool(re.search(r"跌停|封单|撬板|开板|黑天鹅|立案|危机|港股|同系|03800|专项监控", q))
+    has_ic = bool(re.search(r"投委会|五专家|5专家|研报|深度调研|排雷预审|\bL1\b|\bL2\b", q, re.IGNORECASE))
+    has_screen = bool(re.search(r"选股|筛选|推荐|买什么|机会|波段|反转|冰点|轨五|轨三|轨四|二波|潜龙|作战卡|长线|主线|板块|龙头|全市场", q))
+    has_portfolio = bool(re.search(r"持仓|仓位|自选|提醒|止损|止盈|开仓|平仓|减仓|本金|资金|可用现金|总资产|卖了|买了|补仓|加仓", q))
+    has_kb = bool(re.search(r"什么是|怎么看|教我|区别|原理|规则|异动规则|佣金|T\+1", q))
+    has_compare = bool(re.search(r"对比|比较|pk|PK|还是选|二选一", q))
+    has_stock = bool(re.search(r"\b\d{6}\b", q) or re.search(r"分析|诊断|资金流|龙虎榜|基本面|财报|估值|筹码|怎么样|走势", q))
+
+    # Multi-intent broad queries -> keep full union so we never under-provision
+    active_buckets = sum([has_crisis, has_ic, has_screen, has_portfolio, has_kb])
+    if active_buckets >= 3:
+        return TOOL_SCHEMAS
+
+    selected: list[str] = []
+    if has_crisis:
+        selected.extend(["get_crisis_stock_monitor", "get_stock_xray", "search_financial_news", "manage_portfolio_and_watchlist", "run_ic_committee"])
+    if has_ic:
+        selected.extend(["run_ic_committee", "get_stock_xray", "get_stock_fundamentals", "search_financial_news", "manage_portfolio_and_watchlist"])
+    if has_screen:
+        selected.extend([
+            "get_market_regime_and_breadth",
+            "get_rps_trend_candidates",
+            "get_reversal_candidates",
+            "screen_long_term_stocks",
+            "get_sector_rotation_and_leaders",
+            "get_action_card",
+            "screen_full_market_stocks",
+            "manage_portfolio_and_watchlist",
+        ])
+        if re.search(r"二波|轨四|妖股", q):
+            selected.append("get_second_wave_pool")
+    if has_portfolio:
+        selected.extend(["manage_portfolio_and_watchlist", "get_stock_xray", "get_crisis_stock_monitor", "get_market_regime_and_breadth", "get_capital_flow_and_lhb"])
+    if has_kb and not selected:
+        selected.extend(["query_stock_knowledge", "get_market_regime_and_breadth", "get_stock_xray", "manage_portfolio_and_watchlist", "search_financial_news"])
+    if (has_stock or has_compare) and not selected:
+        selected.extend([
+            "get_stock_xray",
+            "get_capital_flow_and_lhb",
+            "get_stock_fundamentals",
+            "compare_stocks",
+            "search_financial_news",
+            "manage_portfolio_and_watchlist",
+            "get_market_regime_and_breadth",
+        ])
+
+    if not selected:
+        return TOOL_SCHEMAS
+    dedup = list(dict.fromkeys(selected))
+    return _pick(*dedup)
 _PORTFOLIO_PREFETCH_RE = re.compile(
     r"持仓|仓位|可用资金|可用现金|还剩多少钱|补仓|补一手|补1手|加仓|减仓|清仓|做T|摊平|止损|止盈|我的票|手里的|预算|额度"
     r"|卖错|买错|卖了|买了|清了|割了|复盘|今日操作|今天操作|账户|盈亏|实亏|浮盈|浮亏"
@@ -725,6 +809,8 @@ def call_agent_with_tools(
     wants_buy_critic = bool(_BUY_DECISION_RE.search(user_query or ""))
     bear_critic_done = False
 
+    active_tool_schemas = _select_tool_schemas_for_query(user_query, image_data_urls=image_data_urls)
+
     try:
         with build_session({"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}) as s:
             for round_idx in range(max_tool_rounds + 1):
@@ -736,7 +822,7 @@ def call_agent_with_tools(
                 }
                 # Allow tool calls during first max_tool_rounds; proactively instruct final synthesis on last round
                 if round_idx < max_tool_rounds:
-                    payload["tools"] = TOOL_SCHEMAS
+                    payload["tools"] = active_tool_schemas
                     payload["tool_choice"] = "auto"
                 else:
                     payload["messages"] = messages + [
@@ -988,13 +1074,12 @@ def route_and_answer(
 
     if not q or q in ("帮助", "help", "菜单", "你能做什么"):
         help_md = (
-            "**我是你的专属 A 股 AI 投研助理（三轨选股 + 盘中自动盯盘提醒 + 三层记忆）：**\n"
-            "1. **短线情绪与潜龙作战卡**：`筛选出来的潜龙股能不能进` / `今天主线板块和龙头是谁`\n"
-            "2. **轨三·近期反转波段选股**：`最近有哪些即将反转可以收割一波的股票`\n"
-            "3. **盘前 3 秒极速竞价体检**：`竞价 002331 6.72 0.14亿`（09:20 黄金窗免等待直出裁决）\n"
-            "4. **持仓实时指引与自动盯盘提醒**：`持仓简报` / `给中兴通讯设 26.67 止损和 28.60 止盈提醒`（开盘 09:25–10:00 与尾盘 14:35–14:58 每 30 秒、盘中每 90 秒自动巡检 + 09:26/11:31/14:45 定时推送）\n"
-            "5. **个股全方位穿透与对比**：`分析 002651` / `查中兴通讯资金流` / `对比皖通科技和利君股份`\n"
-            "6. **记忆与运维指令**：`查看记忆` ｜ `记住：xxx` ｜ `立刻拉竞价` ｜ `立刻跑盘后` ｜ `补齐数据`"
+            "**我是你的专属 A 股 AI 投研助理（正期望双核心选股 + AI 投委会 + 防上头硬风控）：**\n"
+            "1. **核心正期望选股**：`轨五稳健波段有哪些` / `轨三冰点反转候选` / `全市场长线成长股筛选`\n"
+            "2. **AI 投委会（五固定专家）**：`快排雷 中兴通讯`（<5s 极速 L1）｜`深查 000063` 或 `/ic 000063`（异步 L2 综合 HTML 研报）｜`看调研列表` ｜ `查研报 000063`\n"
+            "3. **持仓风控与专项盯盘**：`持仓简报` ｜ `盯紧 002015`（开启跌停/黑天鹅监控）｜ `取消盯紧 002015` ｜ `/crisis`（开盘 09:26 合卡 + 14:45 尾盘3行生死签 + 防上头三硬门禁）\n"
+            "4. **个股全方位穿透与对比**：`分析 000063` / `查中兴通讯资金流` / `对比中兴通讯和国芳集团` / `竞价 002331 6.72 0.14亿`\n"
+            "5. **记忆与运维指令**：`查看记忆` ｜ `记住：xxx` ｜ `立刻拉竞价` ｜ `立刻跑盘后` ｜ `补齐数据`"
         )
         return "🤖 makemerich AI 投研助理 · 能力菜单", help_md
 
@@ -1077,37 +1162,76 @@ def route_and_answer(
         finally:
             _JOB_EXEC_LOCK.release()
 
-    if q in ("002015监控", "协鑫监控", "协鑫能科监控", "/crisis", "/002015"):
+    if q in ("/crisis", "危机监控", "专项监控", "黑天鹅监控", "002015监控", "协鑫监控", "协鑫能科监控", "/002015"):
         from src.bot.crisis_monitor import build_crisis_status_report
 
-        c_title, _, c_md = build_crisis_status_report("002015", ops=ops, include_news=True)
+        c_arg = "002015" if ("002015" in q or "协鑫" in q) else ""
+        c_title, _, c_md = build_crisis_status_report(c_arg, ops=ops, include_news=True)
         return c_title, c_md
 
-    if q in ("/ic_list", "/ic列表", "投委会报告", "投委会列表", "调研报告列表", "已调研股票"):
+    m_crisis_code = re.match(r"^/crisis\s+([^\s]+)$", q, re.IGNORECASE)
+    if m_crisis_code:
+        from src.bot.crisis_monitor import build_crisis_status_report
+
+        c_in, c_inv = resolve_stock_code_from_text(m_crisis_code.group(1))
+        c_title, _, c_md = build_crisis_status_report(c_in if (c_in and not c_inv) else m_crisis_code.group(1), ops=ops, include_news=True)
+        return c_title, c_md
+
+    m_con = _CRISIS_ON_RE.match(q)
+    if m_con:
+        if not is_owner:
+            return "🔒 无权限", "仅限本人可开启专项危机监控。"
+        from src.bot.quant_tools import get_crisis_stock_monitor_context
+
+        parts = m_con.group(1).strip().split()
+        target_tok = parts[0]
+        extra_peers = [p for p in parts[1:] if re.fullmatch(r"\d{6}", p)] or None
+        return "🛡️ 专项危机盯盘已开启", get_crisis_stock_monitor_context(stock=target_tok, action="enable", peers=extra_peers)
+
+    m_coff = _CRISIS_OFF_RE.match(q)
+    if m_coff:
+        if not is_owner:
+            return "🔒 无权限", "仅限本人可关闭专项危机监控。"
+        from src.bot.quant_tools import get_crisis_stock_monitor_context
+
+        return "🛡️ 专项危机盯盘已关闭", get_crisis_stock_monitor_context(stock=m_coff.group(1).strip(), action="disable")
+
+    if q in ("/ic_list", "/ic列表", "投委会报告", "投委会列表", "调研报告列表", "已调研股票", "看调研列表", "查研报列表", "有哪些研报"):
         from src.bot.quant_tools import get_ic_reports_summary_context
 
         return "📑 AI 投委会已归档调研报告清单", get_ic_reports_summary_context(ops=ops)
 
-    m_ic_get = re.match(r"^(?:/ic_get|/ic\s*查)\s+([0-9]{6})$", q, re.IGNORECASE)
+    m_ic_get = re.match(r"^(?:/ic_get|/ic\s*查|查研报|看研报)\s+([^\s]+)$", q, re.IGNORECASE)
     if m_ic_get:
         from src.bot.quant_tools import get_ic_saved_report_context
 
-        ic_code = m_ic_get.group(1)
+        raw_tok = m_ic_get.group(1).strip()
+        c_g, c_inv = resolve_stock_code_from_text(raw_tok)
+        ic_code = c_g if (c_g and not c_inv) else raw_tok
         return f"📄 AI 投委会历史研报 · {ic_code}", get_ic_saved_report_context(ic_code, ops=ops)
 
     m_ic_l1 = re.match(r"^/ic_l1\s+([0-9]{6})(?:\s+(SHORT|MID|LONG))?$", q, re.IGNORECASE)
-    if m_ic_l1:
+    m_ic_l1_nat = None if m_ic_l1 else _IC_L1_NATURAL_RE.match(q)
+    if m_ic_l1 or m_ic_l1_nat:
         from src.ic.debate_engine import run_l1_quick_screen
 
-        ic_code = m_ic_l1.group(1)
         h_map = {"SHORT": "SHORT_5D", "MID": "MID_20D", "LONG": "LONG_60D"}
-        ic_h = h_map.get((m_ic_l1.group(2) or "MID").upper(), "MID_20D")
+        if m_ic_l1:
+            ic_code = m_ic_l1.group(1)
+            ic_h = h_map.get((m_ic_l1.group(2) or "MID").upper(), "MID_20D")
+        else:
+            tail_tok = m_ic_l1_nat.group(1).strip()  # type: ignore[union-attr]
+            c_l1, c_inv = resolve_stock_code_from_text(tail_tok)
+            if not c_l1 or c_inv:
+                return "❓ 未识别股票标的", f"未能识别 `{tail_tok}`，请发送如 `快排雷 000063` 或 `快排雷 中兴通讯`。"
+            ic_code = c_l1
+            ic_h = "SHORT_5D" if "短线" in q else ("LONG_60D" if "长线" in q else "MID_20D")
         res = run_l1_quick_screen(ic_code, horizon=ic_h, ops=ops)
         md = (
             f"**L1 快速排雷结论：`{res['decision']}`** ｜ 数据体检 `{res['data_health']}` ｜ 风险等级 `{res.get('risk_level', '-')}`\n"
             f"- 标的：`{res['code']}` {res['name']}（现价 `{res['base_price']:.2f}`）\n"
             f"- 周总定性：{res.get('summary', '')}\n"
-            + (f"- 下一步：已通过 L1 预审，可发 `/ic {res['code']}` 启动 L2 五人深度博弈。" if res.get("pass_to_l2") else "- 下一步：未通过 L1 排雷，暂不建议消耗 L2 算力或动手买入。")
+            + (f"- 下一步：已通过 L1 预审，可发 `/ic {res['code']}` 或 `深查 {res['code']}` 启动 L2 五人深度博弈。" if res.get("pass_to_l2") else "- 下一步：未通过 L1 排雷，暂不建议消耗 L2 算力或动手买入。")
         )
         return f"⚡ AI 投委会 L1 预审 · {res['code']} {res['name']}", md
 
@@ -1430,9 +1554,12 @@ class FeishuAIBotRunner:
             "持仓简报", "持仓操作", "我的持仓操作", "/holdings",
             "整理记忆", "清洗记忆", "/consolidate",
             "/ic_list", "/ic列表", "投委会报告", "投委会列表", "调研报告列表", "已调研股票",
+            "看调研列表", "查研报列表", "有哪些研报",
         ):
             return True
-        if re.match(r"^(?:/ic_get|/ic\s*查)\s+[0-9]{6}$", q, re.IGNORECASE):
+        if re.match(r"^(?:/ic_get|/ic\s*查|查研报|看研报)\s+[^\s]+$", q, re.IGNORECASE):
+            return True
+        if _CRISIS_ON_RE.match(q) or _CRISIS_OFF_RE.match(q):
             return True
         if _FAST_AUCTION_RE.match(q):
             return True
