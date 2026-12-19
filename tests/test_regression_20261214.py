@@ -533,35 +533,44 @@ def test_screen_full_market_no_capital_hide_dual_vol_ratio_and_sealed_leaders():
     assert "主线已封涨停前排" in txt and "603370" in txt
 
 
-def test_scheduler_triggers_0940_early_radar_and_retries_on_failure(tmp_path: Path):
-    """Built-in weekday scheduler fires intraday_radar_0940 during 09:40-09:48 and does NOT mark slot done if push fails."""
+def test_scheduler_retires_negative_expectancy_radars_and_retries_preclose_on_failure(tmp_path: Path):
+    """P0 Red-Team Audit: 09:40/10:05 radars & 11:31 midday card are retired; active slots still retry cleanly on failure."""
     from src.bot import live_guardian as lg
 
     db = OpsDB(db_path=tmp_path / "ops_sched.db")
-    lg._RAN_SLOTS.discard(("2026-12-15", "intraday_radar_0940"))
-    lg._SLOT_FAIL_COUNTS.pop(("2026-12-15", "intraday_radar_0940"), None)
-    lg._SLOT_LAST_FAIL_TS.pop(("2026-12-15", "intraday_radar_0940"), None)
+    slot = "holdings_preclose"
+    lg._RAN_SLOTS.discard(("2026-12-15", slot))
+    lg._SLOT_FAIL_COUNTS.pop(("2026-12-15", slot), None)
+    lg._SLOT_LAST_FAIL_TS.pop(("2026-12-15", slot), None)
     try:
+        with patch("src.bot.live_guardian.is_today_a_share_trading_day", return_value=True):
+            assert "intraday_radar_0940" not in run_scheduler_tick(now=datetime(2026, 12, 15, 9, 41, 0), ops=db)
+            assert "intraday_radar_1005" not in run_scheduler_tick(now=datetime(2026, 12, 15, 10, 6, 0), ops=db)
+            assert "holdings_midday" not in run_scheduler_tick(now=datetime(2026, 12, 15, 11, 32, 0), ops=db)
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("transient network error")
+
         with patch("src.bot.live_guardian.is_today_a_share_trading_day", return_value=True), patch(
-            "src.bot.live_guardian.send_intraday_breakout_radar_card", return_value=False
+            "src.bot.live_guardian.send_holdings_brief_card", side_effect=_boom
         ):
-            ran_fail = run_scheduler_tick(now=datetime(2026, 12, 15, 9, 41, 0), ops=db)
-        assert "intraday_radar_0940" not in ran_fail
-        assert ("2026-12-15", "intraday_radar_0940") not in lg._RAN_SLOTS
-        assert lg._SLOT_FAIL_COUNTS.get(("2026-12-15", "intraday_radar_0940")) == 1
+            ran_fail = run_scheduler_tick(now=datetime(2026, 12, 15, 14, 46, 0), ops=db)
+        assert slot not in ran_fail
+        assert ("2026-12-15", slot) not in lg._RAN_SLOTS
+        assert lg._SLOT_FAIL_COUNTS.get(("2026-12-15", slot)) == 1
 
         # Simulate 120s backoff elapsed so retry fires cleanly
-        lg._SLOT_LAST_FAIL_TS[("2026-12-15", "intraday_radar_0940")] = 0.0
+        lg._SLOT_LAST_FAIL_TS[("2026-12-15", slot)] = 0.0
         with patch("src.bot.live_guardian.is_today_a_share_trading_day", return_value=True), patch(
-            "src.bot.live_guardian.send_intraday_breakout_radar_card", return_value=True
-        ) as mock_radar:
-            ran = run_scheduler_tick(now=datetime(2026, 12, 15, 9, 43, 0), ops=db)
-        assert "intraday_radar_0940" in ran
-        assert mock_radar.call_args.kwargs["stage"] == "EARLY_0940"
+            "src.bot.live_guardian.send_holdings_brief_card", return_value=True
+        ) as mock_brief:
+            ran = run_scheduler_tick(now=datetime(2026, 12, 15, 14, 49, 0), ops=db)
+        assert slot in ran
+        assert mock_brief.call_args.args[0] == "PRE_CLOSE"
     finally:
-        lg._RAN_SLOTS.discard(("2026-12-15", "intraday_radar_0940"))
-        lg._SLOT_FAIL_COUNTS.pop(("2026-12-15", "intraday_radar_0940"), None)
-        lg._SLOT_LAST_FAIL_TS.pop(("2026-12-15", "intraday_radar_0940"), None)
+        lg._RAN_SLOTS.discard(("2026-12-15", slot))
+        lg._SLOT_FAIL_COUNTS.pop(("2026-12-15", slot), None)
+        lg._SLOT_LAST_FAIL_TS.pop(("2026-12-15", slot), None)
 
 
 def test_sohu_required_dates_coverage_gate_rejects_stale_and_falls_back():

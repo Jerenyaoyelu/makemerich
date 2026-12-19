@@ -129,12 +129,13 @@ def recompute_ic_agent_weights(ops: OpsDB | None = None) -> list[dict[str, Any]]
         return []
 
     updated: list[dict[str, Any]] = []
-    # Compute both per-regime and ALL-regime aggregates
+    # Aggregate strictly per-horizon (regime_state='ALL') so small-account N>=15 unlocks cleanly
+    # without waiting for 4 regimes × 3 horizons = 180 L2 sessions!
     for (aid, hor), grp in df.groupby(["agent_id", "horizon"]):
         if aid not in agents:
             continue
         base_w = float(agents[aid].get("base_weight", 0.20))
-        buckets = [("ALL", grp)] + [(str(reg or "UNKNOWN"), sub) for reg, sub in grp.groupby("regime_state")]
+        buckets = [("ALL", grp)]
         for reg_key, sub in buckets:
             decisive = sub[sub["outcome_tag"].isin(["HIT", "MISS", "VETO_SAVED", "VETO_FALSE_ALARM"])]
             n = len(decisive)

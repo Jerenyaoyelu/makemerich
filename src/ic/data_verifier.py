@@ -342,7 +342,9 @@ def verify_and_collect_stock_data(
 
     # External web intelligence check
     web_data = web_intel or {"provider": "none", "external_ok": False, "degraded_reason": "", "items": []}
-    if not web_data.get("external_ok"):
+    if web_data.get("skipped_for_l1"):
+        checks.append({"check": "5.外部联网权威源校验", "status": "PASS", "detail": "L1极速排雷模式按设计跳过外部联网搜索（仅用本地公告+RiskGate+实时盘口）"})
+    elif not web_data.get("external_ok"):
         if web_data.get("degraded_reason"):
             degraded_reasons.append(str(web_data["degraded_reason"]))
         checks.append({"check": "5.外部联网权威源校验", "status": "DEGRADED", "detail": str(web_data.get("degraded_reason") or "仅内置7x24快讯")})

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import math
 import threading
 import time
@@ -230,6 +231,112 @@ def compute_account_cash_summary(ops: OpsDB | None = None) -> dict[str, Any]:
     }
 
 
+DAILY_LOCK_SETTINGS_KEY = "daily_sell_only_lock"
+DAILY_DRAWDOWN_LOCK_PCT = 2.0  # ~-560元 for 28k RMB small account
+DAILY_CONSEC_LOSS_LOCK_N = 2
+
+
+def get_default_stop_loss_pct(track: str) -> float:
+    """Return deterministic default hard stop-loss threshold (%) for a newly opened live position."""
+    tr = str(track or "").strip().upper()
+    if tr == "TRACK5_QUIET_TREND":
+        return -10.0  # 7-year ablation: tight MA5/MA60 stops destroy Track-5 edge
+    if tr == "TRACK3_REVERSAL":
+        return -15.0  # matches exit_engine.py panic-reversal wide stop
+    if tr == "LONG_CORE":
+        return -12.0  # long-term core defensive floor
+    return -7.0  # short-swing / relay / second-wave hard stop
+
+
+def evaluate_and_update_daily_lock(
+    ops: OpsDB | None = None,
+    today: str | None = None,
+) -> tuple[bool, str]:
+    """Evaluate today's realized live drawdown (>=2.0%) or consecutive losses (>=2) and lock buys for today."""
+    ops = ops or OpsDB()
+    day = (today or datetime.now().strftime("%Y-%m-%d"))[:10]
+
+    # Fast path: already locked today
+    raw = str(ops.get_setting(DAILY_LOCK_SETTINGS_KEY, "") or "").strip()
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and str(obj.get("date") or "")[:10] == day:
+                return True, str(obj.get("reason") or "当日亏损封盘锁已生效（今日只卖不买）")
+        except Exception:
+            pass
+
+    closed_df = ops.query_df(
+        """
+        SELECT pos_id, code, name, shares, entry_price, exit_price, pnl_pct, account_type, track
+        FROM positions
+        WHERE status = 'CLOSED' AND substr(exit_date, 1, 10) = ?
+        ORDER BY pos_id ASC
+        """,
+        (day,),
+    )
+    if closed_df.empty:
+        return False, ""
+
+    realized_yuan = 0.0
+    consec_losses = 0
+    max_consec_losses = 0
+    for _, r in closed_df.iterrows():
+        acc = str(r.get("account_type") or r.get("track") or "").upper()
+        if acc == "SIM_SHORT":
+            continue
+        sh = int(r.get("shares") or 0)
+        ep = float(r.get("entry_price") or 0.0)
+        xp = float(r.get("exit_price") or 0.0)
+        pnl_p = float(r.get("pnl_pct") or 0.0)
+        if sh > 0 and ep > 0 and xp > 0:
+            leg_yuan = (xp - ep) * sh
+        else:
+            leg_yuan = 0.0
+        realized_yuan += leg_yuan
+        if pnl_p < -0.01 or leg_yuan < -1.0:
+            consec_losses += 1
+            max_consec_losses = max(max_consec_losses, consec_losses)
+        else:
+            consec_losses = 0
+
+    cur_eq = get_account_total_yuan(ops)
+    start_eq = max(1000.0, cur_eq - realized_yuan) if realized_yuan < 0 else max(1000.0, cur_eq)
+    dd_pct = (-realized_yuan / start_eq * 100.0) if realized_yuan < 0 else 0.0
+
+    reasons: list[str] = []
+    if dd_pct >= DAILY_DRAWDOWN_LOCK_PCT:
+        reasons.append(f"当日实盘已实现亏损 {realized_yuan:.0f} 元（回撤 {dd_pct:.2f}% ≥ {DAILY_DRAWDOWN_LOCK_PCT:.1f}%）")
+    if max_consec_losses >= DAILY_CONSEC_LOSS_LOCK_N:
+        reasons.append(f"当日连续亏损 {max_consec_losses} 笔（≥ {DAILY_CONSEC_LOSS_LOCK_N} 笔）")
+
+    if not reasons:
+        return False, ""
+
+    reason_txt = "；".join(reasons)
+    payload = {
+        "date": day,
+        "reason": reason_txt,
+        "realized_pnl_yuan": round(realized_yuan, 2),
+        "dd_pct": round(dd_pct, 2),
+        "consec_losses": max_consec_losses,
+        "locked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        ops.set_setting(DAILY_LOCK_SETTINGS_KEY, json.dumps(payload, ensure_ascii=False))
+    except Exception as exc:
+        log.warning("Failed to persist daily_sell_only_lock: %s", exc)
+    return True, reason_txt
+
+
+def is_daily_sell_only_locked(
+    ops: OpsDB | None = None,
+    today: str | None = None,
+) -> tuple[bool, str]:
+    """Return (locked, reason) for today's deterministic sell-only circuit breaker."""
+    return evaluate_and_update_daily_lock(ops=ops, today=today)
+
+
 def build_holdings_brief_markdown(
     stage: str = "OPEN_AUCTION",
     ops: OpsDB | None = None,
@@ -244,6 +351,106 @@ def build_holdings_brief_markdown(
     pos_df = ops.query_df("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY account_type ASC, pos_id ASC")
     if pos_df.empty:
         return None
+
+    # Crisp 3-line 14:45 pre-close decision card: silent when flat or all positions are T+1 locked with no urgent exit!
+    if stage == "PRE_CLOSE":
+        codes_pc = list(dict.fromkeys(pos_df["code"].astype(str).tolist()))
+        quotes_pc = fetch_auction_batch(codes_pc)
+        qmap_pc = quotes_pc.set_index("code").to_dict("index") if (not quotes_pc.empty and "code" in quotes_pc.columns) else {}
+        alerts_pc = ops.list_price_alerts(active_only=True)
+        card_blocks: list[str] = []
+        has_sell_signal = False
+
+        for _, p in pos_df.iterrows():
+            c = str(p["code"])
+            nm = str(p.get("name") or c)
+            track = str(p.get("track") or "TRACK1_SIM")
+            entry_dt = str(p.get("entry_date") or "")[:10]
+            entry_px = float(p.get("entry_price") or 0.0)
+            shares = int(p.get("shares") or 0)
+            is_sellable_today = (not entry_dt) or (entry_dt < today)
+
+            q = qmap_pc.get(c, {})
+            last_px = float(q.get("last_px") or q.get("open_px") or entry_px)
+            pre_c = float(q.get("pre_close") or entry_px)
+            vwap_px = float(q.get("vwap") or 0.0)
+            chg_pct = ((last_px / pre_c) - 1.0) * 100.0 if pre_c > 0 else 0.0
+            pnl_pct = ((last_px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
+
+            ma5 = None
+            if wh.has_table("daily_bars"):
+                b_ma = wh.query(
+                    "SELECT close_raw, adj_factor FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 5",
+                    [c],
+                )
+                if len(b_ma) >= 5:
+                    cur_af = float(b_ma["adj_factor"].iloc[0] or 1.0)
+                    ma5 = float((b_ma["close_raw"] * b_ma["adj_factor"]).mean() / cur_af)
+
+            latest_bar = {
+                "close_raw": last_px,
+                "is_limit_up": int(chg_pct >= 9.7),
+                "is_limit_down": int(chg_pct <= -9.7),
+            }
+            adv = evaluate_live_position_exit(
+                p.to_dict(),
+                latest_bar,
+                ma5=ma5,
+                vwap=vwap_px if vwap_px > 0 else None,
+                now=now,
+            )
+
+            c_alerts = alerts_pc[alerts_pc["code"] == c] if not alerts_pc.empty else pd.DataFrame()
+            stop_px = 0.0
+            alert_hit_reason = ""
+            if not c_alerts.empty:
+                lte_df = c_alerts[c_alerts["direction"].str.upper() == "LTE"]
+                if not lte_df.empty:
+                    stop_px = float(lte_df["trigger_px"].max())
+                for _, al in c_alerts.iterrows():
+                    tpx = float(al["trigger_px"])
+                    dire = str(al["direction"]).upper()
+                    if dire == "LTE" and last_px <= tpx:
+                        alert_hit_reason = f"已破防守线 {tpx:.2f}（{al.get('action_text') or '止损'}）"
+                        break
+                    if dire == "GTE" and last_px >= tpx:
+                        alert_hit_reason = f"已达止盈线 {tpx:.2f}（{al.get('action_text') or '兑现'}）"
+                        break
+
+            # Skip T+1 locked positions bought today unless an urgent alert was hit
+            if not is_sellable_today and not alert_hit_reason:
+                continue
+
+            should_exit = bool(alert_hit_reason) or str(adv.action).startswith("SELL") or adv.urgency in ("HIGH", "CRITICAL")
+            if should_exit:
+                has_sell_signal = True
+
+            stop_s = (
+                f"距止损 `{stop_px:.2f}`(`{(last_px / stop_px - 1.0) * 100.0:+.1f}%`)"
+                if stop_px > 0
+                else f"默认止损 `{get_default_stop_loss_pct(track):.0f}%`"
+            )
+            ma5_s = f"MA5 `{ma5:.2f}`({'站上' if last_px >= ma5 else '⚠️破位'})" if ma5 else "MA5 `-`"
+            hold_days_s = f"建仓 `{entry_dt}`" if entry_dt else "老仓"
+            verdict_tag = "🔴 走（尾盘离场/兑现）" if should_exit else "🟢 留（持仓过夜）"
+            verdict_reason = alert_hit_reason or adv.reason
+            if not is_sellable_today:
+                verdict_tag = "⏳ T+1锁仓（明早09:15预案）"
+
+            card_blocks.append(
+                f"### `{c}` {nm}（{shares}股｜{track}）\n"
+                f"1. **盈亏**：现价 **`{last_px:.2f}`**（今日 `{chg_pct:+.2f}%`｜浮盈 **`{pnl_pct:+.2f}%`**）\n"
+                f"2. **防守与窗口**：{stop_s} ｜ {ma5_s} ｜ {hold_days_s}\n"
+                f"3. **14:45 决断**：**{verdict_tag}** — {verdict_reason}"
+            )
+
+        if not card_blocks:
+            return None
+
+        title_pc = f"⏰ 14:45 尾盘持仓生死签（{len(card_blocks)} 只可处置）"
+        color_pc = "red" if has_sell_signal else "orange"
+        md_pc = f"**时间**：`{now.strftime('%Y-%m-%d %H:%M')}`（距收盘 15 分钟，最后 T+1 逃生/兑现窗）\n\n" + "\n\n".join(card_blocks)
+        return title_pc, color_pc, md_pc
 
     codes = list(dict.fromkeys(pos_df["code"].astype(str).tolist()))
     quotes = fetch_auction_batch(codes)
@@ -988,64 +1195,66 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 color="orange",
             )
 
-    # 3. Monitor watchlist target dip-buy prices
-    for _, w in wl_targets.iterrows():
-        c = str(w["code"])
-        q = qmap.get(c)
-        if not q:
-            continue
-        last_px = float(q.get("last_px") or 0.0)
-        pre_c = float(q.get("pre_close") or 0.0)
-        target_px = float(w["target_buy_px"])
-        if last_px > 0 and last_px <= target_px:
-            chg_pct = ((last_px / pre_c - 1.0) * 100.0) if pre_c > 0 else 0.0
-            nm = str(w.get("name") or q.get("name") or c)
-            b_cn = "🏛️长线底仓" if str(w.get("bucket")).upper() == "LONG" else "🔥短线自选"
-            _emit(
-                c,
-                "TARGET_BUY_HIT",
-                f"🎯 自选标的价格到位提醒 · {c} {nm}",
-                f"[{b_cn}] 现价 **`{last_px:.2f}`**（今日 `{chg_pct:+.2f}%`）已触及你设定的目标低吸价 **`{target_px:.2f} 元`**！\n"
-                f"备注：{w.get('note') or '分批观察建仓'}（下单前请核对实时分时与大盘情绪，长线切忌一次性满仓）。",
-                color="green",
-            )
-
-    # 4. Dynamic Track-4 (Monster Stock Second-Wave) intraday MA5 & breakout scan (auto-updates daily MA5!)
-    try:
-        from src.strategy.second_wave import evaluate_second_wave_pool
-
-        sw_items = evaluate_second_wave_pool(
-            ops=ops,
-            include_live_quotes=True,
-            auto_discover=True,
-            now=now,
-        )
-        for sw in sw_items:
-            c = sw["code"]
-            nm = sw["name"]
-            if sw["stage_code"] == "BUY_SIGNAL":
+    # 3. Monitor watchlist target dip-buy prices & Track-4 buy alerts (suppressed during daily sell-only lock!)
+    locked_today, _ = is_daily_sell_only_locked(ops=ops, today=today)
+    if not locked_today:
+        for _, w in wl_targets.iterrows():
+            c = str(w["code"])
+            q = qmap.get(c)
+            if not q:
+                continue
+            last_px = float(q.get("last_px") or 0.0)
+            pre_c = float(q.get("pre_close") or 0.0)
+            target_px = float(w["target_buy_px"])
+            if last_px > 0 and last_px <= target_px:
+                chg_pct = ((last_px / pre_c - 1.0) * 100.0) if pre_c > 0 else 0.0
+                nm = str(w.get("name") or q.get("name") or c)
+                b_cn = "🏛️长线底仓" if str(w.get("bucket")).upper() == "LONG" else "🔥短线自选"
                 _emit(
                     c,
-                    "TRACK4_BUY_SIGNAL",
-                    f"🚀 轨四妖股二波买点触发 · {c} {nm}",
-                    f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
-                    f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上动态 MA5 **`{sw['ma5']:.2f}`** 并放量突破前日高 **`{sw['prev_high']:.2f}`**！\n"
-                    f"- **量能**：折算全天 `{sw['cur_amt_yi']:.2f}亿`（峰量 `{sw['peak_amt_yi']:.2f}亿`）\n"
-                    f"- **纪律**：二波赔率约首波 30~50%（2~3板），单票轻仓、止损放启动K线最低点，不占轨一上限。",
+                    "TARGET_BUY_HIT",
+                    f"🎯 自选标的价格到位提醒 · {c} {nm}",
+                    f"[{b_cn}] 现价 **`{last_px:.2f}`**（今日 `{chg_pct:+.2f}%`）已触及你设定的目标低吸价 **`{target_px:.2f} 元`**！\n"
+                    f"备注：{w.get('note') or '分批观察建仓'}（下单前请核对实时分时与大盘情绪，长线切忌一次性满仓）。",
                     color="green",
                 )
-            elif sw["stage_code"] == "READY_WATCH":
-                _emit(
-                    c,
-                    "TRACK4_READY_MA5",
-                    f"👀 轨四妖股二波一级预警（缩量站上动态MA5）· {c} {nm}",
-                    f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
-                    f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上今日动态 MA5 **`{sw['ma5']:.2f}`**，折算量 `{sw['cur_amt_yi']:.2f}亿`（占峰量 **`{sw['shrink_pct']:.0f}%`**）。\n"
-                    f"- **注意**：站上动态 MA5 ≠ 立即买入，需盯紧是否**放量突破前日高 `{sw['prev_high']:.2f}`** 确认启动！",
-                    color="orange",
-                )
-    except Exception as exc:
-        log.warning("Track-4 dynamic guardian scan skipped: %s", exc)
+
+        # 4. Dynamic Track-4 (Monster Stock Second-Wave) intraday MA5 & breakout scan (auto-updates daily MA5!)
+        try:
+            from src.strategy.second_wave import evaluate_second_wave_pool
+
+            sw_items = evaluate_second_wave_pool(
+                ops=ops,
+                include_live_quotes=True,
+                auto_discover=True,
+                now=now,
+            )
+            for sw in sw_items:
+                c = sw["code"]
+                nm = sw["name"]
+                if sw["stage_code"] == "BUY_SIGNAL":
+                    _emit(
+                        c,
+                        "TRACK4_BUY_SIGNAL",
+                        f"🚀 轨四妖股二波买点触发 · {c} {nm}",
+                        f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
+                        f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上动态 MA5 **`{sw['ma5']:.2f}`** 并放量突破前日高 **`{sw['prev_high']:.2f}`**！\n"
+                        f"- **量能**：折算全天 `{sw['cur_amt_yi']:.2f}亿`（峰量 `{sw['peak_amt_yi']:.2f}亿`）\n"
+                        f"- **纪律**：二波赔率约首波 30~50%（2~3板），单票轻仓、止损放启动K线最低点，不占轨一上限。",
+                        color="green",
+                    )
+                elif sw["stage_code"] == "READY_WATCH":
+                    _emit(
+                        c,
+                        "TRACK4_READY_MA5",
+                        f"👀 轨四妖股二波一级预警（缩量站上动态MA5）· {c} {nm}",
+                        f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
+                        f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上今日动态 MA5 **`{sw['ma5']:.2f}`**，折算量 `{sw['cur_amt_yi']:.2f}亿`（占峰量 **`{sw['shrink_pct']:.0f}%`**）。\n"
+                        f"- **注意**：站上动态 MA5 ≠ 立即买入，需盯紧是否**放量突破前日高 `{sw['prev_high']:.2f}`** 确认启动！",
+                        color="orange",
+                    )
+        except Exception as exc:
+            log.warning("Track-4 dynamic guardian scan skipped: %s", exc)
 
     return triggered
 
@@ -1238,19 +1447,10 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
     if "09:26:30" <= hhmmss <= "09:34:00":
         _once("holdings_open", lambda: send_holdings_brief_card("OPEN_AUCTION", ops=ops, now=now))
 
-    def _send_radar_strict(st: str) -> None:
-        if not send_intraday_breakout_radar_card(ops=ops, now=now, stage=st):
-            raise RuntimeError(f"intraday radar ({st}) send returned False")
-
-    if "09:40:00" <= hhmmss <= "09:48:00":
-        _once("intraday_radar_0940", lambda: _send_radar_strict("EARLY_0940"))
-
-    if "10:05:00" <= hhmmss <= "10:12:00":
-        _once("intraday_radar_1005", lambda: _send_radar_strict("CONFIRM_1005"))
-
-    if "11:31:00" <= hhmmss <= "11:38:00":
-        _once("holdings_midday", lambda: send_holdings_brief_card("MIDDAY", ops=ops, now=now))
-
+    # NOTE (P0 Red-Team Audit):
+    # - 09:40 & 10:05 intraday breakout radars RETIRED (7-year 4,423-trade backtest proved negative expectancy -0.83%, lose 6 of 10).
+    # - 11:31 midday routine card SILENCED (30s/90s intraday guardian already fires immediately on real risk/alerts).
+    # - 14:45 pre-close 3-line decision card KEPT (silent when flat/all T+1 locked; mandatory whenever today-sellable positions exist).
     if "14:45:00" <= hhmmss <= "14:52:00":
         _once("holdings_preclose", lambda: send_holdings_brief_card("PRE_CLOSE", ops=ops, now=now))
 
@@ -1302,7 +1502,7 @@ def start_intraday_guardian() -> None:
             _SCHEDULER_STARTED = True
 
             def _sched_loop() -> None:
-                log.info("Built-in weekday scheduler started (08:45 pre_market / 09:25 auction / 09:26&11:31&14:45 holdings brief / 09:40&10:05 intraday_radar / 15:35 post_close / 18:15 evening).")
+                log.info("Built-in weekday scheduler started (08:35 ann / 08:45 pre_market / 09:25 auction / 09:26 open brief / 14:45 preclose decision / 15:35 post_close / 18:15 evening / 20:15&22:30 ann).")
                 while True:
                     try:
                         run_scheduler_tick()

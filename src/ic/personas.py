@@ -64,17 +64,15 @@ def get_agent_weights(
     for a in agents:
         aid = str(a["id"])
         base_w = float(a.get("base_weight", 0.20))
+        # Per-horizon unified bucket (regime_state='ALL') prevents 4-regime cold-start starvation
         row = None
-        for reg in (regime_state or "ALL", "ALL"):
-            df = ops.query_df(
-                "SELECT sample_n, win_rate, veto_dodge_rate, avg_return, brier_score, weight "
-                "FROM ic_agent_weights WHERE agent_id = ? AND regime_state = ? AND horizon = ? LIMIT 1",
-                (aid, reg, horizon),
-            )
-            if not df.empty:
-                row = df.iloc[0].to_dict()
-                if int(row.get("sample_n") or 0) >= min_n:
-                    break
+        df = ops.query_df(
+            "SELECT sample_n, win_rate, veto_dodge_rate, avg_return, brier_score, weight "
+            "FROM ic_agent_weights WHERE agent_id = ? AND regime_state = 'ALL' AND horizon = ? LIMIT 1",
+            (aid, horizon),
+        )
+        if not df.empty:
+            row = df.iloc[0].to_dict()
         sample_n = int(row.get("sample_n") or 0) if row else 0
         if row and sample_n >= min_n:
             w = max(w_floor, min(w_ceil, float(row.get("weight") or base_w)))

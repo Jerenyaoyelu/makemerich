@@ -48,16 +48,17 @@ def _call_ic_llm(
     temperature: float = 0.25,
     max_tokens: int = 4096,
     timeout: int = 90,
+    disable_thinking: bool = False,
 ) -> str:
-    """OpenAI-compatible LLM invocation for IC agents (supports reasoning models via >=4096 token budget)."""
+    """OpenAI-compatible LLM invocation for IC agents (supports reasoning models & fast non-thinking mode for L1)."""
     api_key = (os.getenv("LLM_API_KEY") or "").strip()
     base_url = (os.getenv("LLM_BASE_URL") or "https://ark.cn-beijing.volces.com/api/v3").rstrip("/")
     if not api_key:
         raise RuntimeError("LLM_API_KEY 未配置，无法调用投委会大模型。")
 
-    # Reasoning models (e.g. deepseek-v4-1-flash) consume reasoning_tokens inside max_tokens; enforce >= 2048 floor
-    eff_max_tokens = max(2048, int(max_tokens))
-    payload = {
+    # When disable_thinking=True (L1 fast screen), low max_tokens is safe; otherwise enforce >= 2048 for reasoning models
+    eff_max_tokens = max(512, int(max_tokens)) if disable_thinking else max(2048, int(max_tokens))
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -66,9 +67,15 @@ def _call_ic_llm(
         "temperature": temperature,
         "max_tokens": eff_max_tokens,
     }
+    if disable_thinking:
+        payload["thinking"] = {"type": "disabled"}
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     with build_session(headers) as s:
         r = s.post(f"{base_url}/chat/completions", json=payload, timeout=timeout)
+        if r.status_code in (400, 422) and disable_thinking:
+            payload.pop("thinking", None)
+            payload["max_tokens"] = max(2048, eff_max_tokens)
+            r = s.post(f"{base_url}/chat/completions", json=payload, timeout=timeout)
         r.raise_for_status()
         data = r.json()
     choices = data.get("choices") or []
@@ -133,7 +140,14 @@ def run_l1_quick_screen(
     caller = llm_caller or _call_ic_llm
     _, econ_model = get_ic_models()
 
-    bundle = build_ic_fact_bundle(code, as_of_date=as_of_date, pit_mode=pit_mode, ops=ops, wh=wh)
+    bundle = build_ic_fact_bundle(
+        code,
+        as_of_date=as_of_date,
+        pit_mode=pit_mode,
+        enable_web_search=False,
+        ops=ops,
+        wh=wh,
+    )
     now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sid = f"IC-L1-{bundle['code']}-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}"
 
@@ -166,7 +180,10 @@ def run_l1_quick_screen(
             f"请先用 3 句话一针见血点评核心风险与机会，然后务必在末尾输出 JSON 代码块：\n"
             f'```json\n{{"decision": "PASS_TO_L2|BORDERLINE|REJECT_VETO", "stance": "WATCH|AVOID|VETO", "risk_level": "LOW|MEDIUM|HIGH", "summary": "一句话定性"}}\n```'
         )
-        raw = caller(sys_p, usr_p, model=econ_model, temperature=0.15, max_tokens=2560)
+        if caller is _call_ic_llm:
+            raw = caller(sys_p, usr_p, model=econ_model, temperature=0.15, max_tokens=700, timeout=30, disable_thinking=True)
+        else:
+            raw = caller(sys_p, usr_p, model=econ_model, temperature=0.15, max_tokens=700)
         parsed = _extract_json_dict(raw)
         dec = str(parsed.get("decision") or "BORDERLINE").upper()
         if dec not in ("PASS_TO_L2", "BORDERLINE", "REJECT_VETO"):
@@ -236,7 +253,14 @@ def run_ic_debate(
     caller = llm_caller or _call_ic_llm
     pro_model, econ_model = get_ic_models()
 
-    bundle = build_ic_fact_bundle(code, as_of_date=as_of_date, pit_mode=pit_mode, ops=ops, wh=wh)
+    bundle = build_ic_fact_bundle(
+        code,
+        as_of_date=as_of_date,
+        pit_mode=pit_mode,
+        enable_web_search=False,
+        ops=ops,
+        wh=wh,
+    )
     now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     sid = f"IC-{'PIT' if pit_mode else 'L2'}-{bundle['code']}-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}"
 

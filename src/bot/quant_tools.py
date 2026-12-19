@@ -14,7 +14,9 @@ from src.bot.live_guardian import (
     build_holdings_brief_markdown,
     compute_account_cash_summary,
     estimate_intraday_volume_projection,
+    evaluate_and_update_daily_lock,
     get_account_total_yuan,
+    get_default_stop_loss_pct,
 )
 from src.collectors.auction_quote import fetch_auction_batch
 from src.collectors.em_announcements import fetch_stock_announcements
@@ -2408,7 +2410,13 @@ def manage_portfolio_and_watchlist_context(
             )
             c_notes = _cleanup_closed_position_side_effects(c)
             c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
-            return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）{c_str}。{_format_cash_snapshot_line()}"
+            lock_now, lock_reason = evaluate_and_update_daily_lock(ops=ops, today=today)
+            lock_banner = (
+                f"\n- 🔒 **当日亏损封盘锁已触发（今日只卖不买）**：{lock_reason}。今日系统已硬屏蔽一切新开仓/选股买入，明日自动解锁。"
+                if lock_now
+                else ""
+            )
+            return f"✅ 已全部平仓：`{c} {nm}` {sell_sh}股 @ `{price:.2f}`（成本 `{entry_px:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**）{c_str}。{_format_cash_snapshot_line()}{lock_banner}"
         rem_sh = cur_sh - sell_sh
         _sync_realized_pnl_to_capital(
             str(row.get("account_type") or ""), str(row.get("track") or ""), sell_sh, entry_px, float(price)
@@ -2470,10 +2478,16 @@ def manage_portfolio_and_watchlist_context(
             if active_alerts_list
             else ""
         )
+        lock_now_p, lock_reason_p = evaluate_and_update_daily_lock(ops=ops, today=today)
+        lock_banner_p = (
+            f"\n- 🔒 **当日亏损封盘锁已触发（今日只卖不买）**：{lock_reason_p}。今日系统已硬屏蔽一切新开仓/选股买入，明日自动解锁。"
+            if lock_now_p
+            else ""
+        )
         return (
             f"✅ 已记录部分减仓：`{c} {nm}` 卖出 **`{sell_sh}` 股** @ `{price:.2f}`（原成本 `{entry_px:.2f}`｜该笔盈亏 **`{pnl_pct:+.2f}%`**）。\n"
             f"- 剩余持仓：`{rem_sh}` 股（估算仓位 `{new_pct*100:.1f}%`）｜**双口径成本参考**：原买入价 `{entry_px:.2f}` 元 / 理论摊薄成本(含已实现盈亏) **`{diluted_cost:.3f}` 元**（若券商显示摊薄成本有差异，可用 `update_position` 同步券商口径，修改旧提醒请用 `update_price_alert` 原子更新）。"
-            f"{al_sync_note}{al_list_note}{_format_cash_snapshot_line()}"
+            f"{al_sync_note}{al_list_note}{_format_cash_snapshot_line()}{lock_banner_p}"
         )
 
     if act == "add_watchlist":
@@ -2512,8 +2526,31 @@ def manage_portfolio_and_watchlist_context(
             """,
             (c, nm, tr, acc, cur_reg, today, float(price), int(shares), norm_pct, norm_note, now_s),
         )
+        # Gate #3: Auto-create default hard stop-loss price_alert for newly opened live positions if none exists
+        auto_sl_note = ""
+        if acc != "SIM_SHORT":
+            try:
+                existing_sl = ops.query_df(
+                    "SELECT alert_id, trigger_px FROM price_alerts WHERE code = ? AND status = 'ACTIVE' AND direction = 'LTE' AND alert_type = 'STOP_LOSS' LIMIT 1",
+                    (c,),
+                )
+                if existing_sl.empty:
+                    sl_pct = get_default_stop_loss_pct(tr)
+                    sl_px = round(float(price) * (1.0 + sl_pct / 100.0), 2)
+                    if sl_px > 0:
+                        sl_aid = ops.add_price_alert(
+                            code=c,
+                            trigger_px=sl_px,
+                            direction="LTE",
+                            alert_type="STOP_LOSS",
+                            action_text=f"默认硬止损({sl_pct:.0f}%·{tr})：跌破果断离场，严禁下跌补仓",
+                            name=nm,
+                        )
+                        auto_sl_note = f"\n- 🛡️ **买前止损已自动落锁**：已自动开通硬止损提醒 `#{sl_aid}`（≤ **`{sl_px:.2f}` 元** / `{sl_pct:.0f}%`，可用 `update_price_alert` 按实际支撑位微调）。"
+            except Exception as exc:
+                log.warning("Auto stop-loss alert creation skipped for %s: %s", c, exc)
         note_str = f"｜备注：{norm_note}" if norm_note else ""
-        return f"✅ 已记录开仓：`{c} {nm}`｜账户 `{acc}`｜轨道 `{tr}`｜情绪 `{cur_reg}`｜成本 `{price:.2f}` 元｜股数 `{int(shares)}`｜仓位 `{norm_pct*100:.0f}%`｜⚠️T+1今日不可卖{note_str}。{_format_cash_snapshot_line()}"
+        return f"✅ 已记录开仓：`{c} {nm}`｜账户 `{acc}`｜轨道 `{tr}`｜情绪 `{cur_reg}`｜成本 `{price:.2f}` 元｜股数 `{int(shares)}`｜仓位 `{norm_pct*100:.0f}%`｜⚠️T+1今日不可卖{note_str}。{auto_sl_note}{_format_cash_snapshot_line()}"
 
     if act == "update_position":
         open_pos = ops.query_df(
@@ -2679,10 +2716,16 @@ def manage_portfolio_and_watchlist_context(
         )
         c_notes = _cleanup_closed_position_side_effects(c)
         c_str = ("｜" + "；".join(c_notes)) if c_notes else ""
+        lock_now, lock_reason = evaluate_and_update_daily_lock(ops=ops, today=today)
+        lock_banner = (
+            f"\n- 🔒 **当日亏损封盘锁已触发（今日只卖不买）**：{lock_reason}。今日系统已硬屏蔽一切新开仓/选股买入，明日自动解锁。"
+            if lock_now
+            else ""
+        )
         extra = ""
         if pnl_pct <= -3.0:
             extra = "\n📝 **复盘提醒**：本笔亏损达到 `-3%` 以上，建议直接回一句 `记住教训：...`（追高违纪 / 龙头核按钮拖累 / 炸板未走），自动沉淀进你的错题本！"
-        return f"✅ 已记录平仓：`{c} {nm}`｜成本 `{entry_px:.2f}` → 卖出 `{price:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**（原因：{note or '手动平仓'}）{c_str}。{_format_cash_snapshot_line()}{extra}"
+        return f"✅ 已记录平仓：`{c} {nm}`｜成本 `{entry_px:.2f}` → 卖出 `{price:.2f}`｜盈亏 **`{pnl_pct:+.2f}%`**（原因：{note or '手动平仓'}）{c_str}。{_format_cash_snapshot_line()}{lock_banner}{extra}"
 
     return f"不支持的 portfolio action: `{act}`。"
 

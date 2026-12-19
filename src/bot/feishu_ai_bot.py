@@ -22,7 +22,14 @@ from lark_oapi.api.im.v1 import (
     ReplyMessageRequestBody,
 )
 
-from src.bot.live_guardian import JOB_EXEC_LOCK, build_holdings_brief_markdown, start_intraday_guardian
+from src.bot.live_guardian import (
+    JOB_EXEC_LOCK,
+    build_holdings_brief_markdown,
+    get_account_total_yuan,
+    is_daily_sell_only_locked,
+    start_intraday_guardian,
+)
+from src.collectors.auction_quote import fetch_auction_batch
 from src.bot.memory_manager import (
     build_memory_prompt_block,
     format_memories_for_user,
@@ -131,6 +138,17 @@ _BUY_DECISION_RE = re.compile(
     r"(?:能|可以|适合|值得|要|敢|帮我|想).{0,6}(?:买|进|入|上车|接|追|补|加|抢|赌|抄|潜伏)"
     r"|买不买|入不入|追不追|补仓|补一手|补1手|摊平|做T|低吸|反抽|抄底|建仓|加仓|上车|入手|介入"
     r"|抢跑|赌二波|买一手|买1手|轻仓入|扫.{0,6}票|选股|(?:找|挑).{0,6}股|长线底仓|排.{0,2}雷"
+)
+_ADD_ON_RE = re.compile(
+    r"补仓|补一手|补1手|补\d+股|加仓|加一手|加1手|摊平|拉低成本|再买|多买|做T买|低吸补|抄底补"
+)
+_BOOKKEEPING_OR_SELL_RE = re.compile(
+    r"帮我记|记录开仓|登记|已买|刚买|我买了|已加仓|已补仓|更新持仓|修改持仓|同步持仓|平仓|减仓|清仓|卖了|割了|止损了"
+    r"|卖不卖|要不要卖|怎么卖|能卖吗|清不清|跑不跑|挂跌停|开板怎么|怎么逃|怎么跑|怎么止损"
+)
+_IC_L2_NATURAL_RE = re.compile(
+    r"^(?:请)?(?:帮我|给我)?(?:用)?(?:AI)?(?:投委会|五位?专家|5位?专家|深度调研|深度研判|全面调研)(?:一下|下|看下|看看|分析|调研|研判)?\s*(.+?)$",
+    re.IGNORECASE,
 )
 _PORTFOLIO_PREFETCH_RE = re.compile(
     r"持仓|仓位|可用资金|可用现金|还剩多少钱|补仓|补一手|补1手|加仓|减仓|清仓|做T|摊平|止损|止盈|我的票|手里的|预算|额度"
@@ -279,6 +297,155 @@ def _is_private_memory_allowed(sender_open_id: str | None) -> bool:
 
 def _strip_footer(text: str) -> str:
     return _FOOTER_RE.sub("", text or "").strip()
+
+
+def _parse_direct_ic_l2_request(q: str) -> tuple[str, str] | None:
+    """Parse `/ic <code> [SHORT|MID|LONG]` or plain-Chinese deep IC triggers into (code, horizon)."""
+    s = re.sub(r"@_user_\d+", "", q or "").strip()
+    if not s:
+        return None
+    h_map = {"SHORT": "SHORT_5D", "MID": "MID_20D", "LONG": "LONG_60D"}
+    m_cmd = re.match(r"^/ic\s+([0-9]{6})(?:\s+(SHORT|MID|LONG))?$", s, re.IGNORECASE)
+    if m_cmd:
+        return m_cmd.group(1), h_map.get((m_cmd.group(2) or "MID").upper(), "MID_20D")
+    # Avoid colliding with list/get commands
+    if any(k in s for k in ("列表", "清单", "已有", "历史", "哪些", "哪几只", "怎么触发", "怎么用")):
+        return None
+    m_nat = _IC_L2_NATURAL_RE.match(s)
+    if m_nat:
+        tail = m_nat.group(1).strip()
+        horizon = "SHORT_5D" if "短线" in s else ("LONG_60D" if "长线" in s else "MID_20D")
+        c_code, is_inv = resolve_stock_code_from_text(tail)
+        if c_code and not is_inv:
+            return c_code, horizon
+    return None
+
+
+def _check_anti_tilt_hard_gates(
+    q: str,
+    mentioned_codes: list[str],
+    ops: OpsDB,
+    now: datetime | None = None,
+) -> tuple[str, str] | None:
+    """Deterministic <50ms behavioral circuit breakers (runs BEFORE LLM, zero negotiation):
+    Gate 1: Hard block averaging-down on losing or >=30% concentrated short/mid positions (12/15 guard);
+            LONG_CORE exception requires >=14 calendar days (~10 trading days) since entry AND pos_pct < 40%.
+    Gate 2: Daily sell-only lock when daily realized drawdown >=2.0% or >=2 consecutive losses.
+    """
+    if not q or _BOOKKEEPING_OR_SELL_RE.search(q):
+        return None
+
+    now_dt = now or datetime.now()
+    today = now_dt.strftime("%Y-%m-%d")
+
+    # Gate 2: Daily sell-only circuit breaker blocks ALL buy / screening intents for today
+    locked, lock_reason = is_daily_sell_only_locked(ops=ops, today=today)
+    if locked and _BUY_DECISION_RE.search(q):
+        md = (
+            f"- **裁决**：**🔒 今日已锁仓（只卖不买 · 代码硬拦截）**\n"
+            f"- **触发原因**：{lock_reason}\n"
+            f"- **硬纪律执行**：系统已强制冻结当日一切新开仓、补仓与选股买入请求，避免亏损日情绪上头连续放大回撤。\n"
+            f"- **今日允许操作**：仅允许查询持仓、执行止损/止盈卖出、复盘或设置风控提醒；明日自动解锁。"
+        )
+        return "🔒 当日亏损封盘锁 · 今日只卖不买", md
+
+    # Gate 1: Anti-averaging-down / over-concentration hard block on existing OPEN positions
+    is_add_on_intent = bool(_ADD_ON_RE.search(q))
+    is_buy_intent = bool(_BUY_DECISION_RE.search(q))
+    if not (is_add_on_intent or is_buy_intent):
+        return None
+
+    try:
+        open_df = ops.query_df(
+            "SELECT code, name, track, account_type, entry_date, entry_price, shares, pos_pct FROM positions WHERE status = 'OPEN'"
+        )
+    except Exception:
+        return None
+    if open_df is None or open_df.empty:
+        return None
+
+    live_open = open_df[open_df["account_type"].astype(str).str.upper() != "SIM_SHORT"]
+    if live_open.empty:
+        return None
+
+    matched_rows = []
+    for _, row in live_open.iterrows():
+        c = str(row["code"] or "")
+        nm = str(row["name"] or "")
+        if (c and c in mentioned_codes) or (c and c in q) or (nm and nm in q):
+            matched_rows.append(row)
+    # If user explicitly asks "补仓/加仓/摊平" without naming a code and holds exactly 1 live position, target it!
+    if not matched_rows and is_add_on_intent and len(live_open) == 1:
+        matched_rows = [live_open.iloc[0]]
+
+    if not matched_rows:
+        return None
+
+    # Fetch live quotes once for matched holdings (fast Tencent batch; falls back to entry_price if offline)
+    m_codes = [str(r["code"]) for r in matched_rows]
+    qmap: dict[str, dict[str, Any]] = {}
+    try:
+        qdf = fetch_auction_batch(m_codes)
+        if qdf is not None and not qdf.empty and "code" in qdf.columns:
+            qmap = qdf.set_index("code").to_dict("index")
+    except Exception:
+        qmap = {}
+
+    total_yuan = get_account_total_yuan(ops)
+    for row in matched_rows:
+        c = str(row["code"])
+        nm = str(row["name"] or c)
+        track = str(row.get("track") or "").upper()
+        acc = str(row.get("account_type") or track).upper()
+        entry_px = float(row.get("entry_price") or 0.0)
+        shares = int(row.get("shares") or 0)
+        entry_dt = str(row.get("entry_date") or "")[:10]
+        if shares > 0 and entry_px > 0 and total_yuan > 0:
+            pos_pct = (shares * entry_px) / total_yuan
+        else:
+            pos_pct = float(row.get("pos_pct") or 0.0)
+
+        lq = qmap.get(c) or {}
+        last_px = float(lq.get("last_px") or lq.get("open_px") or 0.0)
+        pnl_pct = ((last_px / entry_px) - 1.0) * 100.0 if (last_px > 0 and entry_px > 0) else None
+
+        is_long_core = (track == "LONG_CORE") or (acc == "LONG_CORE")
+        if is_long_core:
+            days_held = 0
+            if entry_dt:
+                try:
+                    days_held = (now_dt.date() - datetime.strptime(entry_dt, "%Y-%m-%d").date()).days
+                except Exception:
+                    days_held = 0
+            violations: list[str] = []
+            if pos_pct >= 0.40:
+                violations.append(f"长线单票仓位已达 `{pos_pct*100:.1f}%`（触及 `40%` 硬上限）")
+            if days_held < 14:
+                violations.append(f"距建仓日 `{entry_dt}` 仅 `{days_held}` 天（未满 10 个交易日/14 自然日冷却期）")
+            if violations:
+                pnl_s = f"`{pnl_pct:+.2f}%`（现价 `{last_px:.2f}` vs 成本 `{entry_px:.2f}`）" if pnl_pct is not None else f"成本 `{entry_px:.2f}`"
+                md = (
+                    f"- **裁决**：**❌ 严禁加仓/补仓（防上头代码硬拦截）**\n"
+                    f"- **持仓事实**：`{c}` {nm}（`LONG_CORE`｜`{shares}` 股｜仓位 `{pos_pct*100:.1f}%`｜当前浮盈 {pnl_s}）\n"
+                    f"- **触发红线**：{'；'.join(violations)}\n"
+                    f"- **硬纪律**：长线底仓仅允许间隔 ≥10 交易日且单票 <40% 时分批加仓；当前直接驳回，不提供任何妥协补仓价位。"
+                )
+                return f"🛑 防上头硬拦截 · 禁止加仓 {c} {nm}", md
+        else:
+            violations = []
+            if pnl_pct is not None and pnl_pct < 0.0:
+                violations.append(f"当前处于浮亏状态（`{pnl_pct:+.2f}%`，现价 `{last_px:.2f}` < 成本 `{entry_px:.2f}`）")
+            if pos_pct >= 0.30:
+                violations.append(f"单票仓位已达 `{pos_pct*100:.1f}%`（≥ `30%` 单票集中度红线）")
+            if violations:
+                md = (
+                    f"- **裁决**：**❌ 严禁补仓/摊平（防上头代码硬拦截）**\n"
+                    f"- **持仓事实**：`{c}` {nm}（`{track}`｜`{shares}` 股｜成本 `{entry_px:.2f}`｜仓位 `{pos_pct*100:.1f}%`）\n"
+                    f"- **触发红线**：{'；'.join(violations)}\n"
+                    f"- **12/15 血泪铁律**：短中线浮亏严禁补仓摊低成本、单票 ≥30% 严禁继续加码！亏损单只有「按防守/止损纪律处理」一条路，系统不给任何补仓或做T买点。"
+                )
+                return f"🛑 防上头硬拦截 · 禁止补仓 {c} {nm}", md
+    return None
 
 
 def _choose_card_title(called_tools: list[str], user_query: str) -> str:
@@ -618,12 +785,13 @@ def call_agent_with_tools(
 
                     has_write = any(tn == "manage_portfolio_and_watchlist" for _, tn, _ in parsed_calls)
                     if len(parsed_calls) > 1 and not has_write:
-                        # Parallel execution cuts multi-tool latency by 40-60%!
+                        # Parallel execution cuts multi-tool latency by 40-60%; allow 120s for IC debate tool!
                         futs = [_TOOL_POOL.submit(execute_tool_call, tn, ta) for _, tn, ta in parsed_calls]
                         results = []
                         for fut, (_, tn, _) in zip(futs, parsed_calls):
                             try:
-                                results.append(fut.result(timeout=18))
+                                t_timeout = 120 if tn == "run_ic_committee" else 18
+                                results.append(fut.result(timeout=t_timeout))
                             except Exception as exc:
                                 results.append(f"工具 `{tn}` 超时或异常：{exc}")
                     else:
@@ -943,13 +1111,11 @@ def route_and_answer(
         )
         return f"⚡ AI 投委会 L1 预审 · {res['code']} {res['name']}", md
 
-    m_ic = re.match(r"^/ic\s+([0-9]{6})(?:\s+(SHORT|MID|LONG))?$", q, re.IGNORECASE)
-    if m_ic:
+    direct_ic_l2 = _parse_direct_ic_l2_request(q)
+    if direct_ic_l2:
         from src.ic.debate_engine import format_ic_feishu_card, run_ic_debate
 
-        ic_code = m_ic.group(1)
-        h_map = {"SHORT": "SHORT_5D", "MID": "MID_20D", "LONG": "LONG_60D"}
-        ic_h = h_map.get((m_ic.group(2) or "MID").upper(), "MID_20D")
+        ic_code, ic_h = direct_ic_l2
         res = run_ic_debate(ic_code, horizon=ic_h, mode=f"L2_{ic_h.split('_')[0]}", ops=ops)
         ic_title, _, ic_md = format_ic_feishu_card(res)
         return ic_title, ic_md
@@ -1010,6 +1176,12 @@ def route_and_answer(
                 f"- **下一步**：如需在**沪深主板（60/00）**找同题材可买替代票，直接回复 `帮我在主板找同题材可买替代票`。"
             )
             return f"🚫 账户权限硬拦截 · {c0}", intercept_md
+
+    # --- Hard Behavioral Anti-Tilt Gates (<50ms, zero LLM negotiation: no averaging-down & daily sell-only lock!) ---
+    if is_owner:
+        anti_tilt_hit = _check_anti_tilt_hard_gates(q, mentioned_codes, ops=ops)
+        if anti_tilt_hit is not None:
+            return anti_tilt_hit
 
     # --- Anti-Naked-Answer Mandatory Pre-Fetch Guard (eliminates zero-tool hallucination on holdings/cash/buy turns!) ---
     prefetched_chunks: list[str] = []
@@ -1257,7 +1429,10 @@ class FeishuAIBotRunner:
             "AI战绩", "预测战绩", "预测校准", "/predictions",
             "持仓简报", "持仓操作", "我的持仓操作", "/holdings",
             "整理记忆", "清洗记忆", "/consolidate",
+            "/ic_list", "/ic列表", "投委会报告", "投委会列表", "调研报告列表", "已调研股票",
         ):
+            return True
+        if re.match(r"^(?:/ic_get|/ic\s*查)\s+[0-9]{6}$", q, re.IGNORECASE):
             return True
         if _FAST_AUCTION_RE.match(q):
             return True
@@ -1399,8 +1574,18 @@ class FeishuAIBotRunner:
     ) -> None:
         placeholder_id: str | None = None
         try:
-            # Instant 200ms placeholder card so users never feel a 15-30s silent freeze!
-            if image_refs or not self._is_instant_local_command(text):
+            # Instant 200ms placeholder card so users never feel a silent freeze!
+            # Special async-style placeholder for L2 IC debate (~45-60s) so it never blocks or times out in 18s tool pool.
+            ic_l2_req = _parse_direct_ic_l2_request(text)
+            if ic_l2_req:
+                ic_c, ic_h = ic_l2_req
+                placeholder_id = self._reply_card(
+                    message_id,
+                    f"⏳ AI 投委会 L2 五专家正在深度博弈 · {ic_c}",
+                    f"已启动五位固定专家（老陈/阿K/林博士/周总/苏总监）针对 **`{ic_c}`**（周期 `{ic_h}`）的两轮多空对抗与 Stage 0 全源体检，预计 **40–65 秒** 内原地刷新终审裁决与独立 HTML 研报路径...",
+                    header_color="wathet",
+                )
+            elif image_refs or not self._is_instant_local_command(text):
                 ph_title = "🖼️ 正在识别截图并核验实时行情..." if image_refs else "⏳ 正在调取数仓与实时行情..."
                 ph_body = (
                     "AI 投研助理正在下载并识别你的截图，同时并行调取本地数仓与实时盘口交叉核验，预计 **5–18 秒** 内原地刷新..."

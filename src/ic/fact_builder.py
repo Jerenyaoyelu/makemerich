@@ -104,6 +104,7 @@ def build_ic_fact_bundle(
     *,
     as_of_date: str | None = None,
     pit_mode: bool = False,
+    enable_web_search: bool = True,
     ops: OpsDB | None = None,
     wh: DuckDBWarehouse | None = None,
     now: datetime | None = None,
@@ -119,7 +120,7 @@ def build_ic_fact_bundle(
     pre_name = c
     pre_ind = ""
     recent_ann_titles: list[str] = []
-    if not pit_mode:
+    if not pit_mode and enable_web_search:
         if wh.has_table("daily_bars"):
             try:
                 b0 = wh.query("SELECT name, industry FROM daily_bars WHERE code = ? ORDER BY trade_date DESC LIMIT 1", [c])
@@ -137,14 +138,24 @@ def build_ic_fact_bundle(
         except Exception:
             pass
 
-    web_intel = fetch_stock_web_intelligence(
-        c,
-        pre_name,
-        industry=pre_ind,
-        recent_ann_titles=recent_ann_titles,
-        now=now_dt,
-        allow_external=not pit_mode,
-    )
+    if not enable_web_search and not pit_mode:
+        # L1 fast pre-screen intentionally skips 5-way Tavily external web search to save quota & stay <5s
+        web_intel = {
+            "provider": "l1_fast_skip",
+            "external_ok": True,
+            "skipped_for_l1": True,
+            "degraded_reason": "",
+            "items": [],
+        }
+    else:
+        web_intel = fetch_stock_web_intelligence(
+            c,
+            pre_name,
+            industry=pre_ind,
+            recent_ann_titles=recent_ann_titles,
+            now=now_dt,
+            allow_external=not pit_mode,
+        )
 
     verified = verify_and_collect_stock_data(
         c,

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any
 import uuid
 
@@ -14,6 +15,19 @@ import pandas as pd
 from src.infra.config import get_ops_db_path, get_parquet_dir
 
 _INITIALIZED_DBS: set[str] = set()
+_PARQUET_LOCKS_GUARD = threading.Lock()
+_PARQUET_TABLE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_parquet_table_lock(table: str) -> threading.Lock:
+    """Return a per-table re-usable thread lock to serialize Parquet read-concat-replace writes."""
+    key = str(table or "").strip().lower()
+    with _PARQUET_LOCKS_GUARD:
+        lk = _PARQUET_TABLE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _PARQUET_TABLE_LOCKS[key] = lk
+        return lk
 
 
 def write_parquet_atomic(df: pd.DataFrame, target_path: Path) -> Path:
@@ -48,21 +62,22 @@ def write_partitioned_by_year(
     work = df.copy()
     work["_yr"] = work[date_col].astype(str).str[:4]
     written: list[Path] = []
-    for yr, grp in work.groupby("_yr"):
-        part = grp.drop(columns=["_yr"])
-        target = out_dir / f"year={yr}.parquet"
-        if target.exists():
-            existing = pd.read_parquet(target)
-            part = pd.concat([existing, part], ignore_index=True)
-            if dedup_keys:
-                part = part.drop_duplicates(subset=dedup_keys, keep="last")
-        if date_col in part.columns:
-            sort_cols = [c for c in ([date_col] + (dedup_keys or [])) if c in part.columns]
-            # deduplicate sort_cols preserving order
-            sort_cols = list(dict.fromkeys(sort_cols))
-            part = part.sort_values(sort_cols).reset_index(drop=True)
-        write_parquet_atomic(part, target)
-        written.append(target)
+    with _get_parquet_table_lock(table):
+        for yr, grp in work.groupby("_yr"):
+            part = grp.drop(columns=["_yr"])
+            target = out_dir / f"year={yr}.parquet"
+            if target.exists():
+                existing = pd.read_parquet(target)
+                part = pd.concat([existing, part], ignore_index=True)
+                if dedup_keys:
+                    part = part.drop_duplicates(subset=dedup_keys, keep="last")
+            if date_col in part.columns:
+                sort_cols = [c for c in ([date_col] + (dedup_keys or [])) if c in part.columns]
+                # deduplicate sort_cols preserving order
+                sort_cols = list(dict.fromkeys(sort_cols))
+                part = part.sort_values(sort_cols).reset_index(drop=True)
+            write_parquet_atomic(part, target)
+            written.append(target)
     return written
 
 

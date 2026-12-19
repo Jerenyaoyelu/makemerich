@@ -108,10 +108,11 @@ _require_password_if_configured()
 _render_sidebar_model_switcher()
 
 pages = [
-    st.Page("pages/1_今日作战卡.py", title="今日作战卡 (盘后15分)", icon="🎯", default=True),
-    st.Page("pages/2_竞价确认台_0925.py", title="09:25 竞价确认台", icon="⚡"),
-    st.Page("pages/3_持仓与退出纪律.py", title="持仓与60笔模拟盘", icon="🛡️"),
+    st.Page("pages/3_持仓与退出纪律.py", title="持仓与复盘看板", icon="🛡️", default=True),
+    st.Page("pages/6_AI投委会深度研判.py", title="AI 投委会研报与进化", icon="⚖️"),
     st.Page("pages/4_七年回测与复盘.py", title="7年回测与准入审计", icon="📊"),
+    st.Page("pages/1_今日作战卡.py", title="今日作战卡 (盘后)", icon="🎯"),
+    st.Page("pages/2_竞价确认台_0925.py", title="09:25 竞价确认台", icon="⚡"),
     st.Page("pages/5_AI记忆与自选运维.py", title="AI记忆·自选·运维台", icon="🧠"),
 ]
 
