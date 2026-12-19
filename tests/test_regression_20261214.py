@@ -548,12 +548,9 @@ def test_scheduler_retires_negative_expectancy_radars_and_retries_preclose_on_fa
             assert "intraday_radar_1005" not in run_scheduler_tick(now=datetime(2026, 12, 15, 10, 6, 0), ops=db)
             assert "holdings_midday" not in run_scheduler_tick(now=datetime(2026, 12, 15, 11, 32, 0), ops=db)
 
-        def _boom(*args, **kwargs):
-            raise RuntimeError("transient network error")
-
         with patch("src.bot.live_guardian.is_today_a_share_trading_day", return_value=True), patch(
-            "src.bot.live_guardian.send_holdings_brief_card", side_effect=_boom
-        ):
+            "src.bot.live_guardian.build_holdings_brief_markdown", return_value=("⏰ 14:45 尾盘持仓生死签", "orange", "test")
+        ), patch("src.bot.live_guardian.send_feishu_card", return_value=False):
             ran_fail = run_scheduler_tick(now=datetime(2026, 12, 15, 14, 46, 0), ops=db)
         assert slot not in ran_fail
         assert ("2026-12-15", slot) not in lg._RAN_SLOTS
@@ -562,11 +559,11 @@ def test_scheduler_retires_negative_expectancy_radars_and_retries_preclose_on_fa
         # Simulate 120s backoff elapsed so retry fires cleanly
         lg._SLOT_LAST_FAIL_TS[("2026-12-15", slot)] = 0.0
         with patch("src.bot.live_guardian.is_today_a_share_trading_day", return_value=True), patch(
-            "src.bot.live_guardian.send_holdings_brief_card", return_value=True
-        ) as mock_brief:
+            "src.bot.live_guardian.build_holdings_brief_markdown", return_value=("⏰ 14:45 尾盘持仓生死签", "orange", "test")
+        ), patch("src.bot.live_guardian.send_feishu_card", return_value=True) as mock_send:
             ran = run_scheduler_tick(now=datetime(2026, 12, 15, 14, 49, 0), ops=db)
         assert slot in ran
-        assert mock_brief.call_args.args[0] == "PRE_CLOSE"
+        assert "14:45" in mock_send.call_args.args[0]
     finally:
         lg._RAN_SLOTS.discard(("2026-12-15", slot))
         lg._SLOT_FAIL_COUNTS.pop(("2026-12-15", slot), None)

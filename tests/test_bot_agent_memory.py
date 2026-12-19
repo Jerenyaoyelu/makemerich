@@ -581,12 +581,12 @@ def test_cyq_chip_distribution_and_track5_exit_and_buy_critic_trigger():
 
     adv_hold = evaluate_live_position_exit(
         {"code": "000598", "track": "TRACK5_QUIET_TREND", "entry_price": 7.38, "entry_date": "2026-12-02"},
-        {"close_raw": 7.20, "is_limit_up": 0, "is_limit_down": 0},
+        {"close_raw": 6.75, "is_limit_up": 0, "is_limit_down": 0},  # -8.5% still holds under 7-year -10% wide stop!
     )
     assert adv_hold.action == "HOLD_QUIET_TREND"
     adv_stop = evaluate_live_position_exit(
         {"code": "000598", "track": "TRACK5_QUIET_TREND", "entry_price": 7.38, "entry_date": "2026-12-02"},
-        {"close_raw": 6.70, "is_limit_up": 0, "is_limit_down": 0},
+        {"close_raw": 6.60, "is_limit_up": 0, "is_limit_down": 0},  # -10.57% triggers -10% hard stop!
     )
     assert adv_stop.action == "SELL_STOP_LOSS"
 

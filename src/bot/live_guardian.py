@@ -1159,6 +1159,26 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 )
             continue
 
+        if track == "TRACK5_QUIET_TREND":
+            # 7-year ablation proved tight -4%/-7% stops destroy Track-5 edge; enforce wide -10% stop & +15% harvest!
+            if pnl_pct <= -10.0:
+                _emit(
+                    c,
+                    "T5_HARD_STOP_10",
+                    f"🚨 轨五低波趋势触发 -10% 硬止损 · {c} {nm}",
+                    f"现价 **`{last_px:.2f}`**（相对成本 `{entry_px:.2f}` 浮盈 **`{pnl_pct:+.1f}%`**），已触及轨五 -10% 宽止损红线，请果断离场！",
+                    color="red",
+                )
+            elif pnl_pct >= 15.0:
+                _emit(
+                    c,
+                    "T5_HARVEST_15",
+                    f"🎯 轨五低波趋势达到 +15% 兑现区 · {c} {nm}",
+                    f"现价 **`{last_px:.2f}`**（今日 `{chg_pct:+.2f}%`｜浮盈 **`{pnl_pct:+.1f}%`**），可分批兑现或沿 MA20 移动止盈。",
+                    color="green",
+                )
+            continue
+
         # Intraday abnormal independent crash detector (suspected undisclosed black-swan / insider leak!)
         # Triggers when holding drops <= -6.0% with projected volume ratio >= 1.8x AND lags its Shenwan industry by >= 5.0pt
         if chg_pct <= -6.0:
@@ -1270,7 +1290,7 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                 color="orange",
             )
 
-    # 3. Monitor watchlist target dip-buy prices & Track-4 buy alerts (suppressed during daily sell-only lock!)
+    # 3. Monitor watchlist target dip-buy prices (suppressed during daily sell-only lock; Track-4 active intraday buy push retired as 0-weight gauge)
     locked_today, _ = is_daily_sell_only_locked(ops=ops, today=today)
     if not locked_today:
         for _, w in wl_targets.iterrows():
@@ -1293,43 +1313,6 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
                     f"备注：{w.get('note') or '分批观察建仓'}（下单前请核对实时分时与大盘情绪，长线切忌一次性满仓）。",
                     color="green",
                 )
-
-        # 4. Dynamic Track-4 (Monster Stock Second-Wave) intraday MA5 & breakout scan (auto-updates daily MA5!)
-        try:
-            from src.strategy.second_wave import evaluate_second_wave_pool
-
-            sw_items = evaluate_second_wave_pool(
-                ops=ops,
-                include_live_quotes=True,
-                auto_discover=True,
-                now=now,
-            )
-            for sw in sw_items:
-                c = sw["code"]
-                nm = sw["name"]
-                if sw["stage_code"] == "BUY_SIGNAL":
-                    _emit(
-                        c,
-                        "TRACK4_BUY_SIGNAL",
-                        f"🚀 轨四妖股二波买点触发 · {c} {nm}",
-                        f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
-                        f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上动态 MA5 **`{sw['ma5']:.2f}`** 并放量突破前日高 **`{sw['prev_high']:.2f}`**！\n"
-                        f"- **量能**：折算全天 `{sw['cur_amt_yi']:.2f}亿`（峰量 `{sw['peak_amt_yi']:.2f}亿`）\n"
-                        f"- **纪律**：二波赔率约首波 30~50%（2~3板），单票轻仓、止损放启动K线最低点，不占轨一上限。",
-                        color="green",
-                    )
-                elif sw["stage_code"] == "READY_WATCH":
-                    _emit(
-                        c,
-                        "TRACK4_READY_MA5",
-                        f"👀 轨四妖股二波一级预警（缩量站上动态MA5）· {c} {nm}",
-                        f"**状态**：{sw['stage_label']}（`T+{sw['t_plus_n']}`）\n"
-                        f"- **现价**：**`{sw['cur_px']:.2f}`**（今日 `{sw['chg_pct']:+.2f}%`）已站上今日动态 MA5 **`{sw['ma5']:.2f}`**，折算量 `{sw['cur_amt_yi']:.2f}亿`（占峰量 **`{sw['shrink_pct']:.0f}%`**）。\n"
-                        f"- **注意**：站上动态 MA5 ≠ 立即买入，需盯紧是否**放量突破前日高 `{sw['prev_high']:.2f}`** 确认启动！",
-                        color="orange",
-                    )
-        except Exception as exc:
-            log.warning("Track-4 dynamic guardian scan skipped: %s", exc)
 
     return triggered
 
@@ -1520,15 +1503,29 @@ def run_scheduler_tick(now: datetime | None = None, ops: OpsDB | None = None) ->
 
         _once("auction_0925", _do_auc, use_job_lock=True)
 
-    if "09:26:15" <= hhmmss <= "09:34:00":
-        _once("holdings_open", lambda: send_morning_combined_card(ops=ops, now=now))
+    def _send_morning_strict() -> None:
+        if not send_morning_combined_card(ops=ops, now=now):
+            raise RuntimeError("morning combined card send returned False")
+
+    def _send_preclose_strict() -> None:
+        built = build_holdings_brief_markdown("PRE_CLOSE", ops=ops, now=now)
+        if not built:
+            # Intentional silence when flat or all positions are T+1 locked today
+            return
+        title_p, color_p, md_p = built
+        if not send_feishu_card(title_p, md_p, header_color=color_p):
+            raise RuntimeError("preclose 14:45 decision card send returned False")
+
+    # Wait for auction_0925 to complete cleanly (or fallback after 09:28:40) so a retrying auction never gets swallowed!
+    if "09:26:15" <= hhmmss <= "09:34:00" and (_job_already_ran_today(ops, "auction_0925", today) or hhmmss >= "09:28:40"):
+        _once("holdings_open", _send_morning_strict)
 
     # NOTE (P0 Red-Team Audit):
     # - 09:40 & 10:05 intraday breakout radars RETIRED (7-year 4,423-trade backtest proved negative expectancy -0.83%, lose 6 of 10).
     # - 11:31 midday routine card SILENCED (30s/90s intraday guardian already fires immediately on real risk/alerts).
     # - 14:45 pre-close 3-line decision card KEPT (silent when flat/all T+1 locked; mandatory whenever today-sellable positions exist).
     if "14:45:00" <= hhmmss <= "14:52:00":
-        _once("holdings_preclose", lambda: send_holdings_brief_card("PRE_CLOSE", ops=ops, now=now))
+        _once("holdings_preclose", _send_preclose_strict)
 
     if "15:35:00" <= hhmmss <= "16:15:00" and not _job_already_ran_today(ops, "post_close", today):
         from src.jobs.job_post_close import run_post_close

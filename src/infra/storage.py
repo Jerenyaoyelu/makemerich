@@ -35,7 +35,8 @@ def write_parquet_atomic(df: pd.DataFrame, target_path: Path) -> Path:
     if df is None or len(df.columns) == 0:
         raise ValueError(f"Refusing to write schema-less empty DataFrame to {target_path}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_name(f"{target_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.parquet")
+    # Suffix MUST NOT end with .parquet so DuckDB read_parquet('*.parquet') never globs an in-flight temp file!
+    tmp_path = target_path.with_name(f"{target_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.parquet.tmp")
     try:
         df.to_parquet(tmp_path, index=False, compression="snappy")
         os.replace(tmp_path, target_path)

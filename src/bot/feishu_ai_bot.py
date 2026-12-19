@@ -140,11 +140,12 @@ _RECENT_IMG_MAX_KEYS = 200
 _IMAGE_REF_RE = re.compile(r"截屏|截图|这张图|那张图|刚发的图|看图|图上|图中|上图|图片|图里|图发给你")
 _BUY_DECISION_RE = re.compile(
     r"(?:能|可以|适合|值得|要|敢|帮我|想).{0,6}(?:买|进|入|上车|接|追|补|加|抢|赌|抄|潜伏)"
-    r"|买不买|入不入|追不追|补仓|补一手|补1手|摊平|做T|低吸|反抽|抄底|建仓|加仓|上车|入手|介入"
-    r"|抢跑|赌二波|买一手|买1手|轻仓入|扫.{0,6}票|选股|(?:找|挑).{0,6}股|长线底仓|排.{0,2}雷"
+    r"|买不买|入不入|追不追|补仓|补一手|补1手|摊平|摊低|摊一下|做T|低吸|反抽|抄底|建仓|加仓|上车|入手|介入"
+    r"|抢跑|赌二波|买一手|买1手|轻仓入|扫.{0,6}票|选股|(?:找|挑).{0,6}股|长线底仓"
+    r"|(?:推|推荐|给个|来个).{0,8}(?:票|股|板|机会|回血)|回血"
 )
 _ADD_ON_RE = re.compile(
-    r"补仓|补一手|补1手|补\d+股|加仓|加一手|加1手|摊平|拉低成本|再买|多买|做T买|低吸补|抄底补"
+    r"补仓|补一手|补1手|补\d+股|加仓|加一手|加1手|摊平|摊低|摊一下|拉低.{0,4}(?:成本|均价)|成本摊|均价拉低|再买|多买|做T买|低吸补|抄底买|抄底补|抄底\d+股"
 )
 _BOOKKEEPING_OR_SELL_RE = re.compile(
     r"帮我记|记录开仓|登记|已买|刚买|我买了|已加仓|已补仓|更新持仓|修改持仓|同步持仓|平仓|减仓|清仓|卖了|割了|止损了"
@@ -155,17 +156,19 @@ _IC_L2_NATURAL_RE = re.compile(
     re.IGNORECASE,
 )
 _IC_L1_NATURAL_RE = re.compile(
-    r"^(?:请)?(?:帮我|给我)?(?:快排雷|快速排雷|排雷预审|L1排雷|L1预审)(?:一下|下)?\s+(.+?)$",
+    r"^(?:请)?(?:帮我|给我)?(?:快排雷|快速排雷|排雷预审|L1排雷|L1预审)(?:一下|下)?\s*(.+?)$",
     re.IGNORECASE,
 )
 _CRISIS_ON_RE = re.compile(
-    r"^(?:/crisis_on|开启危机监控|开启专项监控|盯紧|专项盯盘)\s+(.+?)$",
+    r"^(?:/crisis_on\s+|(?:开启危机监控|开启专项监控|盯紧|专项盯盘)\s*)(.+?)$",
     re.IGNORECASE,
 )
 _CRISIS_OFF_RE = re.compile(
-    r"^(?:/crisis_off|关闭危机监控|关闭专项监控|取消盯紧|停止盯盘)\s+(.+?)$",
+    r"^(?:/crisis_off\s+|(?:关闭危机监控|关闭专项监控|取消盯紧|停止盯盘)\s*)(.+?)$",
     re.IGNORECASE,
 )
+_IC_INFLIGHT_LOCK = threading.Lock()
+_IC_INFLIGHT_CODES: set[str] = set()
 
 
 def _select_tool_schemas_for_query(
@@ -187,8 +190,9 @@ def _select_tool_schemas_for_query(
     has_crisis = bool(re.search(r"跌停|封单|撬板|开板|黑天鹅|立案|危机|港股|同系|03800|专项监控", q))
     has_ic = bool(re.search(r"投委会|五专家|5专家|研报|深度调研|排雷预审|\bL1\b|\bL2\b", q, re.IGNORECASE))
     has_screen = bool(re.search(r"选股|筛选|推荐|买什么|机会|波段|反转|冰点|轨五|轨三|轨四|二波|潜龙|作战卡|长线|主线|板块|龙头|全市场", q))
+    has_market = bool(re.search(r"大盘|市场|行情|情绪|今天.*怎么看|明天.*怎么看", q))
     has_portfolio = bool(re.search(r"持仓|仓位|自选|提醒|止损|止盈|开仓|平仓|减仓|本金|资金|可用现金|总资产|卖了|买了|补仓|加仓", q))
-    has_kb = bool(re.search(r"什么是|怎么看|教我|区别|原理|规则|异动规则|佣金|T\+1", q))
+    has_kb = bool(re.search(r"什么是|教我|区别|原理|规则|异动规则|佣金|T\+1", q) or ("怎么看" in q and not has_market and not has_screen))
     has_compare = bool(re.search(r"对比|比较|pk|PK|还是选|二选一", q))
     has_stock = bool(re.search(r"\b\d{6}\b", q) or re.search(r"分析|诊断|资金流|龙虎榜|基本面|财报|估值|筹码|怎么样|走势", q))
 
@@ -215,11 +219,18 @@ def _select_tool_schemas_for_query(
         ])
         if re.search(r"二波|轨四|妖股", q):
             selected.append("get_second_wave_pool")
+    if has_market:
+        selected.extend([
+            "get_market_regime_and_breadth",
+            "get_sector_rotation_and_leaders",
+            "search_financial_news",
+            "manage_portfolio_and_watchlist",
+        ])
     if has_portfolio:
         selected.extend(["manage_portfolio_and_watchlist", "get_stock_xray", "get_crisis_stock_monitor", "get_market_regime_and_breadth", "get_capital_flow_and_lhb"])
     if has_kb and not selected:
         selected.extend(["query_stock_knowledge", "get_market_regime_and_breadth", "get_stock_xray", "manage_portfolio_and_watchlist", "search_financial_news"])
-    if (has_stock or has_compare) and not selected:
+    if has_stock or has_compare:
         selected.extend([
             "get_stock_xray",
             "get_capital_flow_and_lhb",
@@ -458,8 +469,8 @@ def _check_anti_tilt_hard_gates(
         nm = str(row["name"] or "")
         if (c and c in mentioned_codes) or (c and c in q) or (nm and nm in q):
             matched_rows.append(row)
-    # If user explicitly asks "补仓/加仓/摊平" without naming a code and holds exactly 1 live position, target it!
-    if not matched_rows and is_add_on_intent and len(live_open) == 1:
+    # If user explicitly asks "补仓/加仓/摊平/抄底买/拉低均价" without naming a code and holds exactly 1 live position, target it!
+    if not matched_rows and (is_add_on_intent or bool(re.search(r"抄底|低吸|摊|拉低", q))) and len(live_open) == 1:
         matched_rows = [live_open.iloc[0]]
 
     if not matched_rows:
@@ -1240,9 +1251,20 @@ def route_and_answer(
         from src.ic.debate_engine import format_ic_feishu_card, run_ic_debate
 
         ic_code, ic_h = direct_ic_l2
-        res = run_ic_debate(ic_code, horizon=ic_h, mode=f"L2_{ic_h.split('_')[0]}", ops=ops)
-        ic_title, _, ic_md = format_ic_feishu_card(res)
-        return ic_title, ic_md
+        with _IC_INFLIGHT_LOCK:
+            if ic_code in _IC_INFLIGHT_CODES:
+                return (
+                    f"⏳ AI 投委会正在深度调研 · {ic_code}",
+                    f"标的 **`{ic_code}`** 的 L2 五专家博弈任务已在后台运行中，请稍候原卡片自动刷新（预计 40–65 秒），勿重复触发。",
+                )
+            _IC_INFLIGHT_CODES.add(ic_code)
+        try:
+            res = run_ic_debate(ic_code, horizon=ic_h, mode=f"L2_{ic_h.split('_')[0]}", ops=ops)
+            ic_title, _, ic_md = format_ic_feishu_card(res)
+            return ic_title, ic_md
+        finally:
+            with _IC_INFLIGHT_LOCK:
+                _IC_INFLIGHT_CODES.discard(ic_code)
 
     if _is_postclose_command(q):
         if not _is_admin_sender(sender_open_id):

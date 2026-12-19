@@ -257,7 +257,7 @@ def run_ic_debate(
         code,
         as_of_date=as_of_date,
         pit_mode=pit_mode,
-        enable_web_search=False,
+        enable_web_search=not pit_mode,
         ops=ops,
         wh=wh,
     )

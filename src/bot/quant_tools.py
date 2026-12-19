@@ -2506,7 +2506,13 @@ def manage_portfolio_and_watchlist_context(
             return f"建仓记录失败：请提供有效的买入价格（当前 price={price}）。"
         tr = (track or "").strip() or "TRACK1_SIM"
         acc = (account_type or "").strip() or (
-            "LONG_CORE" if tr == "LONG_CORE" else ("LIVE_SHORT" if tr in ("TRACK1_RELAY", "SHORT_SWING", "TRACK4_SECOND_WAVE", "TRACK2_CAPACITY") else "SIM_SHORT")
+            "LONG_CORE"
+            if tr == "LONG_CORE"
+            else (
+                "LIVE_SHORT"
+                if tr in ("TRACK1_RELAY", "SHORT_SWING", "TRACK3_REVERSAL", "TRACK4_SECOND_WAVE", "TRACK5_QUIET_TREND", "TRACK2_CAPACITY")
+                else "SIM_SHORT"
+            )
         )
         total_yuan = get_account_total_yuan(ops)
         if pos_pct and float(pos_pct) > 0:
@@ -2574,7 +2580,7 @@ def manage_portfolio_and_watchlist_context(
         elif tr_in:
             if new_tr == "LONG_CORE":
                 new_acc = "LONG_CORE"
-            elif new_tr in ("TRACK1_RELAY", "SHORT_SWING", "TRACK4_SECOND_WAVE", "TRACK2_CAPACITY"):
+            elif new_tr in ("TRACK1_RELAY", "SHORT_SWING", "TRACK3_REVERSAL", "TRACK4_SECOND_WAVE", "TRACK5_QUIET_TREND", "TRACK2_CAPACITY"):
                 new_acc = "LIVE_SHORT"
             else:
                 new_acc = "SIM_SHORT"
@@ -3301,7 +3307,7 @@ def get_ic_reports_summary_context(ops: OpsDB | None = None, limit: int = 12) ->
             f"  评级：**`{r['final_rating']}`**{veto_s}｜仓位上限 `{float(r['pos_cap_pct'] or 0)*100:.0f}%`｜止损 `{float(r['stop_px'] or 0):.2f}`｜买点 `{r['entry_zone'] or '观望'}`\n"
             f"  HTML 研报：`reports/ic/{fname}`"
         )
-    lines.append("\n💡 *电脑端打开 Streamlit 6 号「AI 投委会深度研判」→「历史研判档案回放」可直接预览排版或一键下载 `.html` 文档。*")
+    lines.append("\n💡 *电脑端打开 Streamlit「AI 投委会研报与进化」看板 →「历史研判档案回放」可直接预览排版或一键下载 `.html` 文档。*")
     return "\n".join(lines)
 
 

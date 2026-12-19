@@ -216,12 +216,12 @@ def evaluate_live_position_exit(
         )
 
     if track == "TRACK5_QUIET_TREND":
-        if round(pnl, 4) <= -8.0:
+        if round(pnl, 4) <= -10.0:
             return ExitAdvice(
                 code=code,
                 action="SELL_STOP_LOSS",
                 urgency="HIGH",
-                reason=f"轨五低波趋势触发硬防守(浮盈{pnl:+.1f}%<=-8%)→波段逻辑破坏，按纪律离场",
+                reason=f"轨五低波趋势触发硬防守(浮盈{pnl:+.1f}%<=-10%)→波段逻辑破坏，按7年实证宽止损纪律离场",
             )
         entry_dt_str = str(pos.get("entry_date") or "")[:10]
         if entry_dt_str:
@@ -237,7 +237,7 @@ def evaluate_live_position_exit(
             code=code,
             action="HOLD_QUIET_TREND",
             urgency="LOW",
-            reason=f"轨五低波强趋势波段持有中(浮盈{pnl:+.1f}%)→耐心持有10–20交易日，跌破MA60或-8%止损，不用MA5洗盘出局",
+            reason=f"轨五低波强趋势波段持有中(浮盈{pnl:+.1f}%)→耐心持有15–20交易日，仅用-10%宽止损，严禁被MA5/小幅震荡洗飞",
         )
 
     if track in ("TRACK1_RELAY", "TRACK1_SIM"):
