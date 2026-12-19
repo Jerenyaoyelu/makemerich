@@ -1058,7 +1058,8 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
             if edates and all(ed == today for ed in edates):
                 t1_locked_codes.add(str(code_k))
 
-    # 1. Monitor custom user-configured price_alerts
+    # 1. Monitor custom user-configured price_alerts (suppress BUY_DIP/BREAKOUT alerts during daily sell-only lock!)
+    locked_today_early, _ = is_daily_sell_only_locked(ops=ops, today=today)
     for _, al in alerts_df.iterrows():
         aid = int(al["alert_id"])
         c = str(al["code"])
@@ -1075,16 +1076,21 @@ def run_guardian_tick(ops: OpsDB | None = None, now: datetime | None = None) -> 
         if not hit:
             continue
 
+        atype = str(al.get("alert_type") or "CUSTOM").upper()
+        if locked_today_early and atype in ("BUY_DIP", "BREAKOUT"):
+            continue
+
         chg_pct = ((last_px / pre_c) - 1.0) * 100.0 if pre_c > 0 else 0.0
         nm = str(al.get("name") or q.get("name") or c)
-        atype = str(al.get("alert_type") or "CUSTOM").upper()
         act_txt = str(al.get("action_text") or "请按既定交易纪律执行")
-        if atype in ("STOP_LOSS", "REDUCE") or dire == "LTE":
+        if atype == "BUY_DIP":
+            icon, color, verb = "💰", "green", "回踩触及目标低吸位"
+        elif atype == "BREAKOUT":
+            icon, color, verb = "🚀", "green", "突破右侧确认观察位"
+        elif atype in ("STOP_LOSS", "REDUCE") or dire == "LTE":
             icon, color, verb = "🚨", "red", "跌破/触及下方警戒位"
         elif atype in ("TAKE_PROFIT", "PROFIT"):
             icon, color, verb = "🎯", "green", "突破/触及上方止盈位"
-        elif atype == "BUY_DIP":
-            icon, color, verb = "💰", "green", "回踩触及目标低吸位"
         else:
             icon, color, verb = "🔔", "orange", "触及预设监控价位"
 

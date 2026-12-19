@@ -102,6 +102,24 @@ def _strip_json_blocks(text: str) -> str:
     return re.sub(r"```(?:json)?.*?```", "", text or "", flags=re.DOTALL).strip()
 
 
+def _extract_quick_snapshot_lines(bundle: dict[str, Any]) -> list[str]:
+    """Pull 3 ultra-concise key-metric lines from fact_digest_md so readers grasp fundamentals & position in 5 seconds."""
+    digest = str(bundle.get("fact_digest_md") or "")
+    wanted_prefixes = (
+        "- **估值与盈利**",
+        "- **最新财报期",
+        "- **信用与质押画像**",
+        "- **区间位置**",
+        "- **均线系统**",
+    )
+    out: list[str] = []
+    for ln in digest.splitlines():
+        s = ln.strip()
+        if any(s.startswith(p) for p in wanted_prefixes):
+            out.append(s[2:].strip())
+    return out[:4]
+
+
 def render_joint_report_html(
     *,
     session_id: str,
@@ -117,11 +135,13 @@ def render_joint_report_html(
     guardrail_notes: list[str],
     opinions: list[dict[str, Any]],
     exec_synthesis_md: str,
+    auto_alerts: list[dict[str, Any]] | None = None,
+    account_total_yuan: float = 28000.0,
     pit_mode: bool = False,
     include_full_debate: bool = True,
     include_fact_digest: bool = True,
 ) -> str:
-    """Render a standalone, responsive institutional-grade HTML5 joint report for all 5 IC experts."""
+    """Render a standalone, responsive institutional-grade HTML5 joint report with a 10-second executive card at top."""
     code = html.escape(str(bundle.get("code") or ""))
     name = html.escape(str(bundle.get("name") or code))
     as_of = html.escape(str(bundle.get("as_of_date") or ""))
@@ -129,8 +149,75 @@ def render_joint_report_html(
     health = str(bundle.get("data_health") or "DEGRADED")
     base_px = float(bundle.get("base_price") or 0.0)
     horizon_cn = {"SHORT_5D": "短线波段（3–10交易日）", "MID_20D": "中线主升（1–3个月）", "LONG_60D": "长线底仓（3–12个月）"}.get(horizon, horizon)
+    validity_cn = {"SHORT_5D": "1–2 个交易日（次日10:30前未触发作废）", "MID_20D": "3–5 个交易日（回踩/右侧确认有效）", "LONG_60D": "1–2 周内伺机分批（破止损/出利空作废）"}.get(horizon, "3–5 个交易日")
     mode_tag = "PIT 脱敏盲测" if pit_mode else "实时投研"
     gen_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # 10-second Executive Summary Card (actionable plain-Chinese verdict + lot sizing + vote pills + auto-alerts!)
+    rating_up = str(final_rating or "WATCH").upper()
+    if rating_up in ("STRONG_BUY", "BUY"):
+        action_banner_cls = "quick-green"
+        action_headline = "✅ 结论：可伺机轻仓介入（已进可买执行池，按区间低吸/右侧确认动手，不市价追高）"
+    elif rating_up == "WATCH":
+        action_banner_cls = "quick-amber"
+        action_headline = "👀 结论：先观察不动手（暂不主动建仓，等待下方自动盯盘提醒触发后再决定）"
+    else:
+        action_banner_cls = "quick-red"
+        action_headline = f"🚫 结论：坚决放弃（终审 {rating_up}，严禁心存侥幸介入）"
+
+    one_lot_yuan = round(base_px * 100.0, 0) if base_px > 0 else 0.0
+    if pos_cap_pct > 0 and one_lot_yuan > 0:
+        budget_yuan = account_total_yuan * pos_cap_pct
+        lots = max(1, int(round(budget_yuan / one_lot_yuan)))
+        if lots * one_lot_yuan < 2000 and (lots + 1) * one_lot_yuan <= account_total_yuan * 0.30:
+            lots += 1
+        lot_plan_str = f"1手 ≈ {one_lot_yuan:.0f} 元 ｜ 按 {account_total_yuan:.0f} 元测算建议 {lots} 手（≈ {lots*one_lot_yuan:.0f} 元）"
+    elif one_lot_yuan > 0:
+        lot_plan_str = f"1手 ≈ {one_lot_yuan:.0f} 元 ｜ 当前评级暂不开仓（0%）"
+    else:
+        lot_plan_str = "暂不开仓（0%）"
+
+    rr_str = "-"
+    if base_px > 0 and target_px > base_px and 0 < stop_px < base_px:
+        up_pct = (target_px / base_px - 1.0) * 100.0
+        dn_pct = (1.0 - stop_px / base_px) * 100.0
+        rr_str = f"上涨空间 +{up_pct:.1f}% vs 止损 -{dn_pct:.1f}%（盈亏比 {up_pct/max(0.1, dn_pct):.2f}:1）"
+
+    vote_pills = "".join(
+        f"<span class='vote-pill'><span class='vp-name'>{html.escape(str(op.get('agent_name') or ''))}</span>"
+        f"<span class='badge {_badge_class(str(op.get('stance') or 'WATCH'))}'>{html.escape(str(op.get('stance') or 'WATCH'))} {float(op.get('confidence') or 50):.0f}%</span></span>"
+        for op in opinions
+    )
+
+    alerts_html = ""
+    if auto_alerts:
+        a_items = "".join(
+            f"<li><code>#{a.get('alert_id')}</code> <strong>{('≤' if a.get('direction')=='LTE' else '≥')} {float(a.get('trigger_px') or 0):.2f} 元</strong>"
+            f"（{html.escape(str(a.get('alert_type') or ''))}）— {html.escape(str(a.get('action_text') or ''))}</li>"
+            for a in auto_alerts
+        )
+        alerts_html = f"<div class='quick-alerts'><strong>🔔 已自动开通飞书盘中盯盘提醒（触价秒推，无需手动盯盘）：</strong><ul>{a_items}</ul></div>"
+    elif rating_up in ("BUY", "STRONG_BUY", "WATCH") and not pit_mode:
+        alerts_html = "<div class='quick-alerts'><strong>🔔 监控提醒：</strong>可在飞书随时发指令增设自定义价位提醒。</div>"
+
+    snap_lines = _extract_quick_snapshot_lines(bundle)
+    snap_html = ""
+    if snap_lines:
+        s_items = "".join(f"<li>{_inline_md_to_html(ln)}</li>" for ln in snap_lines)
+        snap_html = f"<div class='quick-snap'><strong>📌 标的画像速览（基本面与位置一眼看清）：</strong><ul>{s_items}</ul></div>"
+
+    quick_card_html = f"""
+  <section class="section quick-card {action_banner_cls}">
+    <div class="quick-headline">{html.escape(action_headline)}</div>
+    <div class="quick-grid">
+      <div><span class="q-lbl">💰 仓位与手数参考</span><div class="q-val">{html.escape(lot_plan_str)}</div></div>
+      <div><span class="q-lbl">⚖️ 潜在盈亏比</span><div class="q-val">{html.escape(rr_str)}</div></div>
+      <div><span class="q-lbl">⏳ 报告有效期</span><div class="q-val">{html.escape(validity_cn)}</div></div>
+    </div>
+    <div class="vote-strip"><span class="q-lbl" style="margin-right:8px;">🗳️ 五专家票型：</span>{vote_pills}</div>
+    {snap_html}
+    {alerts_html}
+  </section>"""
 
     guardrail_html = ""
     if guardrail_notes:
@@ -169,9 +256,9 @@ def render_joint_report_html(
             st = str(op.get("stance") or "WATCH")
             r1_html = md_to_html_fragment(_strip_json_blocks(op.get("round1_md") or "")) or "<p>（无）</p>"
             r2_html = md_to_html_fragment(_strip_json_blocks(op.get("round2_md") or "")) or "<p>（无）</p>"
-            open_attr = " open" if op.get("agent_id") in ("risk_short_hawk", "quant_macro_trader") else ""
+            # Default collapsed so readers scan the 10-second summary first & click to expand full transcripts on demand
             cards.append(
-                f"<details class='expert-card'{open_attr}>"
+                f"<details class='expert-card'>"
                 f"<summary>"
                 f"<span class='expert-title'>{html.escape(str(op.get('agent_name') or ''))} · {html.escape(str(op.get('title') or ''))}</span>"
                 f"<span class='expert-meta'><span class='badge {_badge_class(st)}'>{html.escape(st)}</span>"
@@ -283,6 +370,32 @@ def render_joint_report_html(
     border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; color: #7f1d1d;
   }}
   .alert-box ul {{ margin: 6px 0 0 18px; padding: 0; }}
+  .quick-card {{ border-left: 5px solid var(--accent); }}
+  .quick-green {{ border-left-color: #16a34a; background: linear-gradient(180deg, #f0fdf4 0%, #ffffff 65%); }}
+  .quick-amber {{ border-left-color: #d97706; background: linear-gradient(180deg, #fffbeb 0%, #ffffff 65%); }}
+  .quick-red {{ border-left-color: #dc2626; background: linear-gradient(180deg, #fef2f2 0%, #ffffff 65%); }}
+  .quick-headline {{ font-size: 16.5px; font-weight: 700; color: var(--navy); margin-bottom: 12px; }}
+  .quick-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px 16px; padding: 10px 14px; background: rgba(255,255,255,0.85);
+    border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px;
+  }}
+  .q-lbl {{ font-size: 12px; color: var(--muted); font-weight: 600; }}
+  .q-val {{ font-size: 13.5px; font-weight: 600; color: var(--ink); margin-top: 2px; }}
+  .vote-strip {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }}
+  .vote-pill {{
+    display: inline-flex; align-items: center; gap: 5px;
+    background: #f8fafc; border: 1px solid var(--border); border-radius: 999px;
+    padding: 3px 8px 3px 10px; font-size: 12.5px;
+  }}
+  .vp-name {{ font-weight: 600; color: var(--navy); }}
+  .quick-snap, .quick-alerts {{
+    margin-top: 10px; padding: 10px 14px; border-radius: 9px; font-size: 13.5px;
+    background: #f8fafc; border: 1px solid var(--border);
+  }}
+  .quick-alerts {{ background: #eff6ff; border-color: #bfdbfe; }}
+  .quick-snap ul, .quick-alerts ul {{ margin: 5px 0 0 18px; padding: 0; }}
+  .quick-snap li, .quick-alerts li {{ margin-bottom: 3px; }}
   .windvane-box {{
     margin-top: 18px; background: #f8fafc; border: 1px solid var(--border);
     border-left: 4px solid var(--accent); border-radius: 10px; padding: 14px 18px;
@@ -365,6 +478,8 @@ def render_joint_report_html(
       <span>🛑 <strong>止损红线</strong>：{stop_px:.2f} 元</span>
     </div>
   </header>
+
+  {quick_card_html}
 
   {guardrail_html}
 

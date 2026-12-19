@@ -3335,8 +3335,28 @@ def get_ic_saved_report_context(code: str, ops: OpsDB | None = None) -> str:
     i1 = jmd.find("## 一、五位专家联合综合研判综述")
     i2 = jmd.find("## 二、五位固定专家立场全景对比")
     synth = jmd[i1:i2].strip() if (i1 >= 0 and i2 > i1) else ""
+    rating = str(r.get("final_rating") or "WATCH")
+    base_px = float(r.get("base_price") or 0.0)
+    one_lot = round(base_px * 100.0, 0) if base_px > 0 else 0.0
+    al_df = ops.query_df(
+        "SELECT alert_id, direction, trigger_px, alert_type FROM price_alerts WHERE code = ? AND status = 'ACTIVE' ORDER BY alert_id ASC",
+        (c,),
+    )
+    al_line = ""
+    if not al_df.empty:
+        al_items = " ｜ ".join(
+            f"`#{int(a['alert_id'])}` {('≤' if str(a['direction']).upper()=='LTE' else '≥')}`{float(a['trigger_px']):.2f}`({a['alert_type']})"
+            for _, a in al_df.iterrows()
+        )
+        al_line = f"\n- **🔔 生效中的飞书盯盘提醒**：{al_items}"
+    quick_hdr = (
+        f"### ⚡ 10 秒速览 · `{c}` {r['name']}（**`{rating}`**｜现价 `{base_px:.2f}` / 1手≈`{one_lot:.0f}`元）\n"
+        f"- **执行锚点**：买点 `{r.get('entry_zone') or '观望'}` ｜ 目标 `{float(r.get('target_px') or 0):.2f}` ｜ 硬止损 **`{float(r.get('stop_px') or 0):.2f}`** ｜ 上限 `{float(r.get('pos_cap_pct') or 0)*100:.0f}%`"
+        f"{al_line}"
+    )
     parts = [
-        f"**归档时间**：`{r['created_at']}` ｜ **档案编号**：`{r['session_id']}`",
+        quick_hdr,
+        f"\n**归档时间**：`{r['created_at']}` ｜ **档案编号**：`{r['session_id']}`",
         str(r.get("verdict_md") or ""),
     ]
     if synth:

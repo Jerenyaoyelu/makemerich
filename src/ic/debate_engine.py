@@ -235,6 +235,126 @@ def run_l1_quick_screen(
     }
 
 
+def _extract_valid_prices(text: str, base_price: float, min_ratio: float = 0.72, max_ratio: float = 1.30) -> list[float]:
+    """Extract plausible stock price floats within [base*min_ratio, base*max_ratio], skipping MA20/5日/2.1亿 tokens."""
+    if not text or base_price <= 0:
+        return []
+    cleaned = re.sub(r"\bMA\d+\b", " ", str(text), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\d+(?:\.\d+)?\s*(?:亿|万|%|倍|x|天|日|周|月|手|股|元以上)", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(\d+\.\d+)\s*[-~～至]\s*(\d+\.\d+)", r"\1 \2", cleaned)
+    lo_b, hi_b = base_price * min_ratio, base_price * max_ratio
+    vals: list[float] = []
+    for m in re.finditer(r"(?<![\d.-])(\d+\.\d{1,3})(?!\d)", cleaned):
+        v = float(m.group(1))
+        if lo_b <= v <= hi_b:
+            vals.append(round(v, 2))
+    return vals
+
+
+def auto_setup_ic_watch_alerts(
+    *,
+    code: str,
+    name: str,
+    horizon: str,
+    final_rating: str,
+    base_price: float,
+    entry_zone: str,
+    stop_px: float,
+    windvanes: list[str],
+    ops: OpsDB,
+) -> list[dict[str, Any]]:
+    """Auto-create/update idempotent Feishu intraday price alerts for BUY / WATCH IC reports."""
+    rating = str(final_rating or "").upper()
+    if rating not in ("STRONG_BUY", "BUY", "WATCH") or base_price <= 0:
+        return []
+
+    created: list[dict[str, Any]] = []
+    stop_hint = f"，硬止损 {stop_px:.2f}" if stop_px > 0 else ""
+
+    def _upsert_ic_alert(direction: str, alert_type: str, trigger_px: float, action_text: str) -> dict[str, Any]:
+        existing = ops.query_df(
+            """
+            SELECT alert_id FROM price_alerts
+            WHERE code = ? AND status = 'ACTIVE' AND direction = ? AND action_text LIKE '[IC投委会%'
+            ORDER BY alert_id DESC LIMIT 1
+            """,
+            (code, direction),
+        )
+        if not existing.empty:
+            aid = int(existing["alert_id"].iloc[0])
+            ops.execute(
+                "UPDATE price_alerts SET trigger_px = ?, alert_type = ?, action_text = ?, name = ? WHERE alert_id = ?",
+                (float(trigger_px), alert_type, action_text, name, aid),
+            )
+        else:
+            aid = ops.add_price_alert(
+                code=code,
+                trigger_px=float(trigger_px),
+                direction=direction,
+                alert_type=alert_type,
+                action_text=action_text,
+                name=name,
+            )
+        return {
+            "alert_id": aid,
+            "code": code,
+            "direction": direction,
+            "alert_type": alert_type,
+            "trigger_px": float(trigger_px),
+            "action_text": action_text,
+        }
+
+    # 1. Dip-buy / pullback trigger (LTE, BUY_DIP) parsed from first segment of entry_zone
+    primary_zone = re.split(r"[；;。]", str(entry_zone or ""))[0]
+    zone_pxs = _extract_valid_prices(primary_zone, base_price, min_ratio=0.75, max_ratio=1.05)
+    dip_px = 0.0
+    if zone_pxs:
+        lo_z, hi_z = min(zone_pxs), max(zone_pxs)
+        if base_price > hi_z * 1.003:
+            dip_px = hi_z
+        elif lo_z <= base_price <= hi_z * 1.003:
+            if rating in ("STRONG_BUY", "BUY") and (base_price - lo_z) / base_price >= 0.015:
+                dip_px = round((lo_z + min(hi_z, base_price)) / 2.0, 2)
+            elif lo_z < base_price * 0.995:
+                dip_px = lo_z
+    if dip_px > 0 and dip_px < base_price:
+        lbl = "BUY区间低吸" if rating in ("STRONG_BUY", "BUY") else "WATCH低吸观察"
+        act_t = f"[IC投委会-{rating}] 回踩{lbl}（参考区间 {primary_zone.strip()[:22]}{stop_hint}）"
+        created.append(_upsert_ic_alert("LTE", "BUY_DIP", dip_px, act_t))
+
+    # 2. Right-side breakout trigger (GTE, BREAKOUT) parsed from windvanes
+    breakout_px = 0.0
+    breakout_ctx = ""
+    for wv in windvanes or []:
+        if re.search(r"站上|站稳|突破|放量上穿|升级\s*BUY", str(wv), re.IGNORECASE):
+            cand_pxs = _extract_valid_prices(str(wv), base_price, min_ratio=1.004, max_ratio=1.22)
+            if cand_pxs:
+                breakout_px = min(cand_pxs)
+                breakout_ctx = str(wv).strip()[:42]
+                break
+    if breakout_px > base_price * 1.003:
+        act_b = f"[IC投委会-{rating}] 右侧确认突破：{breakout_ctx}{stop_hint}"
+        created.append(_upsert_ic_alert("GTE", "BREAKOUT", breakout_px, act_b))
+
+    # 3. Ensure stock is tracked in watchlist without overwriting an existing user note
+    try:
+        wl_df = ops.list_watchlist()
+        has_wl = (not wl_df.empty) and (code in set(wl_df["code"].astype(str).tolist()))
+        if not has_wl:
+            bucket = "LONG" if horizon == "LONG_60D" else "SHORT"
+            ops.upsert_watchlist(
+                code,
+                name=name,
+                bucket=bucket,
+                note=f"[IC-{rating}] 买点:{primary_zone.strip()[:24]}{stop_hint}",
+                target_buy_px=dip_px if dip_px > 0 else None,
+            )
+    except Exception as exc:
+        log.warning("Auto watchlist sync skipped for %s: %s", code, exc)
+
+    return created
+
+
 def run_ic_debate(
     code: str,
     *,
@@ -514,6 +634,32 @@ def run_ic_debate(
             }
         )
 
+    # --- Stage 4a: Auto-setup Feishu intraday price alerts for live BUY / WATCH signals ---
+    auto_alerts: list[dict[str, Any]] = []
+    account_total_yuan = 28000.0
+    if not pit_mode:
+        try:
+            from src.bot.live_guardian import get_account_total_yuan
+
+            account_total_yuan = get_account_total_yuan(ops)
+        except Exception:
+            account_total_yuan = 28000.0
+        if final_rating in ("STRONG_BUY", "BUY", "WATCH"):
+            try:
+                auto_alerts = auto_setup_ic_watch_alerts(
+                    code=bundle["code"],
+                    name=bundle["name"],
+                    horizon=horizon,
+                    final_rating=final_rating,
+                    base_price=bundle["base_price"],
+                    entry_zone=entry_zone,
+                    stop_px=stop_px,
+                    windvanes=windvanes,
+                    ops=ops,
+                )
+            except Exception as exc:
+                log.warning("Auto IC watch alerts setup skipped for %s: %s", bundle["code"], exc)
+
     # --- Stage 4b: Mandatory Unified 5-Expert Joint Research Report (HTML + Markdown) ---
     joint_report_md, joint_report_html, report_path = synthesize_joint_committee_report(
         session_id=sid,
@@ -530,6 +676,8 @@ def run_ic_debate(
         opinions=opinions_out,
         caller=caller,
         econ_model=econ_model,
+        auto_alerts=auto_alerts,
+        account_total_yuan=account_total_yuan,
         pit_mode=pit_mode,
         report_dir=report_dir,
     )
@@ -618,6 +766,7 @@ def run_ic_debate(
         "joint_report_md": joint_report_md,
         "joint_report_html": joint_report_html,
         "report_path": report_path,
+        "auto_alerts": auto_alerts,
         "opinions": opinions_out,
         "bundle": bundle,
     }
@@ -643,6 +792,8 @@ def synthesize_joint_committee_report(
     opinions: list[dict[str, Any]],
     caller: Any,
     econ_model: str,
+    auto_alerts: list[dict[str, Any]] | None = None,
+    account_total_yuan: float = 28000.0,
     pit_mode: bool = False,
     report_dir: Path | None = None,
 ) -> tuple[str, str, str]:
@@ -757,7 +908,7 @@ def synthesize_joint_committee_report(
 
     joint_md = "\n".join(lines).strip() + "\n"
 
-    # 3. Render standalone institutional-grade HTML document
+    # 3. Render standalone institutional-grade HTML document with 10-second executive summary card
     joint_html = render_joint_report_html(
         session_id=session_id,
         bundle=bundle,
@@ -772,6 +923,8 @@ def synthesize_joint_committee_report(
         guardrail_notes=guardrail_notes,
         opinions=opinions,
         exec_synthesis_md=exec_synthesis.strip(),
+        auto_alerts=auto_alerts,
+        account_total_yuan=account_total_yuan,
         pit_mode=pit_mode,
         include_full_debate=bool(policy.get("include_full_debate_transcript", True)),
         include_fact_digest=bool(policy.get("include_fact_digest", True)),
@@ -798,7 +951,7 @@ def synthesize_joint_committee_report(
 
 
 def format_ic_feishu_card(result: dict[str, Any]) -> tuple[str, str, str]:
-    """Format IC debate result into concise Feishu interactive card (title, color, markdown)."""
+    """Format IC debate result into a 10-second scannable Feishu interactive card (title, color, markdown)."""
     rating = str(result.get("final_rating") or "WATCH")
     color = {
         "STRONG_BUY": "green",
@@ -808,15 +961,41 @@ def format_ic_feishu_card(result: dict[str, Any]) -> tuple[str, str, str]:
         "VETO": "red",
         "DATA_BLOCKED": "red",
     }.get(rating, "blue")
-    title = f"🏛️ AI 投委会终审 · {result.get('code')} {result.get('name')}（{rating}）"
-    lines = [str(result.get("verdict_md") or "")]
+    code = str(result.get("code") or "")
+    name = str(result.get("name") or code)
+    base_px = float(result.get("base_price") or 0.0)
+    pos_cap = float(result.get("pos_cap_pct") or 0.0)
+    one_lot = round(base_px * 100.0, 0) if base_px > 0 else 0.0
+    action_one_liner = {
+        "STRONG_BUY": "✅ **结论**：高确信可买（区间内分批介入，严守止损）",
+        "BUY": "✅ **结论**：可伺机轻仓介入（进可买名单，不追高，按区间低吸或右侧确认动手）",
+        "WATCH": "👀 **结论**：先观察不动手（等自动提醒触发低吸/右侧突破位再看）",
+        "AVOID": "❌ **结论**：回避不买（存在明显硬伤或赔率不佳）",
+        "VETO": "🚫 **结论**：信用/排雷一票否决，严禁介入",
+        "DATA_BLOCKED": "🔴 **结论**：核心数据未通过体检，禁止盲买",
+    }.get(rating, f"结论：`{rating}`")
+
+    title = f"🏛️ AI 投委会终审 · {code} {name}（{rating}）"
+    lines = [
+        "### ⚡ 10 秒速览",
+        f"- {action_one_liner}",
+        f"- **速算**：现价 `{base_px:.2f}`（1手≈`{one_lot:.0f}`元）｜建议上限 **`{pos_cap*100:.0f}%`**｜买点 `{result.get('entry_zone') or '观望'}`｜目标 `{float(result.get('target_px') or 0):.2f}`｜硬止损 **`{float(result.get('stop_px') or 0):.2f}`**",
+    ]
+    auto_alerts = result.get("auto_alerts") or []
+    if auto_alerts:
+        al_str = " ｜ ".join(
+            f"`#{a['alert_id']}` {('≤' if a['direction']=='LTE' else '≥')}`{float(a['trigger_px']):.2f}`({a['alert_type']})"
+            for a in auto_alerts
+        )
+        lines.append(f"- **🔔 已自动挂飞书盯盘提醒**：{al_str}（触价秒推）")
+    lines.append("\n---\n" + str(result.get("verdict_md") or ""))
     chair = next((o for o in (result.get("opinions") or []) if o["agent_id"] == "quant_macro_trader"), None)
     if chair and chair.get("round2_md"):
         snippet = _strip_json_blocks(chair["round2_md"])
         if snippet:
-            lines.append("\n### 📊 苏总监终审纪要\n" + snippet[:650])
+            lines.append("\n### 📊 苏总监终审纪要\n" + snippet[:520])
     rpath = str(result.get("report_path") or "").strip()
     if rpath:
-        lines.append(f"\n📄 **五位专家联合综合调研报告（HTML）已自动归档**：`{rpath}`")
-    lines.append(f"\n*档案编号：`{result.get('session_id')}`（完整综合研报可在 Streamlit 6 号「AI 投委会深度研判」页面预览或一键下载 `.html`）*")
+        lines.append(f"\n📄 **五专家联合 HTML 研报（含10秒速览卡）**：`{rpath}`")
+    lines.append(f"\n*档案编号：`{result.get('session_id')}`（发送 `查研报 {code}` 可随时回看）*")
     return title, color, "\n".join(lines)

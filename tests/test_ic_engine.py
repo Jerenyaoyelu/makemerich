@@ -209,3 +209,80 @@ def test_chair_anti_fence_sitting_majority_override(tmp_path):
     assert r_bull["final_rating"] == "BUY"
     assert 0.10 <= r_bull["pos_cap_pct"] <= 0.15
     assert "多数派进攻裁决" in r_bull["verdict_md"]
+
+
+def test_ic_auto_watch_alerts_idempotent_and_10s_html_card(tmp_path):
+    """BUY/WATCH IC reports auto-setup idempotent dip/breakout price alerts; AVOID/VETO skip; HTML includes 10s executive card."""
+    ops = OpsDB(tmp_path / "ops_ic_alerts.db")
+
+    # 1. BUY creates LTE BUY_DIP + GTE BREAKOUT alerts and is idempotent on re-run
+    al1 = de.auto_setup_ic_watch_alerts(
+        code="002517",
+        name="恺英网络",
+        horizon="LONG_60D",
+        final_rating="BUY",
+        base_price=14.89,
+        entry_zone="14.20-14.90",
+        stop_px=12.88,
+        windvanes=["MA60 15.38 是否放量站稳（量比>1.1x）"],
+        ops=ops,
+    )
+    assert len(al1) == 2
+    by_dir = {a["direction"]: a for a in al1}
+    assert by_dir["LTE"]["alert_type"] == "BUY_DIP" and 14.20 <= by_dir["LTE"]["trigger_px"] < 14.89
+    assert by_dir["GTE"]["alert_type"] == "BREAKOUT" and abs(by_dir["GTE"]["trigger_px"] - 15.38) < 1e-6
+
+    # Re-running updates in place (zero duplicate alerts!)
+    al2 = de.auto_setup_ic_watch_alerts(
+        code="002517",
+        name="恺英网络",
+        horizon="LONG_60D",
+        final_rating="BUY",
+        base_price=14.89,
+        entry_zone="14.10-14.80",
+        stop_px=12.88,
+        windvanes=["站稳 15.50 右侧确认"],
+        ops=ops,
+    )
+    assert len(ops.list_price_alerts(active_only=True)) == 2
+    assert {a["alert_id"] for a in al1} == {a["alert_id"] for a in al2}
+
+    # 2. AVOID / VETO must NOT create any watch alerts
+    assert (
+        de.auto_setup_ic_watch_alerts(
+            code="600540",
+            name="新赛股份",
+            horizon="MID_20D",
+            final_rating="VETO",
+            base_price=4.00,
+            entry_zone="3.80-4.00",
+            stop_px=3.60,
+            windvanes=["突破 4.50"],
+            ops=ops,
+        )
+        == []
+    )
+
+    # 3. 10-second HTML card renders headline, vote pills, lot sizing & auto-alerts
+    from src.ic.report_html import render_joint_report_html
+
+    html_doc = render_joint_report_html(
+        session_id="IC-TEST-1",
+        bundle={"code": "002517", "name": "恺英网络", "as_of_date": "2026-12-19", "regime_state": "S1", "data_health": "PASS", "base_price": 14.89, "industry": "游戏", "fact_digest_md": "- **估值与盈利**：PE 13.3"},
+        horizon="LONG_60D",
+        final_rating="BUY",
+        vetoed_by="",
+        entry_zone="14.20-14.90",
+        target_px=16.13,
+        stop_px=12.88,
+        pos_cap_pct=0.12,
+        windvanes=["MA60 15.38 是否放量站稳"],
+        guardrail_notes=[],
+        opinions=[{"agent_id": "value_pm", "agent_name": "老陈", "title": "价值", "role_tag": "价值", "weight_used": 0.2, "stance": "BUY", "confidence": 75, "entry_zone": "14.2", "target_px": 16.13, "stop_px": 12.88, "key_tags": ["低估值"], "round1_md": "r1", "round2_md": "r2"}],
+        exec_synthesis_md="综述测试",
+        auto_alerts=al2,
+        account_total_yuan=28825.0,
+    )
+    assert "quick-card" in html_doc
+    assert "已自动开通飞书盘中盯盘提醒" in html_doc
+    assert "潜在盈亏比" in html_doc
