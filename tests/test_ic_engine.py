@@ -284,5 +284,7 @@ def test_ic_auto_watch_alerts_idempotent_and_10s_html_card(tmp_path):
         account_total_yuan=28825.0,
     )
     assert "quick-card" in html_doc
+    assert "标的归类" in html_doc
+    assert "明确操作建议" in html_doc
     assert "已自动开通飞书盘中盯盘提醒" in html_doc
     assert "潜在盈亏比" in html_doc

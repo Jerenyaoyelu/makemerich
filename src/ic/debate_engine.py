@@ -975,12 +975,33 @@ def format_ic_feishu_card(result: dict[str, Any]) -> tuple[str, str, str]:
         "DATA_BLOCKED": "🔴 **结论**：核心数据未通过体检，禁止盲买",
     }.get(rating, f"结论：`{rating}`")
 
+    from src.ic.report_html import build_quick_action_advice, build_stock_quick_classification
+
+    bundle_f = result.get("bundle") or {"code": code, "name": name, "fact_digest_md": ""}
+    cat_line, fit_line = build_stock_quick_classification(
+        bundle_f,
+        horizon=str(result.get("horizon") or "MID_20D"),
+        final_rating=rating,
+        base_px=base_px,
+    )
+    advice_bullets = build_quick_action_advice(
+        final_rating=rating,
+        entry_zone=str(result.get("entry_zone") or "观望"),
+        target_px=float(result.get("target_px") or 0.0),
+        stop_px=float(result.get("stop_px") or 0.0),
+        pos_cap_pct=pos_cap,
+        base_px=base_px,
+        auto_alerts=result.get("auto_alerts") or [],
+    )
     title = f"🏛️ AI 投委会终审 · {code} {name}（{rating}）"
     lines = [
         "### ⚡ 10 秒速览",
         f"- {action_one_liner}",
+        f"- **🏷️ 标的归类**：{cat_line} ｜ {fit_line}",
         f"- **速算**：现价 `{base_px:.2f}`（1手≈`{one_lot:.0f}`元）｜建议上限 **`{pos_cap*100:.0f}%`**｜买点 `{result.get('entry_zone') or '观望'}`｜目标 `{float(result.get('target_px') or 0):.2f}`｜硬止损 **`{float(result.get('stop_px') or 0):.2f}`**",
     ]
+    for ab in advice_bullets:
+        lines.append(f"- 🎯 {ab}")
     auto_alerts = result.get("auto_alerts") or []
     if auto_alerts:
         al_str = " ｜ ".join(

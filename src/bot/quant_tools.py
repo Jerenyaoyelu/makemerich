@@ -3319,7 +3319,7 @@ def get_ic_saved_report_context(code: str, ops: OpsDB | None = None) -> str:
         """
         SELECT session_id, as_of_date, code, name, horizon, data_health, base_price,
                final_rating, vetoed_by, pos_cap_pct, entry_zone, target_px, stop_px,
-               verdict_md, joint_report_md, report_path, created_at
+               fact_digest_md, verdict_md, joint_report_md, report_path, created_at
         FROM ic_sessions
         WHERE code = ? AND mode != 'L1_SCREEN'
         ORDER BY created_at DESC
@@ -3342,16 +3342,39 @@ def get_ic_saved_report_context(code: str, ops: OpsDB | None = None) -> str:
         "SELECT alert_id, direction, trigger_px, alert_type FROM price_alerts WHERE code = ? AND status = 'ACTIVE' ORDER BY alert_id ASC",
         (c,),
     )
+    al_records = al_df.to_dict("records") if not al_df.empty else []
     al_line = ""
-    if not al_df.empty:
+    if al_records:
         al_items = " ｜ ".join(
             f"`#{int(a['alert_id'])}` {('≤' if str(a['direction']).upper()=='LTE' else '≥')}`{float(a['trigger_px']):.2f}`({a['alert_type']})"
-            for _, a in al_df.iterrows()
+            for a in al_records
         )
         al_line = f"\n- **🔔 生效中的飞书盯盘提醒**：{al_items}"
+    from src.ic.report_html import build_quick_action_advice, build_stock_quick_classification
+
+    cat_line, fit_line = build_stock_quick_classification(
+        {"code": c, "name": str(r.get("name") or c), "fact_digest_md": str(r.get("fact_digest_md") or "")},
+        horizon=str(r.get("horizon") or "MID_20D"),
+        final_rating=rating,
+        base_px=base_px,
+    )
+    adv_lines = "\n".join(
+        f"- 🎯 {b}"
+        for b in build_quick_action_advice(
+            final_rating=rating,
+            entry_zone=str(r.get("entry_zone") or "观望"),
+            target_px=float(r.get("target_px") or 0.0),
+            stop_px=float(r.get("stop_px") or 0.0),
+            pos_cap_pct=float(r.get("pos_cap_pct") or 0.0),
+            base_px=base_px,
+            auto_alerts=al_records,
+        )
+    )
     quick_hdr = (
         f"### ⚡ 10 秒速览 · `{c}` {r['name']}（**`{rating}`**｜现价 `{base_px:.2f}` / 1手≈`{one_lot:.0f}`元）\n"
-        f"- **执行锚点**：买点 `{r.get('entry_zone') or '观望'}` ｜ 目标 `{float(r.get('target_px') or 0):.2f}` ｜ 硬止损 **`{float(r.get('stop_px') or 0):.2f}`** ｜ 上限 `{float(r.get('pos_cap_pct') or 0)*100:.0f}%`"
+        f"- **🏷️ 标的归类**：{cat_line} ｜ {fit_line}\n"
+        f"- **执行锚点**：买点 `{r.get('entry_zone') or '观望'}` ｜ 目标 `{float(r.get('target_px') or 0):.2f}` ｜ 硬止损 **`{float(r.get('stop_px') or 0):.2f}`** ｜ 上限 `{float(r.get('pos_cap_pct') or 0)*100:.0f}%`\n"
+        f"{adv_lines}"
         f"{al_line}"
     )
     parts = [

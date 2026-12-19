@@ -102,6 +102,145 @@ def _strip_json_blocks(text: str) -> str:
     return re.sub(r"```(?:json)?.*?```", "", text or "", flags=re.DOTALL).strip()
 
 
+def build_stock_quick_classification(
+    bundle: dict[str, Any],
+    *,
+    horizon: str,
+    final_rating: str,
+    base_px: float,
+    account_total_yuan: float = 28000.0,
+) -> tuple[str, str]:
+    """Derive a plain-Chinese stock archetype & small-account fit badge from the verified fact baseline."""
+    digest = str(bundle.get("fact_digest_md") or "")
+    ind = str(bundle.get("industry") or "").strip()
+    if not ind:
+        m_ind = re.search(r"所属行业：`([^`]+)`", digest)
+        if m_ind:
+            ind = m_ind.group(1).strip()
+    ind = ind or "沪深主板"
+
+    def _grab_num(pat: str) -> float | None:
+        m = re.search(pat, digest)
+        if not m:
+            return None
+        try:
+            return float(m.group(1))
+        except Exception:
+            return None
+
+    pe = _grab_num(r"动态PE `(-?\d+(?:\.\d+)?)`")
+    pyoy = _grab_num(r"净利同比 `(-?\d+(?:\.\d+)?)%`")
+    ryoy = _grab_num(r"营收同比 `(-?\d+(?:\.\d+)?)%`")
+    roe = _grab_num(r"ROE `(-?\d+(?:\.\d+)?)%`")
+    has_break = "空头破位" in digest
+    has_bull = "多头趋势" in digest
+    has_deep_dd = "高位深度回撤" in digest
+
+    # Archetype label
+    style_parts: list[str] = []
+    if pyoy is not None and pyoy >= 80.0:
+        style_parts.append("高弹性成长")
+    elif pyoy is not None and pyoy >= 20.0 and (pe is not None and 0 < pe <= 22.0):
+        style_parts.append("低估值高成长")
+    elif pyoy is not None and pyoy < 0:
+        style_parts.append("防御低波·业绩未转正")
+    elif pe is not None and 0 < pe <= 16.0:
+        style_parts.append("低波稳健价值")
+    else:
+        style_parts.append("中线成长观察" if horizon == "LONG_60D" else "低波趋势波段")
+
+    if has_break:
+        style_parts.append("技术破位需右侧确认")
+    elif has_bull:
+        style_parts.append("均线多头趋势")
+    elif has_deep_dd:
+        style_parts.append("深调修复区")
+
+    metrics_bits: list[str] = []
+    if pe is not None:
+        metrics_bits.append(f"PE {pe:.1f}")
+    if roe is not None:
+        metrics_bits.append(f"ROE {roe:.1f}%")
+    if pyoy is not None:
+        metrics_bits.append(f"净利 {pyoy:+.1f}%")
+    elif ryoy is not None:
+        metrics_bits.append(f"营收 {ryoy:+.1f}%")
+
+    one_lot = round(base_px * 100.0, 0) if base_px > 0 else 0.0
+    if one_lot <= 0:
+        fit_tag = "小资金适配待核"
+    elif one_lot > account_total_yuan * 0.25:
+        fit_tag = f"🔴单手过重(1手≈{one_lot:.0f}元)"
+    elif one_lot >= 2500:
+        fit_tag = f"🟡单手偏重(1手≈{one_lot:.0f}元)"
+    elif one_lot < 800:
+        fit_tag = f"🟢小资金友好(1手≈{one_lot:.0f}元·建议≥3手避佣金死区)"
+    else:
+        fit_tag = f"🟢小资金友好(1手≈{one_lot:.0f}元)"
+
+    if str(final_rating or "").upper() in ("BUY", "STRONG_BUY"):
+        tier_tag = "🥇 优先执行池"
+    elif str(final_rating or "").upper() == "WATCH":
+        tier_tag = "🥈 条件观察池" if (pyoy is None or pyoy >= 0) else "⚪ 弹性偏弱/后置观察"
+    else:
+        tier_tag = "🚫 回避剔除池"
+
+    summary = f"{ind} · {' / '.join(style_parts)}" + (f"（{'｜'.join(metrics_bits)}）" if metrics_bits else "")
+    return f"{tier_tag} ｜ {summary}", fit_tag
+
+
+def build_quick_action_advice(
+    *,
+    final_rating: str,
+    entry_zone: str,
+    target_px: float,
+    stop_px: float,
+    pos_cap_pct: float,
+    base_px: float,
+    auto_alerts: list[dict[str, Any]] | None = None,
+    account_total_yuan: float = 28000.0,
+) -> list[str]:
+    """Return 3 concise, executable plain-Chinese operating advice bullets (empty-hand / holding / invalidation)."""
+    r = str(final_rating or "WATCH").upper()
+    ez = (entry_zone or "观望").strip()
+    stop_s = f"{stop_px:.2f} 元" if stop_px > 0 else "预设硬止损线"
+    tgt_s = f"{target_px:.2f} 元" if target_px > 0 else "前高压力位"
+    one_lot = round(base_px * 100.0, 0) if base_px > 0 else 0.0
+
+    al_list = auto_alerts or []
+    al_brief = " 或 ".join(
+        f"{('≤' if a.get('direction') == 'LTE' else '≥')}{float(a.get('trigger_px') or 0):.2f}元({a.get('alert_type')})"
+        for a in al_list[:2]
+    )
+
+    if r in ("STRONG_BUY", "BUY"):
+        if pos_cap_pct > 0 and one_lot > 0:
+            lots = max(1, int(round((account_total_yuan * pos_cap_pct) / one_lot)))
+            if lots * one_lot < 2000 and (lots + 1) * one_lot <= account_total_yuan * 0.30:
+                lots += 1
+            size_hint = f"建议轻仓 {lots} 手（≈ {lots * one_lot:.0f} 元，上限 {pos_cap_pct * 100:.0f}%）"
+        else:
+            size_hint = f"上限 {pos_cap_pct * 100:.0f}%"
+        trig_hint = f"（已挂自动提醒：{al_brief}）" if al_brief else ""
+        return [
+            f"**空仓怎么买**：{size_hint}；在买点区间 `{ez}` 缩量低吸，或等右侧放量突破提醒再进{trig_hint}，严禁高开 >+3% 市价追高。",
+            f"**持仓怎么管**：未破 `{stop_s}` 安心持有；涨至目标 `{tgt_s}` 附近分批兑现，成交后立刻登记落锁自动止损，浮亏严禁补仓。",
+            f"**放弃红线**：有效跌破 `{stop_s}`、有效期内突发负面公告，或股价直接暴涨远离买点 >+8%，本方案作废。",
+        ]
+    if r == "WATCH":
+        wait_hint = f"等待已挂飞书提醒 {al_brief} 触发且量能配合后再看" if al_brief else f"等待放量站稳关键均线或缩量回踩 `{ez}` 后再看"
+        return [
+            f"**空仓怎么买**：当前**暂不动手、不左侧接飞刀**；{wait_hint}，条件未触发一律管住手。",
+            f"**持仓怎么管**：已有底仓以 `{stop_s}` 为防守红线持有观察，反弹无量不加仓，有效破位果断减仓/离场。",
+            f"**放弃红线**：有效跌破 `{stop_s}` 或大盘转入 S0 退潮且板块走弱，直接移出短期观察。",
+        ]
+    return [
+        "**空仓怎么买**：**坚决不买、不抄底、不博反抽**，直接跳过并寻找全绿排雷标的。",
+        "**持仓怎么管**：若已持有，优先借反弹/开板流动性窗口分批减仓或清仓降敞口，**严禁下跌补仓摊平**！",
+        "**重新评估条件**：仅在核心利空/排雷红牌彻底消除并重跑 L2 转为 BUY 后，方可重新纳入考虑。",
+    ]
+
+
 def _extract_quick_snapshot_lines(bundle: dict[str, Any]) -> list[str]:
     """Pull 3 ultra-concise key-metric lines from fact_digest_md so readers grasp fundamentals & position in 5 seconds."""
     digest = str(bundle.get("fact_digest_md") or "")
@@ -206,15 +345,37 @@ def render_joint_report_html(
         s_items = "".join(f"<li>{_inline_md_to_html(ln)}</li>" for ln in snap_lines)
         snap_html = f"<div class='quick-snap'><strong>📌 标的画像速览（基本面与位置一眼看清）：</strong><ul>{s_items}</ul></div>"
 
+    cat_line, fit_line = build_stock_quick_classification(
+        bundle,
+        horizon=horizon,
+        final_rating=final_rating,
+        base_px=base_px,
+        account_total_yuan=account_total_yuan,
+    )
+    advice_bullets = build_quick_action_advice(
+        final_rating=final_rating,
+        entry_zone=entry_zone,
+        target_px=target_px,
+        stop_px=stop_px,
+        pos_cap_pct=pos_cap_pct,
+        base_px=base_px,
+        auto_alerts=auto_alerts,
+        account_total_yuan=account_total_yuan,
+    )
+    advice_items_html = "".join(f"<li>{_inline_md_to_html(b)}</li>" for b in advice_bullets)
+    advice_html = f"<div class='quick-advice'><strong>🎯 明确操作建议（照着做不纠结）：</strong><ul>{advice_items_html}</ul></div>"
+
     quick_card_html = f"""
   <section class="section quick-card {action_banner_cls}">
     <div class="quick-headline">{html.escape(action_headline)}</div>
+    <div class="quick-cat"><strong>🏷️ 标的归类：</strong>{html.escape(cat_line)} ｜ {html.escape(fit_line)}</div>
     <div class="quick-grid">
       <div><span class="q-lbl">💰 仓位与手数参考</span><div class="q-val">{html.escape(lot_plan_str)}</div></div>
       <div><span class="q-lbl">⚖️ 潜在盈亏比</span><div class="q-val">{html.escape(rr_str)}</div></div>
       <div><span class="q-lbl">⏳ 报告有效期</span><div class="q-val">{html.escape(validity_cn)}</div></div>
     </div>
     <div class="vote-strip"><span class="q-lbl" style="margin-right:8px;">🗳️ 五专家票型：</span>{vote_pills}</div>
+    {advice_html}
     {snap_html}
     {alerts_html}
   </section>"""
@@ -374,7 +535,17 @@ def render_joint_report_html(
   .quick-green {{ border-left-color: #16a34a; background: linear-gradient(180deg, #f0fdf4 0%, #ffffff 65%); }}
   .quick-amber {{ border-left-color: #d97706; background: linear-gradient(180deg, #fffbeb 0%, #ffffff 65%); }}
   .quick-red {{ border-left-color: #dc2626; background: linear-gradient(180deg, #fef2f2 0%, #ffffff 65%); }}
-  .quick-headline {{ font-size: 16.5px; font-weight: 700; color: var(--navy); margin-bottom: 12px; }}
+  .quick-headline {{ font-size: 16.5px; font-weight: 700; color: var(--navy); margin-bottom: 8px; }}
+  .quick-cat {{
+    font-size: 13.5px; color: #1e293b; background: rgba(255,255,255,0.92);
+    border: 1px dashed #cbd5e1; border-radius: 8px; padding: 7px 12px; margin-bottom: 12px;
+  }}
+  .quick-advice {{
+    margin-top: 10px; padding: 11px 14px; border-radius: 9px; font-size: 13.5px;
+    background: #fefce8; border: 1px solid #fde68a; border-left: 4px solid #ca8a04;
+  }}
+  .quick-advice ul {{ margin: 5px 0 0 18px; padding: 0; }}
+  .quick-advice li {{ margin-bottom: 4px; }}
   .quick-grid {{
     display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 10px 16px; padding: 10px 14px; background: rgba(255,255,255,0.85);
