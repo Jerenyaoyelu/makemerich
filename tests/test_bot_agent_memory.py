@@ -411,7 +411,8 @@ def test_intraday_freshness_dual_track_and_parquet_guard(tmp_path, monkeypatch):
     assert int(comm_row["lu_all_cnt"]) == 3
 
     # 3) Intraday get_sector_rotation_and_leaders_context shows live Shenwan count (2) & fences T-1 as intraday_available=false
-    monkeypatch.setattr(qt, "_is_trading_hours", lambda: True)
+    monkeypatch.setattr(qt, "_is_trading_hours", lambda now=None: True)
+    monkeypatch.setattr(qt, "_get_live_session_meta", lambda now=None: (True, "INTRADAY", "盘中交易", False))
     monkeypatch.setattr(
         qt,
         "_get_live_market_snapshot_bundle",

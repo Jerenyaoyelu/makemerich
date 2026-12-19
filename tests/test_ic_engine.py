@@ -173,3 +173,39 @@ def test_l2_debate_veto_guardrail_grading_weight_lock_and_human_approved_distill
     assert len(verified) == 1 and "一票否决" in verified[0]["content"]
     dist.retire_lesson(lid, ops=ops)
     assert ps.get_verified_lessons_for_agent("risk_short_hawk", ops=ops) == []
+
+
+def test_chair_anti_fence_sitting_majority_override(tmp_path):
+    """Anti-fence-sitting guardrail: >=3/5 AVOID overrides Chair WATCH -> AVOID; >=3/5 BUY (without hawk VETO/AVOID) upgrades WATCH -> BUY."""
+    wh = _seed_synthetic_warehouse(tmp_path / "parquet")
+    ops = OpsDB(tmp_path / "ops_chair.db")
+
+    def _mock_bear_majority(sys_p: str, usr_p: str, *, model: str, **kwargs) -> str:
+        if "第二轮" in usr_p:
+            if "苏总监" in sys_p:
+                return '主席骑墙。\n```json\n{"stance": "WATCH", "final_rating": "WATCH", "confidence": 65, "pos_cap_pct": 0.0, "entry_zone": "观望", "target_px": 0, "stop_px": 0, "key_tags": [], "windvanes": ["盯量能"]}\n```'
+            return '专家看空。\n```json\n{"stance": "AVOID", "confidence": 80, "entry_zone": "回避", "target_px": 0, "stop_px": 0, "key_tags": ["破位"]}\n```'
+        return "首轮观点。"
+
+    r_bear = de.run_ic_debate(
+        "002015", as_of_date="2026-02-20", pit_mode=True, ops=ops, wh=wh, llm_caller=_mock_bear_majority, report_dir=tmp_path / "rep1"
+    )
+    assert r_bear["final_rating"] == "AVOID"
+    assert r_bear["pos_cap_pct"] == 0.0
+    assert "多数派避险裁决" in r_bear["verdict_md"]
+
+    def _mock_bull_majority(sys_p: str, usr_p: str, *, model: str, **kwargs) -> str:
+        if "第二轮" in usr_p:
+            if "苏总监" in sys_p:
+                return '主席骑墙。\n```json\n{"stance": "WATCH", "final_rating": "WATCH", "confidence": 68, "pos_cap_pct": 0.0, "entry_zone": "10.0-10.5", "target_px": 12.0, "stop_px": 9.3, "key_tags": [], "windvanes": ["盯MA20"]}\n```'
+            if "周总" in sys_p:
+                return '无硬雷。\n```json\n{"stance": "WATCH", "confidence": 65, "entry_zone": "观察", "target_px": 0, "stop_px": 9.3, "key_tags": []}\n```'
+            return '专家看多。\n```json\n{"stance": "BUY", "confidence": 75, "entry_zone": "10.0-10.5", "target_px": 12.0, "stop_px": 9.3, "key_tags": ["趋势"]}\n```'
+        return "首轮观点。"
+
+    r_bull = de.run_ic_debate(
+        "002015", as_of_date="2026-02-20", pit_mode=True, ops=ops, wh=wh, llm_caller=_mock_bull_majority, report_dir=tmp_path / "rep2"
+    )
+    assert r_bull["final_rating"] == "BUY"
+    assert 0.10 <= r_bull["pos_cap_pct"] <= 0.15
+    assert "多数派进攻裁决" in r_bull["verdict_md"]

@@ -370,7 +370,7 @@ def run_ic_debate(
         aid = ag["id"]
         sys_p = build_agent_system_prompt(ag, lessons_map[aid], weight_info=weights[aid])
         extra_chair = (
-            '\n你是投委会主席，JSON 必须额外包含 "final_rating", "pos_cap_pct"(0.0到0.25小数), "windvanes"(3到5条核心风向标字符串数组)。'
+            '\n你是投委会主席，JSON 必须额外包含 "final_rating", "pos_cap_pct"(0.0到0.25小数), "windvanes"(3到5条核心风向标字符串数组)。禁止无脑骑墙和稀泥：若多数专家一致看空应果断判 AVOID，若无排雷硬伤且多数看多且赔率清晰应果断判 BUY。'
             if aid == "quant_macro_trader"
             else ""
         )
@@ -420,7 +420,32 @@ def run_ic_debate(
         pos_cap = 0.0
         guardrail_notes.append("🚨 触发【Unified RiskGate 红牌】：禁止给出买入评级，建议仓位归零。")
 
-    # Hard Rule 2: Data Health DEGRADED -> cap max position size
+    # Hard Rule 2: Anti-Fence-Sitting Majority Aggregation (prevents Chair from hedging WATCH against >=3/5 consensus!)
+    all_r2_stances = [_norm_stance((r2_json.get(a["id"]) or {}).get("stance"), "WATCH") for a in agents]
+    bear_cnt = sum(1 for st in all_r2_stances if st in ("AVOID", "VETO"))
+    bull_cnt = sum(1 for st in all_r2_stances if st in ("BUY", "STRONG_BUY"))
+    if not vetoed_by:
+        if bear_cnt >= 3 and final_rating in ("WATCH", "BUY", "STRONG_BUY"):
+            final_rating = "AVOID"
+            pos_cap = 0.0
+            guardrail_notes.append(
+                f"⚖️ 触发【多数派避险裁决】：{bear_cnt}/5 位专家一致看空(AVOID/VETO)，禁止主席和稀泥给 WATCH，强制压制为 AVOID。"
+            )
+        elif (
+            bull_cnt >= 3
+            and hawk_stance not in ("VETO", "AVOID")
+            and (bundle.get("risk_gate") or {}).get("status") != "RED"
+            and bundle["data_health"] != "FAIL"
+            and final_rating == "WATCH"
+        ):
+            final_rating = "BUY"
+            cap_limit = 0.12 if bundle["data_health"] == "DEGRADED" else 0.15
+            pos_cap = min(cap_limit, max(0.10, pos_cap))
+            guardrail_notes.append(
+                f"⚖️ 触发【多数派进攻裁决】：{bull_cnt}/5 位专家一致看多且周总无否决/排雷通过，禁止无脑骑墙，升级为轻仓 BUY（上限 {pos_cap*100:.0f}%）。"
+            )
+
+    # Hard Rule 3: Data Health DEGRADED -> cap max position size
     if bundle["data_health"] == "DEGRADED" and pos_cap > 0.12:
         pos_cap = 0.12
         guardrail_notes.append("⚠️ 数据体检为 DEGRADED（部分外部源降级），硬风控已将单票仓位上限压至 ≤12%。")
